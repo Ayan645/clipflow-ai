@@ -88,10 +88,30 @@ class DatabaseManager:
             )
             self._ensure_columns(
                 session,
+                "moment_candidates",
+                [
+                    ("suggested_description", "TEXT DEFAULT '' NOT NULL"),
+                ],
+            )
+            self._ensure_columns(
+                session,
+                "editing_templates",
+                [
+                    ("preset_category", "VARCHAR(32) DEFAULT 'podcast' NOT NULL"),
+                    ("punch_in_zoom", "BOOLEAN DEFAULT 1 NOT NULL"),
+                    ("split_screen_enabled", "BOOLEAN DEFAULT 1 NOT NULL"),
+                ],
+            )
+            self._ensure_columns(
+                session,
                 "clips",
                 [
                     ("platform_target", "VARCHAR(32) DEFAULT 'universal_vertical' NOT NULL"),
                     ("compliance_attestations_json", "TEXT DEFAULT '{}' NOT NULL"),
+                    ("render_quality", "VARCHAR(16) DEFAULT 'final' NOT NULL"),
+                    ("broll_path", "TEXT"),
+                    ("broll_start_sec", "FLOAT"),
+                    ("broll_end_sec", "FLOAT"),
                 ],
             )
 

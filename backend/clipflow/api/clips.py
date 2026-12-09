@@ -39,6 +39,10 @@ def create_clip(req: ClipCreateRequest, ctx: AppContainer = Depends(get_ctx)):
             trim_start_sec=req.trim_start_sec,
             trim_end_sec=req.trim_end_sec,
             platform_target=req.platform_target,
+            render_quality=req.render_quality,
+            broll_path=req.broll_path,
+            broll_start_sec=req.broll_start_sec,
+            broll_end_sec=req.broll_end_sec,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
@@ -50,7 +54,7 @@ def create_clip(req: ClipCreateRequest, ctx: AppContainer = Depends(get_ctx)):
             "render_clip",
             target_type="clip",
             target_id=clip["id"],
-            payload={"clip_id": clip["id"]},
+            payload={"clip_id": clip["id"], "quality": req.render_quality},
         )
         clip["render_job_id"] = job.id
     return clip
@@ -75,7 +79,13 @@ def update_clip(clip_id: int, req: ClipUpdateRequest, ctx: AppContainer = Depend
 
 
 @router.post("/{clip_id}/render")
-def render_clip(clip_id: int, async_job: bool = True, ctx: AppContainer = Depends(get_ctx)):
+def render_clip(
+    clip_id: int,
+    async_job: bool = True,
+    quality: str = "final",
+    ctx: AppContainer = Depends(get_ctx),
+):
+    eff_quality = "draft" if quality == "draft" else "final"
     try:
         ctx.review.get_clip_detail(clip_id)
     except KeyError as exc:
@@ -86,13 +96,13 @@ def render_clip(clip_id: int, async_job: bool = True, ctx: AppContainer = Depend
             "render_clip",
             target_type="clip",
             target_id=clip_id,
-            payload={"clip_id": clip_id},
+            payload={"clip_id": clip_id, "quality": eff_quality},
             deduplicate=True,
         )
-        return {"queued": True, "job_id": job.id}
+        return {"queued": True, "job_id": job.id, "quality": eff_quality}
     try:
         with ctx.processing_slots:
-            return ctx.editor.render_clip(clip_id)
+            return ctx.editor.render_clip(clip_id, quality=eff_quality)
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 

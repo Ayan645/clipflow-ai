@@ -50,6 +50,9 @@ export function EditorReviewPage({
   const [campaignId, setCampaignId] = useState("");
   const [platformTarget, setPlatformTarget] = useState("universal_vertical");
   const [attestations, setAttestations] = useState<Record<string, boolean>>({});
+  const [brollPath, setBrollPath] = useState("");
+  const [brollStart, setBrollStart] = useState("2");
+  const [brollEnd, setBrollEnd] = useState("5");
   const [creatorMinutes, setCreatorMinutes] = useState("10");
   const [words, setWords] = useState<WordToken[]>([]);
   const [reviewNotes, setReviewNotes] = useState("");
@@ -88,6 +91,9 @@ export function EditorReviewPage({
         setCampaignId(c.campaign_id ? String(c.campaign_id) : "");
         setPlatformTarget(c.platform_target || "universal_vertical");
         setAttestations(c.compliance_attestations || {});
+        setBrollPath(c.broll_path || "");
+        setBrollStart(c.broll_start_sec != null ? String(c.broll_start_sec) : "2");
+        setBrollEnd(c.broll_end_sec != null ? String(c.broll_end_sec) : "5");
         setCreatorMinutes(String(c.creator_minutes_spent || 10));
         setWords(c.captions_override || []);
         setReviewNotes(c.review_notes || "");
@@ -121,7 +127,7 @@ export function EditorReviewPage({
     }
   }
 
-  async function handleSaveEdits(andRerender = false) {
+  async function handleSaveEdits(andRerender = false, quality: "draft" | "final" = "final") {
     if (!detail) return;
     setError(null);
     setInfo(null);
@@ -137,6 +143,9 @@ export function EditorReviewPage({
         campaign_id: campaignId ? Number(campaignId) : null,
         template_id: templateId ? Number(templateId) : null,
         platform_target: platformTarget,
+        broll_path: brollPath.trim() || null,
+        broll_start_sec: brollPath.trim() ? Number(brollStart) : null,
+        broll_end_sec: brollPath.trim() ? Number(brollEnd) : null,
         compliance_attestations: attestations,
         trim_start_sec: Number(trimStart),
         trim_end_sec: Number(trimEnd),
@@ -149,8 +158,8 @@ export function EditorReviewPage({
         review_notes: reviewNotes,
       });
       if (andRerender) {
-        const r = await api.renderClip(detail.id);
-        setInfo(`Saved edits & queued re-render (Job #${r.job_id}).`);
+        const r = await api.renderClip(detail.id, quality);
+        setInfo(`Saved edits & queued ${quality.toUpperCase()} render (Job #${r.job_id}).`);
       } else {
         setInfo("Saved clip edits.");
       }
@@ -429,7 +438,9 @@ export function EditorReviewPage({
                       <div className="field">
                         <label>Crop Tracking Mode</label>
                         <select value={cropMode} onChange={(e) => setCropMode(e.target.value)}>
+                          <option value="auto_layout">Auto Layout (Active / Split)</option>
                           <option value="auto_active_speaker">Auto Active Speaker (MediaPipe)</option>
+                          <option value="split_screen">Dual-Speaker Split Screen</option>
                           <option value="center">Center</option>
                           <option value="left">Left Speaker</option>
                           <option value="right">Right Speaker</option>
@@ -441,11 +452,11 @@ export function EditorReviewPage({
                         <input type="number" step="0.05" min="-1" max="1" value={cropBias} onChange={(e) => setCropBias(e.target.value)} />
                       </div>
                       <div className="field">
-                        <label>Template</label>
+                        <label>Preset Template</label>
                         <select value={templateId} onChange={(e) => setTemplateId(e.target.value)}>
                           {templates.map((t) => (
                             <option key={t.id} value={t.id}>
-                              {t.name}
+                              [{t.preset_category || "preset"}] {t.name}
                             </option>
                           ))}
                         </select>
@@ -478,19 +489,34 @@ export function EditorReviewPage({
                         <label>Creator Minutes Spent</label>
                         <input type="number" step="1" value={creatorMinutes} onChange={(e) => setCreatorMinutes(e.target.value)} />
                       </div>
+                      <div className="field">
+                        <label>Licensed B-Roll Local Path (optional)</label>
+                        <input value={brollPath} onChange={(e) => setBrollPath(e.target.value)} placeholder="/path/to/licensed_broll.mp4" />
+                      </div>
+                      <div className="field">
+                        <label>B-Roll Cutaway Window (s)</label>
+                        <div className="row-flex">
+                          <input type="number" step="0.1" min="0" value={brollStart} onChange={(e) => setBrollStart(e.target.value)} />
+                          <input type="number" step="0.1" min="0" value={brollEnd} onChange={(e) => setBrollEnd(e.target.value)} />
+                        </div>
+                      </div>
                     </div>
 
                     <label className="row-flex" style={{ marginBottom: 10 }}>
                       <input type="checkbox" checked={removeSilence} onChange={(e) => setRemoveSilence(e.target.checked)} />
-                      Conservative silence removal
+                      Conservative silence removal • Quality:{" "}
+                      <span className="badge badge-blue">{detail.render_quality || "final"}</span>
                     </label>
 
                     <div className="row-flex">
                       <button className="btn" disabled={busy} onClick={() => handleSaveEdits(false)}>
                         Save Metadata
                       </button>
-                      <button className="btn btn-primary" disabled={busy} onClick={() => handleSaveEdits(true)}>
-                        Save &amp; Re-render MP4
+                      <button className="btn" disabled={busy} onClick={() => handleSaveEdits(true, "draft")}>
+                        Fast Draft (540p)
+                      </button>
+                      <button className="btn btn-primary" disabled={busy} onClick={() => handleSaveEdits(true, "final")}>
+                        Render Final (1080p)
                       </button>
                     </div>
                   </div>

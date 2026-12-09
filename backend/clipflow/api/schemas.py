@@ -150,8 +150,11 @@ class DetectMomentsRequest(BaseModel):
 class TemplateCreateRequest(BaseModel):
     name: str
     description: str = ""
+    preset_category: str = "podcast"
     framing_mode: str = "active_speaker"
     smoothing_alpha: float = Field(default=0.14, ge=0.02, le=0.8)
+    punch_in_zoom: bool = True
+    split_screen_enabled: bool = True
     remove_silence: bool = True
     min_silence_ms: int = Field(default=750, ge=300, le=3000)
     silence_threshold_db: float = Field(default=-38.0, ge=-60.0, le=-18.0)
@@ -173,8 +176,11 @@ class TemplateCreateRequest(BaseModel):
 class TemplateUpdateRequest(BaseModel):
     name: Optional[str] = None
     description: Optional[str] = None
+    preset_category: Optional[str] = None
     framing_mode: Optional[str] = None
     smoothing_alpha: Optional[float] = None
+    punch_in_zoom: Optional[bool] = None
+    split_screen_enabled: Optional[bool] = None
     remove_silence: Optional[bool] = None
     min_silence_ms: Optional[int] = None
     silence_threshold_db: Optional[float] = None
@@ -202,6 +208,10 @@ class ClipCreateRequest(BaseModel):
     trim_start_sec: Optional[float] = None
     trim_end_sec: Optional[float] = None
     platform_target: Optional[str] = None
+    render_quality: Literal["draft", "final"] = "final"
+    broll_path: Optional[str] = None
+    broll_start_sec: Optional[float] = Field(default=None, ge=0.0)
+    broll_end_sec: Optional[float] = Field(default=None, ge=0.0)
     auto_render: bool = True
 
 
@@ -232,6 +242,10 @@ class ClipUpdateRequest(BaseModel):
     captions_override: Optional[list[CaptionWord]] = None
     creator_minutes_spent: Optional[float] = Field(default=None, ge=0.5)
     platform_target: Optional[str] = None
+    render_quality: Optional[Literal["draft", "final"]] = None
+    broll_path: Optional[str] = None
+    broll_start_sec: Optional[float] = Field(default=None, ge=0.0)
+    broll_end_sec: Optional[float] = Field(default=None, ge=0.0)
     compliance_attestations: Optional[dict[str, bool]] = None
     review_notes: Optional[str] = None
 

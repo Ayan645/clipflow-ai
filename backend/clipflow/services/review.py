@@ -115,6 +115,10 @@ class ReviewService:
             "template_id",
             "campaign_id",
             "platform_target",
+            "render_quality",
+            "broll_path",
+            "broll_start_sec",
+            "broll_end_sec",
         }
         changed_structural = False
         changed_metadata = False
@@ -134,7 +138,14 @@ class ReviewService:
             if timeline_changed:
                 clip.captions_override_json = None
             for key, val in updates.items():
-                if val is None and key not in ("disclosure_text_override", "campaign_id", "template_id"):
+                if val is None and key not in (
+                    "disclosure_text_override",
+                    "campaign_id",
+                    "template_id",
+                    "broll_path",
+                    "broll_start_sec",
+                    "broll_end_sec",
+                ):
                     continue
                 if key == "hashtags":
                     tags = [str(h).strip() for h in val if str(h).strip()]
@@ -236,19 +247,24 @@ class ReviewService:
                     "message": f"Rendered video present ({clip.rendered_width}x{clip.rendered_height}, {clip.rendered_duration_sec}s).",
                 })
 
-            # 3. Vertical 9:16 resolution check
+            # 3. Vertical 9:16 resolution & final quality check (block draft previews from approval)
             if video_exists:
-                if clip.rendered_width == 1080 and clip.rendered_height == 1920:
+                is_draft = getattr(clip, "render_quality", "final") == "draft"
+                if clip.rendered_width == 1080 and clip.rendered_height == 1920 and not is_draft:
                     checks.append({
                         "rule_id": "vertical_format",
                         "severity": "pass",
-                        "message": "Verified 1080x1920 (9:16) vertical output.",
+                        "message": "Verified final 1080x1920 (9:16) vertical output.",
                     })
                 else:
                     checks.append({
                         "rule_id": "vertical_format",
                         "severity": "error",
-                        "message": f"Output resolution is {clip.rendered_width}x{clip.rendered_height}, expected 1080x1920.",
+                        "message": (
+                            f"Output is a draft preview ({clip.rendered_width}x{clip.rendered_height}); run a final 1080x1920 render before approval."
+                            if is_draft
+                            else f"Output resolution is {clip.rendered_width}x{clip.rendered_height}, expected 1080x1920."
+                        ),
                     })
 
             eff_dur = float(clip.rendered_duration_sec or (clip.trim_end_sec - clip.trim_start_sec))

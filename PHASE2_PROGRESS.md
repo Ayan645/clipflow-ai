@@ -23,11 +23,11 @@ Base Commit: `4c36028` (`main`)
   - [x] 2A.10 Recover/recreate `BENCHMARK_REPORT.md` with measured M1 benchmarks
   - [x] Verify all existing + new regression tests (`36 passed`) & frontend build (`tsc -b && vite build`)
 
-- [ ] **Phase 2B — Professional Clipping Quality**
-  - [ ] Audio-visual + multi-face tracking, dual-speaker split-screen layout, restrained punch-in zooms, natural jump cuts
-  - [ ] Better subtitle typography, multi-line wrapping, keyword emphasis, platform safe zones, optional licensed B-roll, fast draft preview vs high-quality render
-  - [ ] Topic-tailored presets (podcast, business, tech, interview, entertainment)
-  - [ ] Before/after rendered comparison samples & tests
+- [x] **Phase 2B — Professional Clipping Quality**
+  - [x] Audio-visual + multi-face tracking, dual-speaker split-screen layout (`split_screen` / `auto_layout`), restrained punch-in zooms, natural jump-cut micro-zooms (`editor.py`)
+  - [x] Subtitle typography styles (`karaoke_pill`, `bold_pop`, `minimal_bar`, `clean_caption`), keyword emphasis, multi-line wrapping, platform safe zones, optional licensed B-roll compositing, fast 540p draft preview vs 1080p final render (`editor.py`, `review.py`)
+  - [x] Topic-tailored presets (`podcast`, `business`, `tech`, `interview`, `entertainment`) & intelligent hook/delivery/payoff moment scoring (`moments.py`, `EditorReviewPage.tsx`)
+  - [x] Before/after rendered comparison samples (`samples/*.mp4`) & Phase 2B tests (`test_phase2b_quality.py`, 42 total passing tests)
 
 - [ ] **Phase 2C — Campaign Autopilot**
   - [ ] Research & document official integration capabilities (`Content Rewards`, `Clipster`, `Vyro`, `Musubi`, `ClipGrow`, `ClippingAlpha`, etc.) in `CAMPAIGN_INTEGRATIONS.md`

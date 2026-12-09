@@ -85,8 +85,8 @@ export const api = {
     apiFetch<any>("/api/clips", { method: "POST", body: JSON.stringify(body) }),
   updateClip: (clipId: number, body: any) =>
     apiFetch<any>(`/api/clips/${clipId}`, { method: "PATCH", body: JSON.stringify(body) }),
-  renderClip: (clipId: number) =>
-    apiFetch<any>(`/api/clips/${clipId}/render?async_job=true`, { method: "POST" }),
+  renderClip: (clipId: number, quality: "draft" | "final" = "final") =>
+    apiFetch<any>(`/api/clips/${clipId}/render?async_job=true&quality=${quality}`, { method: "POST" }),
   validateClip: (clipId: number) =>
     apiFetch<any>(`/api/clips/${clipId}/validate`, { method: "POST" }),
   approveClip: (clipId: number, body: { approved_by: string; review_notes: string; attestations?: Record<string, boolean> }) =>

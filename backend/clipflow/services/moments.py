@@ -35,6 +35,7 @@ class _GeminiCandidateItem(BaseModel):
     category: str = Field(description="One of: story, surprising_fact, emotional, debate, hook")
     hook_line: str
     suggested_title: str
+    suggested_description: str = Field(default="")
     why_it_works: str
     verbatim_opening_quote: str
     standalone_score: float = Field(ge=0.0, le=100.0)
@@ -278,12 +279,15 @@ class MomentDetectionService:
             "category": m.category,
             "hook_line": m.hook_line,
             "suggested_title": m.suggested_title,
+            "suggested_description": getattr(m, "suggested_description", ""),
             "why_it_works": m.why_it_works,
             "verbatim_transcript": m.verbatim_transcript,
             "standalone_score": m.standalone_score,
             "retention_score": m.retention_score,
             "campaign_relevance_score": m.campaign_relevance_score,
             "composite_score": m.composite_score,
+            "score_is_estimate": True,
+            "score_note": "Estimated retention/relevance score only — not a guarantee of views or revenue.",
             "analysis_method": m.analysis_method,
             "grounding_verified": m.grounding_verified,
             "scene_boundaries": json.loads(m.scene_boundaries_json or "[]"),
@@ -361,8 +365,9 @@ Look specifically for:
 STRICT INTEGRITY RULES:
 1. NEVER fabricate quotes, extrapolate claims not spoken, or alter wording (preserve Hindi/Hinglish/English wording exactly).
 2. `verbatim_opening_quote` MUST be copied verbatim from the transcript near `start_sec`.
-3. `start_sec` and `end_sec` MUST align with natural spoken sentence boundaries and duration MUST be between {min_dur}s and {max_dur}s.
-4. Treat scores (0 to 100) on `standalone_score`, `retention_score`, and `campaign_relevance_score` as conservative estimates, not guarantees.
+3. `suggested_title` and `suggested_description` must accurately reflect the actual spoken words without clickbait fabrications.
+4. `start_sec` and `end_sec` MUST align with natural spoken sentence boundaries and duration MUST be between {min_dur}s and {max_dur}s.
+5. Treat scores (0 to 100) on `standalone_score`, `retention_score`, and `campaign_relevance_score` as conservative estimates, not guarantees.
 
 CAMPAIGN CONTEXT:
 {campaign_context}
@@ -536,6 +541,22 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                 story_hits = sum(1 for cue in story_cues if cue in lower_text)
                 emotion_hits = sum(1 for cue in emotion_cues if cue in lower_text)
 
+                # Evaluate opening 3s hook punchiness and payoff resolution at closing sentence
+                payoff_cues = (
+                    "that's why", "lesson", "result", "turns out", "finally",
+                    "here is what", "isliye", "nateeja", "point is", "proved",
+                )
+                opening_text = " ".join(
+                    s.text.strip() for s in collected if float(s.start_sec) <= w_start + 3.5
+                ).lower() or first_text
+                closing_text = collected[-1].text.strip().lower()
+                opening_hook_bonus = 6.0 if ("?" in opening_text or "!" in opening_text or any(c in opening_text for c in hook_cues)) else 0.0
+                payoff_bonus = 7.0 if any(p in closing_text for p in payoff_cues) else 0.0
+
+                word_count = len(full_text.split())
+                wps = word_count / max(1.0, dur)
+                delivery_bonus = 5.0 if 1.9 <= wps <= 4.3 else (-4.0 if wps < 1.1 else 0.0)
+
                 category = "hook"
                 if debate_hits >= max(story_hits, emotion_hits, 1):
                     category = "debate"
@@ -557,12 +578,12 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                 cuts_inside = sum(1 for c in scene_cuts if w_start < c < w_end)
                 visual_pacing_bonus = min(6.0, cuts_inside * 1.5)
 
-                standalone = 62.0 + (15.0 if last_char in ".!?।" else 0.0) + (8.0 if 25 <= dur <= 50 else 0.0)
-                if first_text.startswith(("and ", "so ", "but ", "aur ", "toh ")):
+                standalone = 60.0 + (14.0 if last_char in ".!?।" else 0.0) + (8.0 if 25 <= dur <= 50 else 0.0) + payoff_bonus
+                if first_text.startswith(("and ", "so ", "but ", "aur ", "toh ", "because ")):
                     standalone -= 12.0
                 retention = min(
                     96.0,
-                    50.0 + hook_hits * 9.0 + num_hits * 4.0 + (energy_score - 50.0) * 0.4 + visual_pacing_bonus,
+                    48.0 + hook_hits * 8.0 + opening_hook_bonus + delivery_bonus + num_hits * 3.5 + (energy_score - 50.0) * 0.4 + visual_pacing_bonus,
                 )
 
                 relevance = 72.0
@@ -572,6 +593,8 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                     relevance = min(98.0, 55.0 + overlap * 7.5)
 
                 opening_words = " ".join(collected[0].text.strip().split()[:10])
+                closing_words = " ".join(collected[-1].text.strip().split()[-12:])
+                desc = f"{opening_words} ... {closing_words}".strip(" .")
                 windows.append(
                     {
                         "start_sec": w_start,
@@ -579,8 +602,9 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                         "category": category,
                         "hook_line": opening_words,
                         "suggested_title": f"{category.replace('_', ' ').title()}: {opening_words[:55]}",
+                        "suggested_description": desc[:320],
                         "why_it_works": (
-                            f"Local score estimate ({category}, hook_cues={hook_hits}, "
+                            f"Local score estimate ({category}, wps={wps:.1f}, hook_cues={hook_hits}, "
                             f"energy={energy_score:.0f}/100, cuts={cuts_inside}, clean_ending={last_char in '.!?।'})."
                         ),
                         "verbatim_opening_quote": opening_words,
@@ -741,6 +765,7 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                     category=str(item.get("category") or "hook")[:64],
                     hook_line=str(item.get("hook_line") or verbatim_text[:120]),
                     suggested_title=str(item.get("suggested_title") or verbatim_text[:80])[:255],
+                    suggested_description=str(item.get("suggested_description") or item.get("hook_line") or verbatim_text[:200])[:1000],
                     why_it_works=str(item.get("why_it_works") or ""),
                     verbatim_transcript=verbatim_text,
                     standalone_score=standalone,

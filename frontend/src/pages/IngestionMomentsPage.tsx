@@ -473,11 +473,17 @@ export function IngestionMomentsPage({
                       <div style={{ marginTop: 4 }}>
                         <strong>{m.suggested_title}</strong>
                       </div>
+                      {m.suggested_description && (
+                        <div style={{ fontSize: 12, color: "#cbd5e1", marginTop: 2 }}>{m.suggested_description}</div>
+                      )}
                       <div style={{ fontSize: 12, color: "var(--muted)" }}>{m.why_it_works}</div>
                     </td>
                     <td style={{ maxWidth: 360, fontSize: 12 }}>{m.verbatim_transcript}</td>
                     <td>
-                      <strong>{m.composite_score.toFixed(1)}</strong>
+                      <strong>{m.composite_score.toFixed(1)}</strong>{" "}
+                      <span style={{ fontSize: 10, color: "var(--muted)" }} title={m.score_note || "Estimated score only"}>
+                        (est.)
+                      </span>
                       <div style={{ fontSize: 11, color: "var(--muted)" }}>
                         S:{m.standalone_score} • R:{m.retention_score} • C:{m.campaign_relevance_score}
                       </div>

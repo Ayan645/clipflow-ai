@@ -83,7 +83,11 @@ class AppContainer:
             )
 
         def _handle_render_clip(_job_id: int, payload: dict[str, Any], cb) -> dict[str, Any]:
-            return self.editor.render_clip(int(payload["clip_id"]), progress_cb=cb)
+            return self.editor.render_clip(
+                int(payload["clip_id"]),
+                quality=str(payload.get("quality", "final")),
+                progress_cb=cb,
+            )
 
         def _handle_publish_clip(_job_id: int, payload: dict[str, Any], cb) -> dict[str, Any]:
             cb(20.0, "publishing_clip")

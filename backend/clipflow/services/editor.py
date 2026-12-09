@@ -8,6 +8,7 @@ import gc
 import json
 import logging
 from pathlib import Path
+import re
 import shutil
 import subprocess
 from typing import Any, Callable
@@ -58,9 +59,12 @@ class KeepSegment:
 DEFAULT_TEMPLATES = [
     {
         "name": "Clean Podcast Vertical",
-        "description": "Smooth active-speaker reframing with yellow/white karaoke pill captions and subtle disclosure badge.",
-        "framing_mode": "active_speaker",
+        "description": "Smooth active-speaker & dual-layout reframing with karaoke pill captions and subtle disclosure badge.",
+        "preset_category": "podcast",
+        "framing_mode": "auto_layout",
         "smoothing_alpha": 0.14,
+        "punch_in_zoom": True,
+        "split_screen_enabled": True,
         "remove_silence": True,
         "min_silence_ms": 750,
         "silence_threshold_db": -38.0,
@@ -78,17 +82,92 @@ DEFAULT_TEMPLATES = [
         "is_default": True,
     },
     {
+        "name": "Dual-Speaker Podcast Split",
+        "description": "Stacked 9:16 dual-speaker layout keeping both host and guest visible on screen simultaneously.",
+        "preset_category": "podcast",
+        "framing_mode": "split_screen",
+        "smoothing_alpha": 0.12,
+        "punch_in_zoom": False,
+        "split_screen_enabled": True,
+        "remove_silence": True,
+        "min_silence_ms": 750,
+        "silence_threshold_db": -38.0,
+        "silence_pad_ms": 160,
+        "subtitle_enabled": True,
+        "subtitle_style": "minimal_bar",
+        "subtitle_font_size": 50,
+        "subtitle_primary_color": "#F8FAFC",
+        "subtitle_highlight_color": "#FACC15",
+        "subtitle_position_y_pct": 0.50,
+        "max_words_per_line": 3,
+        "show_disclosure_overlay": True,
+        "disclosure_position": "top_left",
+        "loudnorm_enabled": True,
+        "is_default": False,
+    },
+    {
+        "name": "Business & Founder Executive",
+        "description": "Restrained editorial framing with zero distracting zooms, untouched natural pacing, and clean lower captions.",
+        "preset_category": "business",
+        "framing_mode": "active_speaker",
+        "smoothing_alpha": 0.10,
+        "punch_in_zoom": False,
+        "split_screen_enabled": False,
+        "remove_silence": False,
+        "min_silence_ms": 950,
+        "silence_threshold_db": -40.0,
+        "silence_pad_ms": 200,
+        "subtitle_enabled": True,
+        "subtitle_style": "clean_caption",
+        "subtitle_font_size": 50,
+        "subtitle_primary_color": "#F8FAFC",
+        "subtitle_highlight_color": "#38BDF8",
+        "subtitle_position_y_pct": 0.76,
+        "max_words_per_line": 4,
+        "show_disclosure_overlay": True,
+        "disclosure_position": "top_left",
+        "loudnorm_enabled": True,
+        "is_default": False,
+    },
+    {
+        "name": "Tech & B-Roll Deep Dive",
+        "description": "Sharp active-speaker studio pill captions tailored for product breakdowns and B-roll cutaways.",
+        "preset_category": "tech",
+        "framing_mode": "active_speaker",
+        "smoothing_alpha": 0.16,
+        "punch_in_zoom": True,
+        "split_screen_enabled": False,
+        "remove_silence": True,
+        "min_silence_ms": 680,
+        "silence_threshold_db": -37.0,
+        "silence_pad_ms": 140,
+        "subtitle_enabled": True,
+        "subtitle_style": "minimal_bar",
+        "subtitle_font_size": 54,
+        "subtitle_primary_color": "#F1F5F9",
+        "subtitle_highlight_color": "#22D3EE",
+        "subtitle_position_y_pct": 0.74,
+        "max_words_per_line": 3,
+        "show_disclosure_overlay": True,
+        "disclosure_position": "top_left",
+        "loudnorm_enabled": True,
+        "is_default": False,
+    },
+    {
         "name": "High-Retention Debate",
-        "description": "Responsive speaker switching on cuts, bold pop captions, conservative pause tightening.",
+        "description": "Responsive interview switching on cuts, bold pop captions, conservative pause tightening.",
+        "preset_category": "interview",
         "framing_mode": "active_speaker",
         "smoothing_alpha": 0.22,
+        "punch_in_zoom": True,
+        "split_screen_enabled": True,
         "remove_silence": True,
         "min_silence_ms": 600,
         "silence_threshold_db": -36.0,
         "silence_pad_ms": 130,
         "subtitle_enabled": True,
         "subtitle_style": "bold_pop",
-        "subtitle_font_size": 64,
+        "subtitle_font_size": 62,
         "subtitle_primary_color": "#FFFFFF",
         "subtitle_highlight_color": "#38BDF8",
         "subtitle_position_y_pct": 0.71,
@@ -99,10 +178,37 @@ DEFAULT_TEMPLATES = [
         "is_default": False,
     },
     {
+        "name": "Entertainment & Story Hook",
+        "description": "Dynamic hook-forward framing with restrained jump-cut punch-ins and expressive highlight words.",
+        "preset_category": "entertainment",
+        "framing_mode": "active_speaker",
+        "smoothing_alpha": 0.20,
+        "punch_in_zoom": True,
+        "split_screen_enabled": False,
+        "remove_silence": True,
+        "min_silence_ms": 600,
+        "silence_threshold_db": -36.0,
+        "silence_pad_ms": 130,
+        "subtitle_enabled": True,
+        "subtitle_style": "bold_pop",
+        "subtitle_font_size": 60,
+        "subtitle_primary_color": "#FFFFFF",
+        "subtitle_highlight_color": "#FB7185",
+        "subtitle_position_y_pct": 0.73,
+        "max_words_per_line": 3,
+        "show_disclosure_overlay": True,
+        "disclosure_position": "top_left",
+        "loudnorm_enabled": True,
+        "is_default": False,
+    },
+    {
         "name": "Minimal Creator Safe",
         "description": "Gentle camera tracking, minimal lower-third subtitle bar, untouched natural pacing.",
+        "preset_category": "business",
         "framing_mode": "active_speaker",
         "smoothing_alpha": 0.10,
+        "punch_in_zoom": False,
+        "split_screen_enabled": False,
         "remove_silence": False,
         "min_silence_ms": 900,
         "silence_threshold_db": -40.0,
@@ -122,8 +228,11 @@ DEFAULT_TEMPLATES = [
     {
         "name": "Campaign Branded Promo",
         "description": "Centered framing with prominent brand badge and compliant disclosure banner.",
+        "preset_category": "entertainment",
         "framing_mode": "center",
         "smoothing_alpha": 0.12,
+        "punch_in_zoom": False,
+        "split_screen_enabled": False,
         "remove_silence": True,
         "min_silence_ms": 750,
         "silence_threshold_db": -38.0,
@@ -426,7 +535,63 @@ def interpolate_crop_center(
     return float(cx_samples[idx0] + smooth_frac * (cx_samples[idx1] - cx_samples[idx0]))
 
 
-def analyze_active_speaker_centers(
+def compute_punch_zoom_factor(
+    t_out: float,
+    cut_out_times: list[float],
+    segment_cut_times: list[float],
+    *,
+    enabled: bool = True,
+) -> float:
+    """
+    Restrained dynamic zoom:
+    1) Subtle 1.00 <-> 1.045 alternation across silence/jump cuts so monologue cuts feel intentional.
+    2) Gentle 1.0 -> 1.07 cosine push during long unbroken holds (>2.8s after last cut), resetting cleanly on cuts.
+    """
+    if not enabled:
+        return 1.0
+    seg_idx = sum(1 for c in segment_cut_times if t_out >= c - 1e-4)
+    base_zoom = 1.045 if (seg_idx % 2 == 1) else 1.0
+    all_cuts = sorted(set(cut_out_times) | set(segment_cut_times))
+    last_cut = max((c for c in all_cuts if c <= t_out + 1e-4), default=0.0)
+    elapsed = max(0.0, t_out - last_cut)
+    if elapsed <= 2.8:
+        return base_zoom
+    push = min(1.0, (elapsed - 2.8) / 2.2)
+    smooth_push = 0.5 - 0.5 * float(np.cos(np.pi * push))
+    return min(1.09, base_zoom + 0.045 * smooth_push)
+
+
+def _compose_dual_split_frame(
+    frame: np.ndarray,
+    left_cx: float,
+    right_cx: float,
+    target_w: int,
+    target_h: int,
+) -> np.ndarray:
+    """Render stacked top/bottom 9:16 split-screen framing left speaker above right speaker with 4px divider."""
+    src_h, src_w = frame.shape[:2]
+    div_h = max(2, min(6, target_h // 400))
+    top_h = (target_h - div_h) // 2
+    bot_h = target_h - div_h - top_h
+
+    def _crop_pane(cx_norm: float, out_h: int) -> np.ndarray:
+        aspect = target_w / max(1, out_h)
+        cw = min(src_w, max(2, int(round((src_h * aspect) / 2.0)) * 2))
+        ch = min(src_h, max(2, int(round((cw / aspect) / 2.0)) * 2))
+        x_center = int(round(max(0.0, min(1.0, cx_norm)) * src_w))
+        x0 = max(0, min(src_w - cw, x_center - cw // 2))
+        y0 = max(0, min(src_h - ch, int(round((src_h - ch) * 0.25))))
+        sub = frame[y0 : y0 + ch, x0 : x0 + cw]
+        return cv2.resize(sub, (target_w, out_h), interpolation=cv2.INTER_LINEAR)
+
+    canvas = np.zeros((target_h, target_w, 3), dtype=np.uint8)
+    canvas[:top_h] = _crop_pane(left_cx, top_h)
+    canvas[top_h : top_h + div_h] = (26, 20, 15)  # Subtle dark slate divider (BGR #0f141a)
+    canvas[top_h + div_h :] = _crop_pane(right_cx, bot_h)
+    return canvas
+
+
+def analyze_framing_timeline(
     video_path: Path,
     keep_segments: list[KeepSegment],
     scene_cuts: list[float],
@@ -438,24 +603,27 @@ def analyze_active_speaker_centers(
     smoothing_alpha: float = 0.14,
     sample_fps: float = 3.0,
     analysis_width: int = 480,
-) -> tuple[list[float], float]:
+) -> dict[str, Any]:
     """
-    Sample frames across keep_segments and return normalized horizontal crop center cx(t) in [0, 1]
-    along with sample step dt_sec.
-    Uses MediaPipe FaceLandmarker + spatial track matching + audio RMS speech gating + dwell hysteresis.
+    Sample frames across keep_segments and return smoothed active-speaker centers AND
+    left/right dual-speaker tracks so both active tracking and split-screen layouts work smoothly.
     """
     total_out_dur = keep_segments[-1].out_end if keep_segments else 1.0
     dt = 1.0 / max(1.0, sample_fps)
     n_samples = max(2, int(np.ceil(total_out_dur / dt)) + 1)
 
     if crop_mode == "center":
-        return [max(0.0, min(1.0, 0.5 + crop_x_bias * 0.35))] * n_samples, dt
+        cx = [max(0.0, min(1.0, 0.5 + crop_x_bias * 0.35))] * n_samples
+        return {"cx_samples": cx, "left_samples": [0.28] * n_samples, "right_samples": [0.72] * n_samples, "dual_speaker_ratio": 0.0, "dt": dt}
     if crop_mode == "left":
-        return [0.28] * n_samples, dt
+        cx = [0.28] * n_samples
+        return {"cx_samples": cx, "left_samples": [0.28] * n_samples, "right_samples": [0.72] * n_samples, "dual_speaker_ratio": 0.0, "dt": dt}
     if crop_mode == "right":
-        return [0.72] * n_samples, dt
+        cx = [0.72] * n_samples
+        return {"cx_samples": cx, "left_samples": [0.28] * n_samples, "right_samples": [0.72] * n_samples, "dual_speaker_ratio": 0.0, "dt": dt}
     if crop_mode == "custom":
-        return [max(0.0, min(1.0, 0.5 + crop_x_bias * 0.45))] * n_samples, dt
+        cx = [max(0.0, min(1.0, 0.5 + crop_x_bias * 0.45))] * n_samples
+        return {"cx_samples": cx, "left_samples": [0.28] * n_samples, "right_samples": [0.72] * n_samples, "dual_speaker_ratio": 0.0, "dt": dt}
 
     def _out_to_src(t_out: float) -> float:
         for ks in keep_segments:
@@ -499,7 +667,7 @@ def analyze_active_speaker_centers(
         haar = cv2.CascadeClassifier(str(haar_xml))
 
     cap = cv2.VideoCapture(str(video_path))
-    raw_targets: list[tuple[float, float | None]] = []
+    raw_targets: list[tuple[float, float | None, tuple[float, float] | None]] = []
     # Tracked face identities: list of (track_id, last_cx, last_lip_gap)
     prev_tracks: list[tuple[int, float, float]] = []
     next_track_id = 1
@@ -516,7 +684,7 @@ def analyze_active_speaker_centers(
             cap.set(cv2.CAP_PROP_POS_MSEC, src_t * 1000.0)
             ok, frame = cap.read()
             if not ok or frame is None:
-                raw_targets.append((src_t, None))
+                raw_targets.append((src_t, None, None))
                 continue
 
             speech_active = True
@@ -531,6 +699,7 @@ def analyze_active_speaker_centers(
                 small = frame
 
             detected_cx: float | None = None
+            detected_pair: tuple[float, float] | None = None
             sh, sw = small.shape[:2]
 
             if landmarker is not None:
@@ -588,6 +757,10 @@ def analyze_active_speaker_centers(
 
                 prev_tracks = updated_tracks
                 if candidates_frame:
+                    # Capture left/right pair when 2+ separated speakers appear simultaneously
+                    xs_sorted = sorted(c[1] for c in candidates_frame)
+                    if len(xs_sorted) >= 2 and (xs_sorted[-1] - xs_sorted[0]) >= 0.22:
+                        detected_pair = (float(xs_sorted[0]), float(xs_sorted[-1]))
                     # Dwell hysteresis prevents rapid camera ping-pong on brief nods or silent frames
                     top_tid, top_cx, _, top_score = max(candidates_frame, key=lambda c: c[3])
                     cur_entry = next((c for c in candidates_frame if c[0] == active_track_id), None)
@@ -624,13 +797,18 @@ def analyze_active_speaker_centers(
                 mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
                 res = detector.detect(mp_img)
                 best_area = -1.0
+                det_xs: list[float] = []
                 for det in res.detections or []:
                     bb = det.bounding_box
                     cx = (bb.origin_x + bb.width * 0.5) / max(1, sw)
+                    det_xs.append(float(cx))
                     area = (bb.width * bb.height) / max(1, sw * sh)
                     if area > best_area:
                         best_area = area
                         detected_cx = float(cx)
+                det_xs.sort()
+                if len(det_xs) >= 2 and (det_xs[-1] - det_xs[0]) >= 0.22:
+                    detected_pair = (det_xs[0], det_xs[-1])
 
             if detected_cx is None and haar is not None:
                 gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
@@ -639,8 +817,10 @@ def analyze_active_speaker_centers(
                 sh, sw = gray.shape
                 faces = haar.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(20, 20))
                 best_score = -1.0
+                haar_xs: list[float] = []
                 for (fx, fy, fbw, fbh) in faces:
                     cx = (fx + fbw * 0.5) / max(1, sw)
+                    haar_xs.append(float(cx))
                     area = (fbw * fbh) / max(1, sw * sh)
                     motion = 0.0
                     if prev_gray_small is not None and prev_gray_small.shape == gray.shape:
@@ -658,11 +838,14 @@ def analyze_active_speaker_centers(
                     if score > best_score:
                         best_score = score
                         detected_cx = float(cx)
+                haar_xs.sort()
+                if len(haar_xs) >= 2 and (haar_xs[-1] - haar_xs[0]) >= 0.22:
+                    detected_pair = (haar_xs[0], haar_xs[-1])
                 prev_gray_small = gray
 
             if detected_cx is not None:
                 detected_cx = max(0.0, min(1.0, detected_cx + crop_x_bias * 0.25))
-            raw_targets.append((src_t, detected_cx))
+            raw_targets.append((src_t, detected_cx, detected_pair))
     finally:
         cap.release()
         if landmarker is not None:
@@ -673,11 +856,16 @@ def analyze_active_speaker_centers(
 
     default_cx = max(0.0, min(1.0, 0.5 + crop_x_bias * 0.35))
     smoothed: list[float] = []
-    current_cx = next((cx for _, cx in raw_targets if cx is not None), default_cx)
+    left_samples: list[float] = []
+    right_samples: list[float] = []
+    current_cx = next((cx for _, cx, _ in raw_targets if cx is not None), default_cx)
+    first_pair = next((p for _, _, p in raw_targets if p is not None), (0.28, 0.72))
+    cur_left, cur_right = first_pair
+    dual_frames = 0
     prev_src_t = raw_targets[0][0] if raw_targets else 0.0
     max_step = max(0.03, 0.22 * dt)
 
-    for src_t, target_cx in raw_targets:
+    for src_t, target_cx, pair in raw_targets:
         crossed_cut = any(prev_src_t < cut <= src_t for cut in scene_cuts)
         if target_cx is not None:
             if crossed_cut:
@@ -689,10 +877,57 @@ def analyze_active_speaker_centers(
         else:
             current_cx = current_cx + (smoothing_alpha * 0.25) * (default_cx - current_cx)
 
+        if pair is not None:
+            dual_frames += 1
+            if crossed_cut:
+                cur_left, cur_right = pair
+            else:
+                cur_left += min(max_step, max(-max_step, smoothing_alpha * (pair[0] - cur_left)))
+                cur_right += min(max_step, max(-max_step, smoothing_alpha * (pair[1] - cur_right)))
+
         smoothed.append(round(max(0.0, min(1.0, current_cx)), 4))
+        left_samples.append(round(max(0.05, min(0.95, cur_left)), 4))
+        right_samples.append(round(max(0.05, min(0.95, cur_right)), 4))
         prev_src_t = src_t
 
-    return smoothed, dt
+    return {
+        "cx_samples": smoothed,
+        "left_samples": left_samples,
+        "right_samples": right_samples,
+        "dual_speaker_ratio": round(dual_frames / max(1, len(raw_targets)), 3),
+        "dt": dt,
+    }
+
+
+def analyze_active_speaker_centers(
+    video_path: Path,
+    keep_segments: list[KeepSegment],
+    scene_cuts: list[float],
+    models_dir: Path,
+    *,
+    wav_path: Path | None = None,
+    crop_mode: str = "auto_active_speaker",
+    crop_x_bias: float = 0.0,
+    smoothing_alpha: float = 0.14,
+    sample_fps: float = 3.0,
+    analysis_width: int = 480,
+    include_framing: bool = False,
+) -> tuple[list[float], float] | dict[str, Any]:
+    res = analyze_framing_timeline(
+        video_path,
+        keep_segments,
+        scene_cuts,
+        models_dir,
+        wav_path=wav_path,
+        crop_mode=crop_mode,
+        crop_x_bias=crop_x_bias,
+        smoothing_alpha=smoothing_alpha,
+        sample_fps=sample_fps,
+        analysis_width=analysis_width,
+    )
+    if include_framing:
+        return res
+    return res["cx_samples"], res["dt"]
 
 
 def _group_word_chunks(words: list[dict[str, Any]], max_words: int = 3) -> list[dict[str, Any]]:
@@ -738,28 +973,62 @@ def _blend(canvas: np.ndarray, overlay: Overlay, y_offset: int = 0) -> None:
     roi[:] = (roi.astype(np.uint16) * inv + fg) // 255
 
 
+_EMPHASIS_WORDS = {
+    "secret", "truth", "never", "always", "mistake", "warning", "free", "proof",
+    "growth", "profit", "revenue", "million", "billion", "crore", "lakh",
+    "stop", "fastest", "biggest", "shocking", "exposed", "myth", "sach", "raaz",
+}
+
+
+def _is_emphasis_token(word: str, campaign_terms: set[str] | None = None) -> bool:
+    clean = re.sub(r"[^A-Za-z0-9%$₹]+", "", word).lower()
+    if not clean:
+        return False
+    if any(ch.isdigit() or ch in "%$₹" for ch in word):
+        return True
+    if clean in _EMPHASIS_WORDS:
+        return True
+    if campaign_terms and clean in campaign_terms:
+        return True
+    return False
+
+
+def _scale_safe_zone(safe_zone: PlatformSafeZone, scale_factor: float) -> PlatformSafeZone:
+    if scale_factor == 1.0:
+        return safe_zone
+    return PlatformSafeZone(
+        name=safe_zone.name,
+        top_px=max(12, int(round(safe_zone.top_px * scale_factor))),
+        bottom_px=max(24, int(round(safe_zone.bottom_px * scale_factor))),
+        left_px=max(12, int(round(safe_zone.left_px * scale_factor))),
+        right_px=max(24, int(round(safe_zone.right_px * scale_factor))),
+    )
+
+
 def _render_top_overlay_strip(
     width: int,
     disclosure_text: str | None,
     brand_badge_text: str | None,
     position: str = "top_left",
     safe_zone: PlatformSafeZone | None = None,
+    scale_factor: float = 1.0,
 ) -> Overlay | None:
     if not disclosure_text and not brand_badge_text:
         return None
-    sz = safe_zone or PLATFORM_SAFE_ZONES["universal_vertical"]
-    strip_h = sz.top_px + 95
+    sz = _scale_safe_zone(safe_zone or PLATFORM_SAFE_ZONES["universal_vertical"], scale_factor)
+    strip_h = sz.top_px + max(48, int(round(95 * scale_factor)))
     img = Image.new("RGBA", (width, strip_h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     label_parts = [p for p in (brand_badge_text, disclosure_text) if p]
     text = "  •  ".join(label_parts)
-    font = _load_font(26, devanagari=_contains_devanagari(text))
+    font = _load_font(max(12, int(round(26 * scale_factor))), devanagari=_contains_devanagari(text))
 
     bbox = draw.textbbox((0, 0), text, font=font)
     tw = bbox[2] - bbox[0]
     th = bbox[3] - bbox[1]
-    pad_x, pad_y = 20, 10
-    safe_avail_w = max(240, width - sz.left_px - sz.right_px)
+    pad_x = max(8, int(round(20 * scale_factor)))
+    pad_y = max(4, int(round(10 * scale_factor)))
+    safe_avail_w = max(int(round(240 * scale_factor)), width - sz.left_px - sz.right_px)
     pill_w = min(safe_avail_w, tw + pad_x * 2)
     pill_h = th + pad_y * 2
 
@@ -770,12 +1039,12 @@ def _render_top_overlay_strip(
     y0 = sz.top_px
     draw.rounded_rectangle(
         [x0, y0, x0 + pill_w, y0 + pill_h],
-        radius=16,
+        radius=max(6, int(round(16 * scale_factor))),
         fill=(12, 16, 24, 185),
         outline=(255, 255, 255, 70),
-        width=2,
+        width=max(1, int(round(2 * scale_factor))),
     )
-    draw.text((x0 + pad_x, y0 + pad_y - 2), text, font=font, fill=(248, 250, 252, 242))
+    draw.text((x0 + pad_x, y0 + pad_y - 1), text, font=font, fill=(248, 250, 252, 242))
     return _prepare_cached_overlay(img)
 
 
@@ -789,86 +1058,111 @@ def _render_subtitle_strip(
     primary_color: str,
     highlight_color: str,
     safe_zone: PlatformSafeZone | None = None,
+    scale_factor: float = 1.0,
+    emphasis_terms: set[str] | None = None,
 ) -> Overlay:
-    sz = safe_zone or PLATFORM_SAFE_ZONES["universal_vertical"]
+    sz = _scale_safe_zone(safe_zone or PLATFORM_SAFE_ZONES["universal_vertical"], scale_factor)
     img = Image.new("RGBA", (width, strip_h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     full_chunk_text = " ".join(str(w.get("word", "")) for w in chunk_words)
     has_dev = _contains_devanagari(full_chunk_text)
-    base_font = _load_font(font_size, devanagari=has_dev)
-    pop_font = _load_font(int(font_size * 1.10), devanagari=has_dev) if style == "bold_pop" else base_font
+    scaled_font_px = max(14, int(round(font_size * scale_factor)))
+    base_font = _load_font(scaled_font_px, devanagari=has_dev)
+    pop_font = _load_font(int(scaled_font_px * 1.11), devanagari=has_dev) if style in {"bold_pop", "karaoke_pill"} else base_font
 
     primary_rgba = _hex_to_rgba(primary_color, 255)
     highlight_rgba = _hex_to_rgba(highlight_color, 255)
+    # Soft complementary keyword-emphasis color derived by mixing primary and highlight
+    emph_rgba = (
+        int(primary_rgba[0] * 0.35 + highlight_rgba[0] * 0.65),
+        int(primary_rgba[1] * 0.35 + highlight_rgba[1] * 0.65),
+        int(primary_rgba[2] * 0.35 + highlight_rgba[2] * 0.65),
+        255,
+    )
 
     safe_left = sz.left_px
     safe_right = width - sz.right_px
-    max_line_w = max(320, safe_right - safe_left)
-    gap_px = 16
+    max_line_w = max(int(round(320 * scale_factor)), safe_right - safe_left)
+    gap_px = max(6, int(round(16 * scale_factor)))
+    stroke_w = max(2, int(round((3 if style == "clean_caption" else 5) * scale_factor)))
 
     # Wrap tokens into 1-2 lines strictly inside platform safe-zone width
-    lines: list[list[tuple[str, Any, tuple[int, int, int, int], bool, int, int]]] = []
-    cur_line: list[tuple[str, Any, tuple[int, int, int, int], bool, int, int]] = []
+    lines: list[list[tuple[str, Any, tuple[int, int, int, int], bool, bool, int, int]]] = []
+    cur_line: list[tuple[str, Any, tuple[int, int, int, int], bool, bool, int, int]] = []
     cur_w = 0
     for idx, w in enumerate(chunk_words):
         raw_txt = str(w["word"])
         txt = raw_txt.upper() if (style in ("karaoke_pill", "bold_pop") and not has_dev) else raw_txt
         is_active = idx == active_word_idx
-        fnt = pop_font if is_active else base_font
-        col = highlight_rgba if is_active else primary_rgba
-        bb = draw.textbbox((0, 0), txt, font=fnt, stroke_width=5)
+        is_emph = (not is_active) and _is_emphasis_token(raw_txt, emphasis_terms)
+        fnt = pop_font if (is_active or (is_emph and style == "bold_pop")) else base_font
+        col = highlight_rgba if is_active else (emph_rgba if is_emph else primary_rgba)
+        bb = draw.textbbox((0, 0), txt, font=fnt, stroke_width=stroke_w)
         tw = bb[2] - bb[0]
         th = bb[3] - bb[1]
         add_w = tw + (gap_px if cur_line else 0)
         if cur_line and cur_w + add_w > max_line_w:
             lines.append(cur_line)
-            cur_line = [(txt, fnt, col, is_active, tw, th)]
+            cur_line = [(txt, fnt, col, is_active, is_emph, tw, th)]
             cur_w = tw
         else:
-            cur_line.append((txt, fnt, col, is_active, tw, th))
+            cur_line.append((txt, fnt, col, is_active, is_emph, tw, th))
             cur_w += add_w
     if cur_line:
         lines.append(cur_line)
 
-    line_heights = [max((tok[5] for tok in ln), default=font_size) for ln in lines]
-    line_gap = 18
+    line_heights = [max((tok[6] for tok in ln), default=scaled_font_px) for ln in lines]
+    line_gap = max(6, int(round(18 * scale_factor)))
     total_block_h = sum(line_heights) + line_gap * max(0, len(lines) - 1)
     max_line_actual_w = max(
-        (sum(tok[4] for tok in ln) + gap_px * max(0, len(ln) - 1) for ln in lines),
-        default=100,
+        (sum(tok[5] for tok in ln) + gap_px * max(0, len(ln) - 1) for ln in lines),
+        default=max(40, int(round(100 * scale_factor))),
     )
 
     if style == "minimal_bar":
-        bar_w = min(max_line_w + 36, max_line_actual_w + 48)
+        pad_bar = max(12, int(round(36 * scale_factor)))
+        bar_w = min(max_line_w + pad_bar, max_line_actual_w + int(round(48 * scale_factor)))
         bx0 = safe_left + max(0, (max_line_w - bar_w) // 2)
-        by0 = max(4, (strip_h - total_block_h) // 2 - 16)
+        by0 = max(2, (strip_h - total_block_h) // 2 - int(round(16 * scale_factor)))
         draw.rounded_rectangle(
-            [bx0, by0, bx0 + bar_w, min(strip_h - 4, by0 + total_block_h + 32)],
-            radius=20,
-            fill=(10, 12, 18, 195),
+            [bx0, by0, bx0 + bar_w, min(strip_h - 2, by0 + total_block_h + int(round(32 * scale_factor)))],
+            radius=max(6, int(round(20 * scale_factor))),
+            fill=(10, 12, 18, 200),
         )
 
-    y_cursor = max(8, (strip_h - total_block_h) // 2)
+    y_cursor = max(4, (strip_h - total_block_h) // 2)
+    shadow_off = max(1, int(round(3 * scale_factor)))
     for ln_idx, ln in enumerate(lines):
-        ln_w = sum(tok[4] for tok in ln) + gap_px * max(0, len(ln) - 1)
+        ln_w = sum(tok[5] for tok in ln) + gap_px * max(0, len(ln) - 1)
         ln_h = line_heights[ln_idx]
         cursor_x = safe_left + max(0, (max_line_w - ln_w) // 2)
-        for txt, fnt, col, is_active, tw, th in ln:
-            y_pos = y_cursor - (4 if (is_active and style == "bold_pop") else 0)
+        for txt, fnt, col, is_active, is_emph, tw, th in ln:
+            y_pos = y_cursor - (int(round(4 * scale_factor)) if (is_active and style == "bold_pop") else 0)
             if is_active and style == "karaoke_pill":
+                px = max(4, int(round(10 * scale_factor)))
+                py = max(3, int(round(6 * scale_factor)))
                 draw.rounded_rectangle(
-                    [cursor_x - 10, y_pos - 6, cursor_x + tw + 10, y_pos + th + 10],
-                    radius=14,
-                    fill=(15, 23, 42, 225),
+                    [cursor_x - px, y_pos - py, cursor_x + tw + px, y_pos + th + px],
+                    radius=max(5, int(round(14 * scale_factor))),
+                    fill=(15, 23, 42, 228),
                     outline=highlight_rgba,
-                    width=2,
+                    width=max(1, int(round(2 * scale_factor))),
                 )
+            # Soft drop shadow improves legibility on high-contrast footage, especially for clean_caption
+            draw.text(
+                (cursor_x + shadow_off, y_pos + shadow_off),
+                txt,
+                font=fnt,
+                fill=(4, 6, 12, 165),
+                stroke_width=stroke_w,
+                stroke_fill=(4, 6, 12, 165),
+            )
             draw.text(
                 (cursor_x, y_pos),
                 txt,
                 font=fnt,
                 fill=col,
-                stroke_width=5,
+                stroke_width=stroke_w,
                 stroke_fill=(8, 10, 14, 245),
             )
             cursor_x += tw + gap_px
@@ -895,11 +1189,17 @@ class EditorService:
 
     def seed_default_templates(self) -> None:
         with self.db.session() as session:
-            existing = session.scalars(select(EditingTemplate.id).limit(1)).first()
-            if existing is not None:
-                return
+            existing_names = set(session.scalars(select(EditingTemplate.name)).all())
+            has_any_default = session.scalar(
+                select(EditingTemplate.id).where(EditingTemplate.is_default.is_(True)).limit(1)
+            )
             for tpl in DEFAULT_TEMPLATES:
-                session.add(EditingTemplate(**tpl))
+                if tpl["name"] in existing_names:
+                    continue
+                payload = dict(tpl)
+                if has_any_default is not None:
+                    payload["is_default"] = False
+                session.add(EditingTemplate(**payload))
 
     def list_templates(self) -> list[dict[str, Any]]:
         with self.db.session() as session:
@@ -912,11 +1212,14 @@ class EditorService:
             "id": t.id,
             "name": t.name,
             "description": t.description,
+            "preset_category": getattr(t, "preset_category", "podcast"),
             "aspect_ratio": t.aspect_ratio,
             "target_width": t.target_width,
             "target_height": t.target_height,
             "framing_mode": t.framing_mode,
             "smoothing_alpha": t.smoothing_alpha,
+            "punch_in_zoom": getattr(t, "punch_in_zoom", True),
+            "split_screen_enabled": getattr(t, "split_screen_enabled", True),
             "remove_silence": t.remove_silence,
             "min_silence_ms": t.min_silence_ms,
             "silence_threshold_db": t.silence_threshold_db,
@@ -980,6 +1283,10 @@ class EditorService:
         trim_start_sec: float | None = None,
         trim_end_sec: float | None = None,
         platform_target: str | None = None,
+        render_quality: str = "final",
+        broll_path: str | None = None,
+        broll_start_sec: float | None = None,
+        broll_end_sec: float | None = None,
     ) -> dict[str, Any]:
         with self.db.session() as session:
             src = session.get(SourceMedia, source_id)
@@ -1018,13 +1325,14 @@ class EditorService:
 
             hashtags = json.loads(campaign.required_hashtags_json or "[]") if campaign else []
             clip_title = (title or (moment.suggested_title if moment else f"Clip from {src.title}"))[:255]
-            desc_base = moment.hook_line if moment else src.title
+            desc_base = (getattr(moment, "suggested_description", "") or moment.hook_line) if moment else src.title
             if hashtags:
                 desc_base = f"{desc_base}\n\n{' '.join(hashtags)}"
 
             eff_platform_target = platform_target or (
                 campaign.platform if (campaign and campaign.platform in PLATFORM_SAFE_ZONES) else "universal_vertical"
             )
+            eff_quality = "draft" if render_quality == "draft" else "final"
             clip = Clip(
                 source_id=source_id,
                 campaign_id=eff_campaign_id,
@@ -1038,6 +1346,10 @@ class EditorService:
                 crop_mode=tpl.framing_mode if tpl else "auto_active_speaker",
                 remove_silence=tpl.remove_silence if tpl else True,
                 platform_target=eff_platform_target,
+                render_quality=eff_quality,
+                broll_path=broll_path,
+                broll_start_sec=broll_start_sec,
+                broll_end_sec=broll_end_sec,
                 disclosure_text_override=(campaign.disclosure_text if (campaign and campaign.disclosure_required) else None),
             )
             if moment:
@@ -1069,8 +1381,12 @@ class EditorService:
             "platform_target": getattr(c, "platform_target", "universal_vertical"),
             "compliance_attestations": json.loads(getattr(c, "compliance_attestations_json", "{}") or "{}"),
             "render_status": c.render_status,
+            "render_quality": getattr(c, "render_quality", "final"),
             "output_video_path": c.output_video_path,
             "thumbnail_path": c.thumbnail_path,
+            "broll_path": getattr(c, "broll_path", None),
+            "broll_start_sec": getattr(c, "broll_start_sec", None),
+            "broll_end_sec": getattr(c, "broll_end_sec", None),
             "rendered_duration_sec": c.rendered_duration_sec,
             "rendered_width": c.rendered_width,
             "rendered_height": c.rendered_height,
@@ -1090,8 +1406,11 @@ class EditorService:
     def render_clip(
         self,
         clip_id: int,
+        *,
+        quality: str = "final",
         progress_cb: Callable[[float, str], None] | None = None,
     ) -> dict[str, Any]:
+        eff_quality = "draft" if quality == "draft" else "final"
         with self.db.session(immediate=True) as session:
             clip = session.get(Clip, clip_id)
             if clip is None:
@@ -1100,12 +1419,13 @@ class EditorService:
             if clip.render_status == "rendering":
                 raise ValueError("A render is already in progress for this clip.")
             clip.render_status = "rendering"
+            clip.render_quality = eff_quality
             clip.render_error = None
             clip.review_status = "pending_review"
             clip.approved_at = clip.approved_by = None
         try:
             with ExitStack() as resources:
-                return self._render(clip_id, progress_cb, resources)
+                return self._render(clip_id, eff_quality, progress_cb, resources)
         except Exception as exc:
             with self.db.session() as session:
                 clip = session.get(Clip, clip_id)
@@ -1114,7 +1434,7 @@ class EditorService:
                     clip.render_error = str(exc)[:800]
             raise
 
-    def _render(self, clip_id, progress_cb, resources):
+    def _render(self, clip_id: int, quality: str, progress_cb, resources: ExitStack):
         with self.db.session() as session:
             clip = session.get(Clip, clip_id)
             if not clip:
@@ -1150,10 +1470,16 @@ class EditorService:
             remove_silence = bool(clip.remove_silence)
             captions_override = json.loads(clip.captions_override_json) if clip.captions_override_json else None
 
-            # Effective template settings
-            target_w = tpl.target_width if tpl else 1080
-            target_h = tpl.target_height if tpl else 1920
+            # Effective template & quality settings
+            base_w = tpl.target_width if tpl else 1080
+            base_h = tpl.target_height if tpl else 1920
+            eff_quality = "draft" if quality == "draft" else "final"
+            scale_factor = 0.5 if eff_quality == "draft" else 1.0
+            target_w = max(2, (int(round(base_w * scale_factor)) // 2) * 2)
+            target_h = max(2, (int(round(base_h * scale_factor)) // 2) * 2)
             smoothing_alpha = tpl.smoothing_alpha if tpl else 0.14
+            tpl_punch_zoom = bool(getattr(tpl, "punch_in_zoom", True)) if tpl else True
+            tpl_split_enabled = bool(getattr(tpl, "split_screen_enabled", True)) if tpl else True
             min_silence_ms = tpl.min_silence_ms if tpl else 750
             silence_thresh_db = tpl.silence_threshold_db if tpl else -38.0
             silence_pad_ms = tpl.silence_pad_ms if tpl else 160
@@ -1167,8 +1493,30 @@ class EditorService:
             show_disclosure = tpl.show_disclosure_overlay if tpl else True
             disclosure_pos = tpl.disclosure_position if tpl else "top_left"
             brand_badge = (tpl.brand_badge_text if (tpl and (not campaign or campaign.overlay_logo_allowed)) else None)
-            loudnorm_enabled = tpl.loudnorm_enabled if tpl else True
+            loudnorm_enabled = (tpl.loudnorm_enabled if tpl else True) and (eff_quality == "final")
 
+            emphasis_terms: set[str] = set()
+            if campaign is not None:
+                for kw_src in (campaign.brand_name, campaign.title):
+                    emphasis_terms.update(re.findall(r"[a-z0-9]{4,}", (kw_src or "").lower()))
+                for tag in json.loads(campaign.required_hashtags_json or "[]"):
+                    emphasis_terms.add(str(tag).lstrip("#").lower())
+
+            broll_path_str = getattr(clip, "broll_path", None)
+            broll_start = float(getattr(clip, "broll_start_sec", None) or 0.0)
+            broll_end = float(getattr(clip, "broll_end_sec", None) or 0.0)
+            broll_file: Path | None = None
+            if broll_path_str:
+                broll_file = Path(broll_path_str).expanduser().resolve()
+                if not broll_file.exists() or not broll_file.is_file():
+                    raise ValueError(f"Licensed B-roll file not found: {broll_file}")
+                broll_src_row = session.scalar(
+                    select(SourceMedia).where(
+                        (SourceMedia.managed_path == str(broll_file)) | (SourceMedia.original_path == str(broll_file))
+                    )
+                )
+                if broll_src_row is not None and not broll_src_row.permission_verified:
+                    raise ValueError("Configured B-roll asset must have verified usage permissions.")
             if campaign and campaign.platform in PLATFORM_SAFE_ZONES:
                 platform_target = campaign.platform
             else:
@@ -1213,11 +1561,12 @@ class EditorService:
             except Exception:
                 scene_cuts = []
         cut_out_times = _map_src_cuts_to_out_times(scene_cuts, keep_segments)
+        segment_cut_times = [round(ks.out_start, 4) for ks in keep_segments[1:]]
 
         if progress_cb:
             progress_cb(25.0, "tracking_active_speaker_mediapipe")
 
-        cx_samples, cx_dt = analyze_active_speaker_centers(
+        framing_res = analyze_active_speaker_centers(
             video_path,
             keep_segments,
             scene_cuts,
@@ -1228,14 +1577,30 @@ class EditorService:
             smoothing_alpha=smoothing_alpha,
             sample_fps=caps.cv_sample_fps,
             analysis_width=caps.cv_analysis_width,
+            include_framing=True,
         )
+        if isinstance(framing_res, dict):
+            framing = framing_res
+        else:
+            framing = {
+                "cx_samples": framing_res[0],
+                "left_samples": framing_res[0],
+                "right_samples": framing_res[0],
+                "dual_speaker_ratio": 0.0,
+                "dt": framing_res[1],
+            }
+        cx_samples = framing["cx_samples"]
+        left_samples = framing["left_samples"]
+        right_samples = framing["right_samples"]
+        cx_dt = float(framing["dt"])
 
         if progress_cb:
             progress_cb(45.0, "preparing_audio_and_overlays")
 
         self.settings.renders_dir.mkdir(parents=True, exist_ok=True)
         self.settings.thumbnails_dir.mkdir(parents=True, exist_ok=True)
-        out_mp4 = self.settings.renders_dir / f"clip_{clip_id}.mp4"
+        out_name = f"clip_{clip_id}_draft.mp4" if eff_quality == "draft" else f"clip_{clip_id}.mp4"
+        out_mp4 = self.settings.renders_dir / out_name
         tmp_mp4 = resources.enter_context(staged_file(self.settings.renders_dir, ".mp4"))
         tmp_audio = resources.enter_context(staged_file(self.settings.renders_dir, ".wav"))
         thumb_path = self.settings.thumbnails_dir / f"clip_{clip_id}.jpg"
@@ -1249,11 +1614,11 @@ class EditorService:
             for idx, ks in enumerate(keep_segments):
                 seg_dur = max(0.01, ks.src_end - ks.src_start)
                 fade_chain = ""
-                if len(keep_segments) > 1 and seg_dur > 0.04:
+                if seg_dur > 0.06:
                     fade_d = 0.012
-                    if idx > 0:
+                    if idx > 0 or len(keep_segments) == 1:
                         fade_chain += f",afade=t=in:st=0:d={fade_d:.3f}"
-                    if idx < len(keep_segments) - 1:
+                    if idx < len(keep_segments) - 1 or seg_dur >= 0.25:
                         fade_chain += f",afade=t=out:st={max(0.0, seg_dur - fade_d):.4f}:d={fade_d:.3f}"
                 audio_filters.append(
                     f"[in{idx}]atrim=start={ks.src_start-trim_start:.4f}:end={ks.src_end-trim_start:.4f},asetpts=PTS-STARTPTS{fade_chain}[a{idx}]"
@@ -1285,23 +1650,35 @@ class EditorService:
 
         # Probe source dimensions and color characteristics for HDR-to-SDR + BT.709 handling
         probe = probe_media(video_path, caps.ffprobe_path)
-        dec_h = min(probe.height, target_h) if probe.height > target_h else probe.height
+        dec_h = min(probe.height, target_h) if eff_quality == "draft" else (min(probe.height, target_h) if probe.height > target_h else probe.height)
         if dec_h <= 0:
-            dec_h = 720
+            dec_h = 480 if eff_quality == "draft" else 720
         dec_w = int(round((probe.width * (dec_h / max(1, probe.height))) / 2.0)) * 2
         if dec_w <= 0:
-            dec_w = 1280
+            dec_w = 854 if eff_quality == "draft" else 1280
 
-        out_fps = min(30.0, max(15.0, src_fps))
+        use_split_screen = (
+            crop_mode == "split_screen"
+            or (crop_mode == "auto_layout" and tpl_split_enabled and dec_w > dec_h and framing["dual_speaker_ratio"] >= 0.35)
+        )
+
+        out_fps = min(24.0 if eff_quality == "draft" else 30.0, max(15.0, src_fps))
         span_dur = trim_end - trim_start
 
-        # Prepare subtitle overlay cache strictly inside platform safe zones
+        # Prepare subtitle overlay cache strictly inside scaled platform safe zones
         chunks = _group_word_chunks(words_for_captions, max_words=max_words_line) if sub_enabled else []
-        sub_strip_h = 280
-        max_safe_sub_y0 = max(safe_zone.top_px + 120, target_h - safe_zone.bottom_px - sub_strip_h)
-        sub_y0 = max(safe_zone.top_px + 120, min(max_safe_sub_y0, int(target_h * sub_y_pct) - sub_strip_h // 2))
+        sub_strip_h = max(90, int(round(280 * scale_factor)))
+        scaled_sz = _scale_safe_zone(safe_zone, scale_factor)
+        min_sub_top = scaled_sz.top_px + int(round(120 * scale_factor))
+        max_safe_sub_y0 = max(min_sub_top, target_h - scaled_sz.bottom_px - sub_strip_h)
+        sub_y0 = max(min_sub_top, min(max_safe_sub_y0, int(target_h * sub_y_pct) - sub_strip_h // 2))
         top_overlay = _render_top_overlay_strip(
-            target_w, disclosure_text, brand_badge, disclosure_pos, safe_zone=safe_zone
+            target_w,
+            disclosure_text,
+            brand_badge,
+            disclosure_pos,
+            safe_zone=safe_zone,
+            scale_factor=scale_factor,
         )
         sub_cache = {}
         caption_cursor = 0
@@ -1331,6 +1708,8 @@ class EditorService:
                             sub_primary,
                             sub_highlight,
                             safe_zone=safe_zone,
+                            scale_factor=scale_factor,
+                            emphasis_terms=emphasis_terms,
                         )
                     return sub_cache[key]
             return None
@@ -1364,7 +1743,7 @@ class EditorService:
             "pipe:1",
         ]
 
-        enc_args = build_ffmpeg_encoder_args(caps.video_encoder)
+        enc_args = build_ffmpeg_encoder_args(caps.video_encoder, quality_preset=eff_quality)
         encode_cmd = [
             ffmpeg, "-y",
             "-f", "rawvideo",
@@ -1409,6 +1788,25 @@ class EditorService:
         dec_proc, dec_log = start_process(decode_cmd, stdout=subprocess.PIPE)
         enc_proc, enc_log = start_process(encode_cmd, stdin=subprocess.PIPE)
 
+        broll_proc = None
+        broll_frame_bytes = target_w * target_h * 3
+        has_broll = bool(broll_file and broll_end > broll_start and broll_start < out_duration and broll_end > 0.0)
+        if has_broll and broll_file is not None:
+            broll_cmd = [
+                ffmpeg,
+                "-stream_loop", "-1",
+                "-i", str(broll_file),
+                "-vf", (
+                    f"fps={out_fps:.3f},"
+                    f"scale={target_w}:{target_h}:force_original_aspect_ratio=increase:in_color_matrix=auto:out_color_matrix=bt709,"
+                    f"crop={target_w}:{target_h},format=bgr24"
+                ),
+                "-f", "rawvideo",
+                "-pix_fmt", "bgr24",
+                "pipe:1",
+            ]
+            broll_proc, _ = start_process(broll_cmd, stdout=subprocess.PIPE)
+
         frame_bytes = dec_w * dec_h * 3
         crop_h = dec_h
         crop_w = min(dec_w, max(2, int(round((crop_h * target_w / target_h) / 2.0)) * 2))
@@ -1438,28 +1836,52 @@ class EditorService:
                 wanted = segment.src_start + t_out - segment.out_start
                 if src_t + 0.5 / out_fps < wanted:
                     continue
-                cx = interpolate_crop_center(cx_samples, cx_dt, t_out, cut_out_times)
 
                 frame = np.frombuffer(raw, dtype=np.uint8).reshape((dec_h, dec_w, 3))
-                x_center = int(round(cx * dec_w))
-                x0 = max(0, min(dec_w - crop_w, x_center - crop_w // 2))
-                cropped = frame[:, x0 : x0 + crop_w]
-
-                if cropped.shape[1] != target_w or cropped.shape[0] != target_h:
-                    # Handle portrait or narrower-than-9:16 sources cleanly by scaling & padding if needed
-                    if dec_w / max(1, dec_h) < (target_w / target_h) * 0.95:
-                        scale_fit = min(target_w / cropped.shape[1], target_h / cropped.shape[0])
-                        nw = max(2, int(cropped.shape[1] * scale_fit))
-                        nh = max(2, int(cropped.shape[0] * scale_fit))
-                        resized = cv2.resize(cropped, (nw, nh), interpolation=cv2.INTER_LINEAR)
-                        canvas = np.zeros((target_h, target_w, 3), dtype=np.uint8)
-                        px = (target_w - nw) // 2
-                        py = (target_h - nh) // 2
-                        canvas[py : py + nh, px : px + nw] = resized
-                    else:
-                        canvas = cv2.resize(cropped, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+                if use_split_screen:
+                    lx = interpolate_crop_center(left_samples, cx_dt, t_out, cut_out_times)
+                    rx = interpolate_crop_center(right_samples, cx_dt, t_out, cut_out_times)
+                    canvas = _compose_dual_split_frame(frame, lx, rx, target_w, target_h)
                 else:
-                    canvas = cropped.copy()
+                    cx = interpolate_crop_center(cx_samples, cx_dt, t_out, cut_out_times)
+                    zoom = compute_punch_zoom_factor(
+                        t_out,
+                        cut_out_times,
+                        segment_cut_times,
+                        enabled=(tpl_punch_zoom and crop_mode not in {"center", "custom"} and dec_w >= dec_h),
+                    )
+                    zw = min(dec_w, max(2, int(round((crop_w / zoom) / 2.0)) * 2))
+                    zh = min(dec_h, max(2, int(round((crop_h / zoom) / 2.0)) * 2))
+                    x_center = int(round(cx * dec_w))
+                    x0 = max(0, min(dec_w - zw, x_center - zw // 2))
+                    y0 = max(0, min(dec_h - zh, int(round((dec_h - zh) * 0.35))))
+                    cropped = frame[y0 : y0 + zh, x0 : x0 + zw]
+
+                    if cropped.shape[1] != target_w or cropped.shape[0] != target_h:
+                        if dec_w / max(1, dec_h) < (target_w / target_h) * 0.95:
+                            scale_fit = min(target_w / cropped.shape[1], target_h / cropped.shape[0])
+                            nw = max(2, int(cropped.shape[1] * scale_fit))
+                            nh = max(2, int(cropped.shape[0] * scale_fit))
+                            resized = cv2.resize(cropped, (nw, nh), interpolation=cv2.INTER_LINEAR)
+                            canvas = np.zeros((target_h, target_w, 3), dtype=np.uint8)
+                            px = (target_w - nw) // 2
+                            py = (target_h - nh) // 2
+                            canvas[py : py + nh, px : px + nw] = resized
+                        else:
+                            canvas = cv2.resize(cropped, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+                    else:
+                        canvas = cropped.copy()
+
+                if has_broll and broll_proc is not None and broll_proc.stdout is not None and broll_start <= t_out <= broll_end:
+                    braw = broll_proc.stdout.read(broll_frame_bytes)
+                    if len(braw) == broll_frame_bytes:
+                        bframe = np.frombuffer(braw, dtype=np.uint8).reshape((target_h, target_w, 3))
+                        fade = min(1.0, (t_out - broll_start) / 0.25, (broll_end - t_out) / 0.25)
+                        fade = max(0.0, fade)
+                        if fade >= 0.99:
+                            canvas[:] = bframe
+                        elif fade > 0.01:
+                            cv2.addWeighted(bframe, fade, canvas, 1.0 - fade, 0.0, dst=canvas)
 
                 if top_overlay is not None:
                     _blend(canvas, top_overlay)
@@ -1488,6 +1910,10 @@ class EditorService:
             raise ValueError("Incomplete video decode. Check source integrity and the trim range.")
         out_probe = probe_media(tmp_mp4, caps.ffprobe_path)
         tmp_mp4.replace(out_mp4)
+        if eff_quality == "final":
+            stale_draft = self.settings.renders_dir / f"clip_{clip_id}_draft.mp4"
+            if stale_draft.exists():
+                stale_draft.unlink(missing_ok=True)
 
         # Generate thumbnail cleanly
         thumb_t = min(max(0.1, out_probe.duration_sec * 0.2), max(0.1, out_probe.duration_sec - 0.1))
@@ -1509,6 +1935,7 @@ class EditorService:
             if not clip:
                 raise KeyError(f"Clip {clip_id} disappeared during render.")
             clip.render_status = "rendered"
+            clip.render_quality = eff_quality
             clip.output_video_path = str(out_mp4)
             clip.thumbnail_path = str(thumb_path) if thumb_path.exists() else None
             clip.rendered_duration_sec = round(out_probe.duration_sec, 3)
@@ -1530,10 +1957,12 @@ class EditorService:
 
         return {
             "clip_id": clip_id,
+            "render_quality": eff_quality,
             "output_video_path": str(out_mp4),
             "duration_sec": round(out_probe.duration_sec, 3),
             "width": out_probe.width,
             "height": out_probe.height,
             "encoder_used": caps.video_encoder,
+            "layout_used": "split_screen" if use_split_screen else "single_speaker",
             "frames_rendered": out_frame_idx,
         }
