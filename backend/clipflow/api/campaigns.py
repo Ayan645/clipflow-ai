@@ -20,19 +20,31 @@ def list_campaigns(
     ctx: AppContainer = Depends(get_ctx),
 ):
     return ctx.campaigns.list_campaigns(
-        user_country=ctx.settings.user_country,
+        user_country=ctx.settings.effective_creator_country(),
         include_inactive=include_inactive,
+        creator_country=ctx.settings.effective_creator_country(),
+        audience_country=ctx.settings.audience_country,
     )
 
 
 @router.post("", status_code=201)
 def create_campaign(req: CampaignCreateRequest, ctx: AppContainer = Depends(get_ctx)):
-    return ctx.campaigns.create_campaign(req.model_dump(), user_country=ctx.settings.user_country)
+    return ctx.campaigns.create_campaign(
+        req.model_dump(),
+        user_country=ctx.settings.effective_creator_country(),
+        creator_country=ctx.settings.effective_creator_country(),
+        audience_country=ctx.settings.audience_country,
+    )
 
 
 @router.get("/{campaign_id}")
 def get_campaign(campaign_id: int, ctx: AppContainer = Depends(get_ctx)):
-    item = ctx.campaigns.get_campaign(campaign_id, user_country=ctx.settings.user_country)
+    item = ctx.campaigns.get_campaign(
+        campaign_id,
+        user_country=ctx.settings.effective_creator_country(),
+        creator_country=ctx.settings.effective_creator_country(),
+        audience_country=ctx.settings.audience_country,
+    )
     if not item:
         raise HTTPException(status_code=404, detail="Campaign not found")
     return item
@@ -44,7 +56,9 @@ def update_campaign(campaign_id: int, req: CampaignUpdateRequest, ctx: AppContai
         return ctx.campaigns.update_campaign(
             campaign_id,
             req.model_dump(exclude_unset=True),
-            user_country=ctx.settings.user_country,
+            user_country=ctx.settings.effective_creator_country(),
+            creator_country=ctx.settings.effective_creator_country(),
+            audience_country=ctx.settings.audience_country,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
@@ -63,8 +77,10 @@ def import_campaign_url(req: CampaignUrlImportRequest, ctx: AppContainer = Depen
     try:
         return ctx.campaigns.import_from_url(
             req.url,
-            user_country=ctx.settings.user_country,
+            user_country=ctx.settings.effective_creator_country(),
             overrides=req.overrides,
+            creator_country=ctx.settings.effective_creator_country(),
+            audience_country=ctx.settings.audience_country,
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
@@ -90,7 +106,9 @@ def sync_campaign_feed(req: CampaignFeedSyncRequest, ctx: AppContainer = Depends
             items=req.items,
             feed_url=req.feed_url,
             api_key=api_key,
-            user_country=ctx.settings.user_country,
+            user_country=ctx.settings.effective_creator_country(),
+            creator_country=ctx.settings.effective_creator_country(),
+            audience_country=ctx.settings.audience_country,
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))

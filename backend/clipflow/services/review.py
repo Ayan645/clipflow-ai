@@ -114,6 +114,7 @@ class ReviewService:
             "captions_override",
             "template_id",
             "campaign_id",
+            "platform_target",
         }
         changed_structural = False
         changed_metadata = False
@@ -145,6 +146,12 @@ class ReviewService:
                     if val != json.loads(clip.captions_override_json or "[]"):
                         clip.captions_override_json = json.dumps(val, ensure_ascii=False)
                         changed_structural = True
+                elif key == "compliance_attestations":
+                    att = {str(k): bool(v) for k, v in dict(val or {}).items()}
+                    old_att = json.loads(getattr(clip, "compliance_attestations_json", "{}") or "{}")
+                    if att != old_att:
+                        clip.compliance_attestations_json = json.dumps(att)
+                        changed_metadata = True
                 elif hasattr(clip, key):
                     if getattr(clip, key) != val and key in structural_fields:
                         changed_structural = True
@@ -174,8 +181,17 @@ class ReviewService:
             session.refresh(clip)
             return EditorService.serialize_clip(clip)
 
-    def validate_compliance(self, clip_id: int, user_country: str = "US", *, transaction=None) -> dict[str, Any]:
+    def validate_compliance(
+        self,
+        clip_id: int,
+        user_country: str | None = None,
+        *,
+        creator_country: str = "IN",
+        audience_country: str = "GLOBAL",
+        transaction=None,
+    ) -> dict[str, Any]:
         checks: list[dict[str, str]] = []
+        eff_creator = (user_country or creator_country or "IN").upper().strip()
         with (nullcontext(transaction) if transaction is not None else self.db.session(immediate=True)) as session:
             clip = session.get(Clip, clip_id)
             if not clip:
@@ -249,7 +265,12 @@ class ReviewService:
                     pass
 
             if campaign is not None:
-                c_eval = evaluate_campaign_metrics(campaign, user_country=user_country)
+                c_eval = evaluate_campaign_metrics(
+                    campaign,
+                    user_country=user_country,
+                    creator_country=eff_creator,
+                    audience_country=audience_country,
+                )
                 if not c_eval["eligible_for_user"]:
                     checks.append({
                         "rule_id": "campaign_active_eligible",
@@ -260,7 +281,10 @@ class ReviewService:
                     checks.append({
                         "rule_id": "campaign_active_eligible",
                         "severity": "pass",
-                        "message": f"Campaign '{campaign.title}' is active and eligible in {user_country}.",
+                        "message": (
+                            f"Campaign '{campaign.title}' is active and eligible "
+                            f"(creator={eff_creator}, audience={audience_country})."
+                        ),
                     })
 
                 if eff_dur < campaign.min_clip_duration_sec or eff_dur > campaign.max_clip_duration_sec:
@@ -333,6 +357,91 @@ class ReviewService:
                         "severity": "pass",
                         "message": "No forbidden campaign words detected.",
                     })
+
+                attestations = json.loads(getattr(clip, "compliance_attestations_json", "{}") or "{}")
+                unverified_fields = [
+                    str(f).strip()
+                    for f in json.loads(getattr(campaign, "unverified_fields_json", "[]") or "[]")
+                    if str(f).strip()
+                ]
+                pending_unverified = [
+                    f for f in unverified_fields if not (attestations.get(f) or attestations.get(f"verified_{f}"))
+                ]
+                if pending_unverified:
+                    checks.append({
+                        "rule_id": "unverified_campaign_terms",
+                        "severity": "error",
+                        "message": (
+                            "Campaign contains unverified requirements ("
+                            + ", ".join(pending_unverified)
+                            + "); verify campaign page and attest explicitly before approval."
+                        ),
+                    })
+
+                aspect_req = (campaign.aspect_ratio or "").strip().lower()
+                if aspect_req in {"", "unknown", "tbd", "unverified"}:
+                    checks.append({
+                        "rule_id": "aspect_ratio",
+                        "severity": "error",
+                        "message": "Campaign aspect ratio requirement is unknown or unverified.",
+                    })
+
+                music_policy = (campaign.music_policy or "").strip().lower()
+                if music_policy in {"", "unknown", "tbd", "unverified"}:
+                    checks.append({
+                        "rule_id": "music_policy",
+                        "severity": "error",
+                        "message": "Campaign music policy is unknown or unverified; verify before approval.",
+                    })
+                elif attestations.get("music_policy"):
+                    checks.append({
+                        "rule_id": "music_policy",
+                        "severity": "pass",
+                        "message": f"Creator attested music policy compliance ({campaign.music_policy}).",
+                    })
+                else:
+                    checks.append({
+                        "rule_id": "music_policy",
+                        "severity": "warning",
+                        "message": f"Music policy '{campaign.music_policy}' is unverified automatically; confirm audio compliance.",
+                    })
+
+                if not campaign.watermark_allowed:
+                    if attestations.get("no_watermarks"):
+                        checks.append({
+                            "rule_id": "watermark_policy",
+                            "severity": "pass",
+                            "message": "Creator attested clip has no prohibited third-party watermarks.",
+                        })
+                    else:
+                        checks.append({
+                            "rule_id": "watermark_policy",
+                            "severity": "warning",
+                            "message": "Campaign prohibits watermarks — manually confirm no platform/source watermarks remain.",
+                        })
+
+                for field_name, label in (
+                    ("footage_rules", "Footage rules"),
+                    ("editing_rules", "Editing rules"),
+                    ("eligibility_requirements", "Eligibility requirements"),
+                ):
+                    text_val = (getattr(campaign, field_name, "") or "").strip()
+                    if text_val:
+                        if attestations.get(field_name):
+                            checks.append({
+                                "rule_id": field_name,
+                                "severity": "pass",
+                                "message": f"{label} attested by creator: {text_val[:120]}",
+                            })
+                        else:
+                            checks.append({
+                                "rule_id": field_name,
+                                "severity": "error",
+                                "message": (
+                                    f"{label} require manual verification and cannot auto-pass: "
+                                    f"'{text_val[:140]}'. Attest '{field_name}' to confirm compliance."
+                                ),
+                            })
             else:
                 if eff_dur < 5.0 or eff_dur > 180.0:
                     checks.append({
@@ -348,6 +457,7 @@ class ReviewService:
                     })
 
             has_errors = any(c["severity"] == "error" for c in checks)
+            warning_rules = [c["rule_id"] for c in checks if c["severity"] == "warning"]
             clip.compliance_status = "failed" if has_errors else "passed"
             clip.compliance_results_json = json.dumps(checks)
             session.flush()
@@ -356,6 +466,7 @@ class ReviewService:
             "clip_id": clip_id,
             "compliance_status": "failed" if has_errors else "passed",
             "passed": not has_errors,
+            "unverified_warnings": warning_rules,
             "checks": checks,
         }
 
@@ -365,10 +476,29 @@ class ReviewService:
         *,
         approved_by: str = "creator",
         review_notes: str = "",
-        user_country: str = "US",
+        user_country: str | None = None,
+        creator_country: str = "IN",
+        audience_country: str = "GLOBAL",
+        attestations: dict[str, bool] | None = None,
     ) -> dict[str, Any]:
+        eff_creator = (user_country or creator_country or "IN").upper().strip()
         with self.db.session(immediate=True) as session:
-            validation = self.validate_compliance(clip_id, user_country=user_country, transaction=session)
+            clip = session.get(Clip, clip_id)
+            if not clip:
+                raise KeyError(f"Clip {clip_id} not found.")
+            if attestations:
+                existing_att = json.loads(getattr(clip, "compliance_attestations_json", "{}") or "{}")
+                for k, v in attestations.items():
+                    existing_att[str(k)] = bool(v)
+                clip.compliance_attestations_json = json.dumps(existing_att)
+                session.flush()
+            validation = self.validate_compliance(
+                clip_id,
+                user_country=user_country,
+                creator_country=eff_creator,
+                audience_country=audience_country,
+                transaction=session,
+            )
             if not validation["passed"]:
                 errors = [c["message"] for c in validation["checks"] if c["severity"] == "error"]
                 raise ValueError(f"Clip failed compliance validation and cannot be approved: {'; '.join(errors)}")
@@ -379,7 +509,12 @@ class ReviewService:
             campaign = session.get(Campaign, clip.campaign_id) if clip.campaign_id else None
             expected_payout = 0.0
             if campaign is not None:
-                c_eval = evaluate_campaign_metrics(campaign, user_country=user_country)
+                c_eval = evaluate_campaign_metrics(
+                    campaign,
+                    user_country=user_country,
+                    creator_country=eff_creator,
+                    audience_country=audience_country,
+                )
                 expected_payout = float(c_eval["expected_net_per_clip_usd"])
 
             clip.review_status = "approved"

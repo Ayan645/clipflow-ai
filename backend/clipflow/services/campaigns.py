@@ -96,13 +96,56 @@ class _MetaHTMLParser(HTMLParser):
                 self.text_chunks.append(stripped)
 
 
-def evaluate_campaign_metrics(campaign: Campaign, user_country: str = "US") -> dict[str, Any]:
-    """Evaluate compliance eligibility, lifecycle flags, and estimated revenue/hour."""
-    now = _utcnow()
-    country = (user_country or "US").upper().strip()
+def _country_blocked(
+    target_country: str,
+    allowed: list[str],
+    restricted: list[str],
+) -> bool:
+    code = (target_country or "").upper().strip()
+    if not code or code == "GLOBAL":
+        # If targeting GLOBAL audience while campaign allows only specific countries, flag mismatch unless GLOBAL/*
+        if allowed and ("GLOBAL" not in allowed and "*" not in allowed):
+            return True
+        return False
+    if code in restricted:
+        return True
+    if allowed and ("GLOBAL" not in allowed and "*" not in allowed and code not in allowed):
+        return True
+    return False
 
-    allowed = [c.upper() for c in _parse_json_list(campaign.allowed_countries_json)]
-    restricted = [c.upper() for c in _parse_json_list(campaign.restricted_countries_json)]
+
+def evaluate_campaign_metrics(
+    campaign: Campaign,
+    user_country: str | None = None,
+    *,
+    creator_country: str = "IN",
+    audience_country: str = "GLOBAL",
+) -> dict[str, Any]:
+    """Evaluate creator vs audience geography, lifecycle flags, and estimated revenue/hour."""
+    now = _utcnow()
+    eff_creator = (user_country or creator_country or "IN").upper().strip()
+    eff_audience = (audience_country or "GLOBAL").upper().strip()
+
+    legacy_allowed = [c.upper() for c in _parse_json_list(campaign.allowed_countries_json)]
+    legacy_restricted = [c.upper() for c in _parse_json_list(campaign.restricted_countries_json)]
+
+    creator_allowed = [
+        c.upper() for c in _parse_json_list(getattr(campaign, "creator_allowed_countries_json", None))
+    ]
+    creator_restricted = [
+        c.upper() for c in _parse_json_list(getattr(campaign, "creator_restricted_countries_json", None))
+    ]
+    audience_allowed = [
+        c.upper() for c in _parse_json_list(getattr(campaign, "audience_allowed_countries_json", None))
+    ] or legacy_allowed
+    audience_restricted = [
+        c.upper() for c in _parse_json_list(getattr(campaign, "audience_restricted_countries_json", None))
+    ] or legacy_restricted
+
+    # Backward compatibility: if creator geo wasn't separately restricted, check legacy geo against creator too
+    # unless audience_allowed was explicitly differentiated.
+    eff_creator_allowed = creator_allowed if creator_allowed != ["GLOBAL"] else legacy_allowed
+    eff_creator_restricted = creator_restricted or legacy_restricted
 
     flags: list[str] = []
     expires_at = _ensure_utc(campaign.expires_at)
@@ -110,11 +153,13 @@ def evaluate_campaign_metrics(campaign: Campaign, user_country: str = "US") -> d
     is_depleted = campaign.remaining_budget_usd <= 0.0 or campaign.status == "depleted"
     is_paused = campaign.status == "paused"
 
-    geo_restricted = False
-    if country in restricted:
-        geo_restricted = True
-    elif allowed and ("GLOBAL" not in allowed and "*" not in allowed and country not in allowed):
-        geo_restricted = True
+    creator_geo_restricted = _country_blocked(eff_creator, eff_creator_allowed, eff_creator_restricted)
+    audience_geo_restricted = (
+        False
+        if eff_audience == "GLOBAL" and ("GLOBAL" in audience_allowed or "*" in audience_allowed or not audience_allowed)
+        else _country_blocked(eff_audience, audience_allowed, audience_restricted)
+    )
+    geo_restricted = creator_geo_restricted or audience_geo_restricted
 
     if is_expired:
         flags.append("expired")
@@ -122,6 +167,10 @@ def evaluate_campaign_metrics(campaign: Campaign, user_country: str = "US") -> d
         flags.append("depleted")
     if is_paused:
         flags.append("paused")
+    if creator_geo_restricted:
+        flags.append("creator_geo_restricted")
+    if audience_geo_restricted:
+        flags.append("audience_geo_restricted")
     if geo_restricted:
         flags.append("geo_restricted")
 
@@ -143,6 +192,10 @@ def evaluate_campaign_metrics(campaign: Campaign, user_country: str = "US") -> d
     if avg_views < min_views:
         flags.append("below_min_views_assumption")
 
+    unverified_fields = _parse_json_list(getattr(campaign, "unverified_fields_json", "[]"))
+    if unverified_fields:
+        flags.append("has_unverified_terms")
+
     if not eligible or campaign.cpm_usd <= 0 or avg_views < min_views:
         expected_gross = 0.0
     else:
@@ -161,6 +214,8 @@ def evaluate_campaign_metrics(campaign: Campaign, user_country: str = "US") -> d
     return {
         "effective_status": effective_status,
         "eligible_for_user": eligible,
+        "creator_geo_restricted": creator_geo_restricted,
+        "audience_geo_restricted": audience_geo_restricted,
         "geo_restricted": geo_restricted,
         "is_expired": is_expired,
         "is_depleted": is_depleted,
@@ -170,8 +225,25 @@ def evaluate_campaign_metrics(campaign: Campaign, user_country: str = "US") -> d
     }
 
 
-def serialize_campaign(campaign: Campaign, user_country: str = "US") -> dict[str, Any]:
-    metrics = evaluate_campaign_metrics(campaign, user_country=user_country)
+def serialize_campaign(
+    campaign: Campaign,
+    user_country: str | None = None,
+    *,
+    creator_country: str = "IN",
+    audience_country: str = "GLOBAL",
+) -> dict[str, Any]:
+    metrics = evaluate_campaign_metrics(
+        campaign,
+        user_country=user_country,
+        creator_country=creator_country,
+        audience_country=audience_country,
+    )
+    allowed_legacy = _parse_json_list(campaign.allowed_countries_json)
+    restricted_legacy = _parse_json_list(campaign.restricted_countries_json)
+    creator_allowed = _parse_json_list(getattr(campaign, "creator_allowed_countries_json", None)) or ["GLOBAL"]
+    creator_restricted = _parse_json_list(getattr(campaign, "creator_restricted_countries_json", None))
+    audience_allowed = _parse_json_list(getattr(campaign, "audience_allowed_countries_json", None)) or allowed_legacy
+    audience_restricted = _parse_json_list(getattr(campaign, "audience_restricted_countries_json", None)) or restricted_legacy
     return {
         "id": campaign.id,
         "external_id": campaign.external_id,
@@ -188,8 +260,13 @@ def serialize_campaign(campaign: Campaign, user_country: str = "US") -> dict[str
         "min_views_for_payout": campaign.min_views_for_payout,
         "platform_fee_pct": campaign.platform_fee_pct,
         "eligibility_requirements": campaign.eligibility_requirements,
-        "allowed_countries": _parse_json_list(campaign.allowed_countries_json),
-        "restricted_countries": _parse_json_list(campaign.restricted_countries_json),
+        "allowed_countries": allowed_legacy,
+        "restricted_countries": restricted_legacy,
+        "creator_allowed_countries": creator_allowed,
+        "creator_restricted_countries": creator_restricted,
+        "audience_allowed_countries": audience_allowed,
+        "audience_restricted_countries": audience_restricted,
+        "unverified_fields": _parse_json_list(getattr(campaign, "unverified_fields_json", "[]")),
         "min_clip_duration_sec": campaign.min_clip_duration_sec,
         "max_clip_duration_sec": campaign.max_clip_duration_sec,
         "aspect_ratio": campaign.aspect_ratio,
@@ -255,6 +332,13 @@ def extract_campaign_fields_from_html(url: str, html: str) -> dict[str, Any]:
     else:
         platform = "multi"
 
+    unverified: list[str] = []
+    if cpm_usd <= 0:
+        unverified.append("cpm_usd")
+    if total_budget <= 0:
+        unverified.append("remaining_budget_usd")
+    unverified.extend(["creator_country_eligibility", "audience_country_eligibility", "music_policy", "disclosure_required"])
+
     return {
         "title": title,
         "brand_name": brand_name,
@@ -266,6 +350,7 @@ def extract_campaign_fields_from_html(url: str, html: str) -> dict[str, Any]:
         "remaining_budget_usd": total_budget,
         "min_views_for_payout": min_views,
         "required_hashtags": hashtags,
+        "unverified_fields": unverified,
         "eligibility_requirements": description[:1000],
         "raw_metadata_json": json.dumps(
             {
@@ -286,12 +371,23 @@ class CampaignService:
 
     def list_campaigns(
         self,
-        user_country: str = "US",
+        user_country: str | None = None,
         include_inactive: bool = True,
+        *,
+        creator_country: str = "IN",
+        audience_country: str = "GLOBAL",
     ) -> list[dict[str, Any]]:
         with self.db.session() as session:
             rows = session.scalars(select(Campaign)).all()
-            serialized = [serialize_campaign(row, user_country=user_country) for row in rows]
+            serialized = [
+                serialize_campaign(
+                    row,
+                    user_country=user_country,
+                    creator_country=creator_country,
+                    audience_country=audience_country,
+                )
+                for row in rows
+            ]
 
         if not include_inactive:
             serialized = [c for c in serialized if c["eligible_for_user"]]
@@ -306,14 +402,39 @@ class CampaignService:
         )
         return serialized
 
-    def get_campaign(self, campaign_id: int, user_country: str = "US") -> dict[str, Any] | None:
+    def get_campaign(
+        self,
+        campaign_id: int,
+        user_country: str | None = None,
+        *,
+        creator_country: str = "IN",
+        audience_country: str = "GLOBAL",
+    ) -> dict[str, Any] | None:
         with self.db.session() as session:
             row = session.get(Campaign, campaign_id)
             if not row:
                 return None
-            return serialize_campaign(row, user_country=user_country)
+            return serialize_campaign(
+                row,
+                user_country=user_country,
+                creator_country=creator_country,
+                audience_country=audience_country,
+            )
 
-    def create_campaign(self, data: dict[str, Any], user_country: str = "US") -> dict[str, Any]:
+    def create_campaign(
+        self,
+        data: dict[str, Any],
+        user_country: str | None = None,
+        *,
+        creator_country: str = "IN",
+        audience_country: str = "GLOBAL",
+    ) -> dict[str, Any]:
+        allowed_legacy = data.get("allowed_countries", ["GLOBAL"])
+        restricted_legacy = data.get("restricted_countries", [])
+        creator_allowed = data.get("creator_allowed_countries", ["GLOBAL"])
+        creator_restricted = data.get("creator_restricted_countries", [])
+        audience_allowed = data.get("audience_allowed_countries", allowed_legacy)
+        audience_restricted = data.get("audience_restricted_countries", restricted_legacy)
         with self.db.session() as session:
             campaign = Campaign(
                 external_id=data.get("external_id"),
@@ -332,8 +453,13 @@ class CampaignService:
                 min_views_for_payout=int(data.get("min_views_for_payout", 1000)),
                 platform_fee_pct=float(data.get("platform_fee_pct", 0.0)),
                 eligibility_requirements=data.get("eligibility_requirements", ""),
-                allowed_countries_json=json.dumps(data.get("allowed_countries", ["GLOBAL"])),
-                restricted_countries_json=json.dumps(data.get("restricted_countries", [])),
+                allowed_countries_json=json.dumps(allowed_legacy),
+                restricted_countries_json=json.dumps(restricted_legacy),
+                creator_allowed_countries_json=json.dumps(creator_allowed),
+                creator_restricted_countries_json=json.dumps(creator_restricted),
+                audience_allowed_countries_json=json.dumps(audience_allowed),
+                audience_restricted_countries_json=json.dumps(audience_restricted),
+                unverified_fields_json=json.dumps(data.get("unverified_fields", [])),
                 min_clip_duration_sec=int(data.get("min_clip_duration_sec", 20)),
                 max_clip_duration_sec=int(data.get("max_clip_duration_sec", 60)),
                 aspect_ratio=data.get("aspect_ratio", "9:16"),
@@ -357,14 +483,30 @@ class CampaignService:
             session.add(campaign)
             session.flush()
             session.refresh(campaign)
-            return serialize_campaign(campaign, user_country=user_country)
+            return serialize_campaign(
+                campaign,
+                user_country=user_country,
+                creator_country=creator_country,
+                audience_country=audience_country,
+            )
 
     def update_campaign(
-        self, campaign_id: int, updates: dict[str, Any], user_country: str = "US"
+        self,
+        campaign_id: int,
+        updates: dict[str, Any],
+        user_country: str | None = None,
+        *,
+        creator_country: str = "IN",
+        audience_country: str = "GLOBAL",
     ) -> dict[str, Any]:
         json_field_map = {
             "allowed_countries": "allowed_countries_json",
             "restricted_countries": "restricted_countries_json",
+            "creator_allowed_countries": "creator_allowed_countries_json",
+            "creator_restricted_countries": "creator_restricted_countries_json",
+            "audience_allowed_countries": "audience_allowed_countries_json",
+            "audience_restricted_countries": "audience_restricted_countries_json",
+            "unverified_fields": "unverified_fields_json",
             "required_hashtags": "required_hashtags_json",
             "required_mentions": "required_mentions_json",
             "forbidden_words": "forbidden_words_json",
@@ -382,7 +524,12 @@ class CampaignService:
                     setattr(campaign, key, value)
             session.flush()
             session.refresh(campaign)
-            return serialize_campaign(campaign, user_country=user_country)
+            return serialize_campaign(
+                campaign,
+                user_country=user_country,
+                creator_country=creator_country,
+                audience_country=audience_country,
+            )
 
     def delete_campaign(self, campaign_id: int) -> None:
         with self.db.session() as session:
@@ -391,7 +538,15 @@ class CampaignService:
                 raise KeyError(f"Campaign {campaign_id} not found.")
             session.delete(campaign)
 
-    def import_from_url(self, url: str, user_country: str = "US", overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+    def import_from_url(
+        self,
+        url: str,
+        user_country: str | None = None,
+        overrides: dict[str, Any] | None = None,
+        *,
+        creator_country: str = "IN",
+        audience_country: str = "GLOBAL",
+    ) -> dict[str, Any]:
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise ValueError("Only valid http:// or https:// public URLs are supported.")
@@ -421,14 +576,22 @@ class CampaignService:
         fields = extract_campaign_fields_from_html(str(resp.url), resp.text)
         if overrides:
             fields.update({k: v for k, v in overrides.items() if v is not None})
-        return self.create_campaign(fields, user_country=user_country)
+        return self.create_campaign(
+            fields,
+            user_country=user_country,
+            creator_country=creator_country,
+            audience_country=audience_country,
+        )
 
     def sync_from_feed(
         self,
         items: list[dict[str, Any]] | None = None,
         feed_url: str | None = None,
         api_key: str | None = None,
-        user_country: str = "US",
+        user_country: str | None = None,
+        *,
+        creator_country: str = "IN",
+        audience_country: str = "GLOBAL",
     ) -> dict[str, Any]:
         if items is None:
             if not feed_url:
@@ -487,6 +650,15 @@ class CampaignService:
                         eligibility_requirements=str(raw.get("eligibility_requirements") or ""),
                         allowed_countries_json=json.dumps(raw.get("allowed_countries") or ["GLOBAL"]),
                         restricted_countries_json=json.dumps(raw.get("restricted_countries") or []),
+                        creator_allowed_countries_json=json.dumps(raw.get("creator_allowed_countries") or ["GLOBAL"]),
+                        creator_restricted_countries_json=json.dumps(raw.get("creator_restricted_countries") or []),
+                        audience_allowed_countries_json=json.dumps(
+                            raw.get("audience_allowed_countries") or raw.get("allowed_countries") or ["GLOBAL"]
+                        ),
+                        audience_restricted_countries_json=json.dumps(
+                            raw.get("audience_restricted_countries") or raw.get("restricted_countries") or []
+                        ),
+                        unverified_fields_json=json.dumps(raw.get("unverified_fields") or []),
                         min_clip_duration_sec=int(raw.get("min_clip_duration_sec") or 20),
                         max_clip_duration_sec=int(raw.get("max_clip_duration_sec") or 60),
                         disclosure_required=bool(raw.get("disclosure_required", True)),
@@ -537,5 +709,7 @@ class CampaignService:
             "created": created_count,
             "updated": updated_count,
             "synced_ids": synced_ids,
-            "user_country": user_country,
+            "user_country": user_country or creator_country,
+            "creator_country": user_country or creator_country,
+            "audience_country": audience_country,
         }

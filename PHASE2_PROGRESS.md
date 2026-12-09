@@ -1,0 +1,53 @@
+# ClipFlow AI — Phase 2 Progress Checklist
+
+Branch: `phase2/production-revenue-optimization`  
+Base Commit: `4c36028` (`main`)
+
+## Phase Checklist
+
+- [x] **Baseline Inspection & Branch Setup**
+  - Verified baseline repository state (`27 passed` in `pytest`, `npm run build` succeeded).
+  - Created branch `phase2/production-revenue-optimization`.
+  - Audited existing codebase against `AUDIT_REPORT.md` (recorded in `PHASE2_AUDIT.md`).
+
+- [x] **Phase 2A — Confirmed Technical Fixes**
+  - [x] 2A.1 India (`IN`) creator country default + separated audience geography config & campaign rules (`config.py`, `models.py`, `database.py`, `campaigns.py`, UI)
+  - [x] 2A.2 Overlapping transcript analysis windows, global ranking, deduplication & API spend cap (`moments.py`, `models.py`, `system.py`)
+  - [x] 2A.3 Actual FFmpeg encoder capability probe + automatic fallback (`hardware.py`)
+  - [x] 2A.4 Smooth frame-level crop interpolation + audio-gated intelligent speaker tracking (`editor.py`)
+  - [x] 2A.5 Multilingual Whisper defaults & language-aware selection incl. Hindi/Hinglish & Devanagari font support (`config.py`, `transcription.py`, `editor.py`)
+  - [x] 2A.6 Explicit SDR BT.709 color tagging & HDR-to-SDR tone-mapping (`ingestion.py`, `editor.py`, `hardware.py`)
+  - [x] 2A.7 Instagram Reels & YouTube Shorts safe-zone margins & multi-line wrapping (`editor.py`)
+  - [x] 2A.8 Silence-removal micro-fades (`afade`) to eliminate boundary clicks + A/V sync verification (`editor.py`, `test_phase2a_fixes.py`)
+  - [x] 2A.9 Strict compliance validation refusing to auto-pass unknown/unverified rules (`review.py`, `campaigns.py`, `EditorReviewPage.tsx`)
+  - [x] 2A.10 Recover/recreate `BENCHMARK_REPORT.md` with measured M1 benchmarks
+  - [x] Verify all existing + new regression tests (`36 passed`) & frontend build (`tsc -b && vite build`)
+
+- [ ] **Phase 2B — Professional Clipping Quality**
+  - [ ] Audio-visual + multi-face tracking, dual-speaker split-screen layout, restrained punch-in zooms, natural jump cuts
+  - [ ] Better subtitle typography, multi-line wrapping, keyword emphasis, platform safe zones, optional licensed B-roll, fast draft preview vs high-quality render
+  - [ ] Topic-tailored presets (podcast, business, tech, interview, entertainment)
+  - [ ] Before/after rendered comparison samples & tests
+
+- [ ] **Phase 2C — Campaign Autopilot**
+  - [ ] Research & document official integration capabilities (`Content Rewards`, `Clipster`, `Vyro`, `Musubi`, `ClipGrow`, `ClippingAlpha`, etc.) in `CAMPAIGN_INTEGRATIONS.md`
+  - [ ] Extended campaign schema (fixed pay, net vs advertised CPM, creator vs audience geo, social account requirements, verified budget, deadlines, verification timestamp, unknown fields)
+  - [ ] Multi-factor revenue/active-hour scoring (approval probability, budget availability, production difficulty, eligible views)
+  - [ ] Assisted import workflow & `Daily Opportunities` page with India/eligibility filters
+
+- [ ] **Phase 2D — Automated Production Pipeline**
+  - [ ] Unified 14-step end-to-end autopilot workflow using persistent SQLite job queue
+  - [ ] Draft preview -> review inbox -> keyboard shortcuts -> batch actions -> one-click approval -> full-quality render + submission materials
+
+- [ ] **Phase 2E — Earnings Intelligence**
+  - [ ] Track views, eligible views, watch duration, retention, campaign approvals/rejections, API costs, active human minutes, processing time
+  - [ ] Observed-feedback weighting for future campaign/moment ranking
+  - [ ] Profitability dashboard by campaign, topic, editing style, and social account
+
+- [ ] **Phase 2F — Local Performance Optimization (8 GB M1)**
+  - [ ] Configurable API spend limit enforcement & tracking
+  - [ ] Draft low-res preview pipeline, artifact reuse, automatic temporary cleanup, bounded memory benchmarks
+
+- [ ] **Phase 2G — Independent QA Verification & Final Deliverables**
+  - [ ] Independent QA verification across backend, UI (Playwright browser automation), rendered sample clips, failure recovery, and DB persistence
+  - [ ] Finalize `PRODUCT_AUDIT.md`, `BENCHMARK_REPORT.md`, `CAMPAIGN_INTEGRATIONS.md`, `README.md`, and clean commits

@@ -11,19 +11,27 @@ interface SystemPageProps {
 export function SystemPage({ system, jobs, onRefresh }: SystemPageProps) {
   const [secretInputs, setSecretInputs] = useState<Record<string, string>>({});
   const [logs, setLogs] = useState<any[]>([]);
-  const [country, setCountry] = useState(system?.settings.user_country || "US");
+  const [country, setCountry] = useState(system?.settings.creator_country || system?.settings.user_country || "IN");
+  const [audienceCountry, setAudienceCountry] = useState(system?.settings.audience_country || "GLOBAL");
   const [profile, setProfile] = useState(system?.settings.hardware_profile || "auto");
   const [whisperModel, setWhisperModel] = useState(system?.settings.whisper_model || "");
+  const [transcriptionLanguage, setTranscriptionLanguage] = useState(system?.settings.transcription_language || "auto");
   const [geminiModel, setGeminiModel] = useState(system?.settings.gemini_model || "gemini-2.5-flash");
+  const [dailySpendLimit, setDailySpendLimit] = useState(String(system?.settings.daily_api_spend_limit_usd ?? 2.0));
+  const [maxGeminiCalls, setMaxGeminiCalls] = useState(String(system?.settings.max_gemini_calls_per_source ?? 8));
   const [info, setInfo] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (system) {
-      setCountry(system.settings.user_country);
+      setCountry(system.settings.creator_country || system.settings.user_country);
+      setAudienceCountry(system.settings.audience_country || "GLOBAL");
       setProfile(system.settings.hardware_profile);
       setWhisperModel(system.settings.whisper_model);
+      setTranscriptionLanguage(system.settings.transcription_language || "auto");
       setGeminiModel(system.settings.gemini_model);
+      setDailySpendLimit(String(system.settings.daily_api_spend_limit_usd ?? 2.0));
+      setMaxGeminiCalls(String(system.settings.max_gemini_calls_per_source ?? 8));
     }
     api
       .getLogs()
@@ -37,10 +45,15 @@ export function SystemPage({ system, jobs, onRefresh }: SystemPageProps) {
     setInfo(null);
     try {
       await api.updateRuntimeSettings({
+        creator_country: country,
+        audience_country: audienceCountry,
         user_country: country,
         hardware_profile: profile,
         whisper_model: whisperModel,
+        transcription_language: transcriptionLanguage,
         gemini_model: geminiModel,
+        daily_api_spend_limit_usd: Number(dailySpendLimit),
+        max_gemini_calls_per_source: Number(maxGeminiCalls),
       });
       setInfo("Updated runtime settings.");
       await onRefresh();
@@ -89,13 +102,20 @@ export function SystemPage({ system, jobs, onRefresh }: SystemPageProps) {
                 <tr>
                   <td>Video Encoder</td>
                   <td className="mono">
-                    {system.hardware.video_encoder} (VT: {String(system.hardware.has_videotoolbox)}, NVENC:{" "}
-                    {String(system.hardware.has_nvenc)})
+                    {system.hardware.video_encoder} (verified:{" "}
+                    {(system.hardware.verified_encoders || []).join(", ") || "none"})
                   </td>
                 </tr>
                 <tr>
                   <td>Whisper Backend</td>
                   <td className="mono">{system.hardware.whisper_backend}</td>
+                </tr>
+                <tr>
+                  <td>Daily Gemini API Spend</td>
+                  <td className="mono">
+                    ${(system.settings.today_api_spend_usd ?? 0).toFixed(4)} / $
+                    {(system.settings.daily_api_spend_limit_usd ?? 2).toFixed(2)} cap
+                  </td>
                 </tr>
                 <tr>
                   <td>CV / Scene Engines</td>
@@ -110,8 +130,12 @@ export function SystemPage({ system, jobs, onRefresh }: SystemPageProps) {
             <form onSubmit={handleSaveSettings} style={{ marginTop: 14 }}>
               <div className="form-grid">
                 <div className="field">
-                  <label>Creator Country (Geo Filter)</label>
-                  <input value={country} onChange={(e) => setCountry(e.target.value)} />
+                  <label>Creator Country (Domicile)</label>
+                  <input value={country} onChange={(e) => setCountry(e.target.value)} placeholder="IN" />
+                </div>
+                <div className="field">
+                  <label>Target Audience Geo</label>
+                  <input value={audienceCountry} onChange={(e) => setAudienceCountry(e.target.value)} placeholder="GLOBAL" />
                 </div>
                 <div className="field">
                   <label>Hardware Profile</label>
@@ -123,12 +147,29 @@ export function SystemPage({ system, jobs, onRefresh }: SystemPageProps) {
                   </select>
                 </div>
                 <div className="field">
+                  <label>Default Transcription Language</label>
+                  <select value={transcriptionLanguage} onChange={(e) => setTranscriptionLanguage(e.target.value)}>
+                    <option value="auto">Auto Detect (Multilingual)</option>
+                    <option value="en">English (Fast .en)</option>
+                    <option value="hi">Hindi (hi)</option>
+                    <option value="hinglish">Hinglish (Multilingual)</option>
+                  </select>
+                </div>
+                <div className="field">
                   <label>MLX Whisper Model</label>
                   <input value={whisperModel} onChange={(e) => setWhisperModel(e.target.value)} />
                 </div>
                 <div className="field">
                   <label>Gemini Model</label>
                   <input value={geminiModel} onChange={(e) => setGeminiModel(e.target.value)} />
+                </div>
+                <div className="field">
+                  <label>Daily API Spend Limit (USD)</label>
+                  <input type="number" step="0.1" min="0" value={dailySpendLimit} onChange={(e) => setDailySpendLimit(e.target.value)} />
+                </div>
+                <div className="field">
+                  <label>Max Gemini Windows / Source</label>
+                  <input type="number" min="1" max="50" value={maxGeminiCalls} onChange={(e) => setMaxGeminiCalls(e.target.value)} />
                 </div>
               </div>
               <button className="btn btn-primary" type="submit">

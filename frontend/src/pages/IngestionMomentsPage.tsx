@@ -37,6 +37,7 @@ export function IngestionMomentsPage({
   const [rightsHolder, setRightsHolder] = useState("");
   const [licenseRef, setLicenseRef] = useState("");
   const [permissionVerified, setPermissionVerified] = useState(false);
+  const [languageHint, setLanguageHint] = useState("auto");
 
   useEffect(() => {
     if (!selectedSourceId && sources[0]) {
@@ -71,6 +72,7 @@ export function IngestionMomentsPage({
         rights_holder: rightsHolder,
         license_reference: licenseRef,
         permission_verified: permissionVerified,
+        language_hint: languageHint,
         auto_transcribe: true,
       });
       setSelectedSourceId(res.source.id);
@@ -102,6 +104,7 @@ export function IngestionMomentsPage({
         rights_holder: rightsHolder,
         license_reference: licenseRef,
         permission_verified: permissionVerified,
+        language_hint: languageHint,
         auto_transcribe: true,
       });
       setSelectedSourceId(res.source.id);
@@ -129,6 +132,7 @@ export function IngestionMomentsPage({
       fd.append("rights_holder", rightsHolder);
       fd.append("license_reference", licenseRef);
       fd.append("permission_verified", String(permissionVerified));
+      fd.append("language_hint", languageHint);
       fd.append("auto_transcribe", "true");
       const res = await api.uploadSource(fd);
       setSelectedSourceId(res.source.id);
@@ -228,6 +232,15 @@ export function IngestionMomentsPage({
               placeholder="Campaign brief / written consent"
             />
           </div>
+          <div className="field">
+            <label>Spoken Language</label>
+            <select value={languageHint} onChange={(e) => setLanguageHint(e.target.value)}>
+              <option value="auto">Auto Detect (Multilingual)</option>
+              <option value="en">English</option>
+              <option value="hi">Hindi (Devanagari)</option>
+              <option value="hinglish">Hinglish (Mixed Hindi + English)</option>
+            </select>
+          </div>
         </div>
         <label className="row-flex" style={{ marginBottom: 12, fontSize: 13 }}>
           <input
@@ -302,7 +315,7 @@ export function IngestionMomentsPage({
                         </div>
                       </td>
                       <td style={{ fontSize: 12 }}>
-                        {s.duration_sec.toFixed(1)}s • {s.width}x{s.height}
+                        {s.duration_sec.toFixed(1)}s • {s.width}x{s.height} {s.is_hdr ? "• HDR→SDR" : ""}
                       </td>
                       <td>
                         <span className={`badge ${s.permission_verified ? "badge-green" : "badge-red"}`}>
@@ -323,7 +336,7 @@ export function IngestionMomentsPage({
                               className="btn btn-sm"
                               onClick={async (e) => {
                                 e.stopPropagation();
-                                await api.transcribeSource(s.id, true);
+                                await api.transcribeSource(s.id, true, languageHint);
                                 await onRefresh();
                               }}
                             >

@@ -368,7 +368,11 @@ class DistributionService:
             if not clip or clip.review_status != "approved":
                 raise ValueError("Clip must remain approved before publishing.")
             validation = self.review_service.validate_compliance(
-                clip.id, self.settings.user_country, transaction=session
+                clip.id,
+                self.settings.effective_creator_country(),
+                creator_country=self.settings.effective_creator_country(),
+                audience_country=self.settings.audience_country,
+                transaction=session,
             )
             if not validation["passed"] or job.campaign_id != clip.campaign_id:
                 raise ValueError("Campaign or source permissions changed. Review the clip again.")

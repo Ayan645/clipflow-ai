@@ -48,6 +48,8 @@ export function EditorReviewPage({
   const [disclosureText, setDisclosureText] = useState("");
   const [templateId, setTemplateId] = useState("");
   const [campaignId, setCampaignId] = useState("");
+  const [platformTarget, setPlatformTarget] = useState("universal_vertical");
+  const [attestations, setAttestations] = useState<Record<string, boolean>>({});
   const [creatorMinutes, setCreatorMinutes] = useState("10");
   const [words, setWords] = useState<WordToken[]>([]);
   const [reviewNotes, setReviewNotes] = useState("");
@@ -84,6 +86,8 @@ export function EditorReviewPage({
         setDisclosureText(c.disclosure_text_override || "");
         setTemplateId(c.template_id ? String(c.template_id) : "");
         setCampaignId(c.campaign_id ? String(c.campaign_id) : "");
+        setPlatformTarget(c.platform_target || "universal_vertical");
+        setAttestations(c.compliance_attestations || {});
         setCreatorMinutes(String(c.creator_minutes_spent || 10));
         setWords(c.captions_override || []);
         setReviewNotes(c.review_notes || "");
@@ -132,6 +136,8 @@ export function EditorReviewPage({
           .filter(Boolean),
         campaign_id: campaignId ? Number(campaignId) : null,
         template_id: templateId ? Number(templateId) : null,
+        platform_target: platformTarget,
+        compliance_attestations: attestations,
         trim_start_sec: Number(trimStart),
         trim_end_sec: Number(trimEnd),
         crop_mode: cropMode,
@@ -173,7 +179,11 @@ export function EditorReviewPage({
     setError(null);
     setBusy(true);
     try {
-      await api.approveClip(detail.id, { approved_by: approvedBy, review_notes: reviewNotes });
+      await api.approveClip(detail.id, {
+        approved_by: approvedBy,
+        review_notes: reviewNotes,
+        attestations,
+      });
       setInfo(`Clip #${detail.id} explicitly approved for distribution.`);
       await onRefresh();
     } catch (err: any) {
@@ -452,6 +462,15 @@ export function EditorReviewPage({
                         </select>
                       </div>
                       <div className="field">
+                        <label>Safe Zone Target</label>
+                        <select value={platformTarget} onChange={(e) => setPlatformTarget(e.target.value)}>
+                          <option value="universal_vertical">Universal Vertical</option>
+                          <option value="youtube_shorts">YouTube Shorts</option>
+                          <option value="instagram_reels">Instagram Reels</option>
+                          <option value="tiktok">TikTok</option>
+                        </select>
+                      </div>
+                      <div className="field">
                         <label>Disclosure Overlay Text</label>
                         <input value={disclosureText} onChange={(e) => setDisclosureText(e.target.value)} placeholder="Paid Partnership • #ad" />
                       </div>
@@ -552,6 +571,25 @@ export function EditorReviewPage({
                     ))}
                   </div>
                 )}
+
+                <div style={{ display: "flex", gap: 14, flexWrap: "wrap", marginBottom: 10, fontSize: 12 }}>
+                  {[
+                    ["music_policy", "Music policy verified"],
+                    ["no_watermarks", "No third-party watermarks"],
+                    ["footage_rules", "Footage rules checked"],
+                    ["editing_rules", "Editing rules checked"],
+                    ["eligibility_requirements", "Eligibility checked"],
+                  ].map(([k, label]) => (
+                    <label key={k} className="row-flex">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(attestations[k])}
+                        onChange={(e) => setAttestations({ ...attestations, [k]: e.target.checked })}
+                      />
+                      {label}
+                    </label>
+                  ))}
+                </div>
 
                 <div className="form-grid">
                   <div className="field">

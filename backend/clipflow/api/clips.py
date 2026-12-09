@@ -38,6 +38,7 @@ def create_clip(req: ClipCreateRequest, ctx: AppContainer = Depends(get_ctx)):
             title=req.title,
             trim_start_sec=req.trim_start_sec,
             trim_end_sec=req.trim_end_sec,
+            platform_target=req.platform_target,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
@@ -99,7 +100,12 @@ def render_clip(clip_id: int, async_job: bool = True, ctx: AppContainer = Depend
 @router.post("/{clip_id}/validate")
 def validate_clip(clip_id: int, ctx: AppContainer = Depends(get_ctx)):
     try:
-        return ctx.review.validate_compliance(clip_id, user_country=ctx.settings.user_country)
+        return ctx.review.validate_compliance(
+            clip_id,
+            user_country=ctx.settings.effective_creator_country(),
+            creator_country=ctx.settings.effective_creator_country(),
+            audience_country=ctx.settings.audience_country,
+        )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
@@ -111,7 +117,10 @@ def approve_clip(clip_id: int, req: ClipApproveRequest, ctx: AppContainer = Depe
             clip_id,
             approved_by=req.approved_by,
             review_notes=req.review_notes,
-            user_country=ctx.settings.user_country,
+            user_country=ctx.settings.effective_creator_country(),
+            creator_country=ctx.settings.effective_creator_country(),
+            audience_country=ctx.settings.audience_country,
+            attestations=req.attestations,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))

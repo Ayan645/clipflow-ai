@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Literal
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -27,16 +27,43 @@ class Settings(BaseSettings):
     data_dir: Path | None = None
 
     hardware_profile: Literal["auto", "apple_silicon", "nvidia", "cpu"] = "auto"
-    user_country: str = "US"
 
-    whisper_model: str = "mlx-community/whisper-small.en-mlx"
-    fallback_whisper_model: str = "small.en"
+    # Creator domicile defaults to India ("IN"); audience geography is configured separately.
+    creator_country: str = "IN"
+    audience_country: str = "GLOBAL"
+    # Optional backward-compatibility alias (CLIPFLOW_USER_COUNTRY or legacy tests)
+    user_country: str | None = None
+
+    # Multilingual Whisper defaults support Hindi, Hinglish, and English out of the box.
+    whisper_model: str = "mlx-community/whisper-small-mlx"
+    english_whisper_model: str = "mlx-community/whisper-small.en-mlx"
+    fallback_whisper_model: str = "small"
+    fallback_english_whisper_model: str = "small.en"
+    transcription_language: str = "auto"
+
     authenticated_feed_url: str = ""
     gemini_model: str = "gemini-2.5-flash"
+    daily_api_spend_limit_usd: float = 2.0
+    max_gemini_calls_per_source: int = 8
 
     max_concurrent_jobs: int = 1
     cache_max_gb: float = 6.0
     log_level: str = "INFO"
+
+    @model_validator(mode="after")
+    def _sync_country_fields(self) -> "Settings":
+        if self.user_country:
+            self.creator_country = self.user_country.upper().strip()
+        else:
+            self.creator_country = (self.creator_country or "IN").upper().strip()
+            self.user_country = self.creator_country
+        self.audience_country = (self.audience_country or "GLOBAL").upper().strip()
+        return self
+
+    def effective_creator_country(self) -> str:
+        if self.user_country and self.user_country.upper().strip() != self.creator_country:
+            return self.user_country.upper().strip()
+        return (self.creator_country or "IN").upper().strip()
 
     def resolved_data_dir(self) -> Path:
         root = self.data_dir if self.data_dir is not None else (self.base_dir / "data")

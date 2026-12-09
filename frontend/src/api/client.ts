@@ -58,10 +58,10 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(body),
     }),
-  transcribeSource: (sourceId: number, force = false) =>
+  transcribeSource: (sourceId: number, force = false, language_hint?: string) =>
     apiFetch<any>(`/api/sources/${sourceId}/transcribe`, {
       method: "POST",
-      body: JSON.stringify({ force, async_job: true }),
+      body: JSON.stringify({ force, language_hint: language_hint || null, async_job: true }),
     }),
   detectMoments: (sourceId: number, body: any) =>
     apiFetch<any>(`/api/sources/${sourceId}/detect-moments`, {
@@ -89,7 +89,7 @@ export const api = {
     apiFetch<any>(`/api/clips/${clipId}/render?async_job=true`, { method: "POST" }),
   validateClip: (clipId: number) =>
     apiFetch<any>(`/api/clips/${clipId}/validate`, { method: "POST" }),
-  approveClip: (clipId: number, body: { approved_by: string; review_notes: string }) =>
+  approveClip: (clipId: number, body: { approved_by: string; review_notes: string; attestations?: Record<string, boolean> }) =>
     apiFetch<any>(`/api/clips/${clipId}/approve`, { method: "POST", body: JSON.stringify(body) }),
   rejectClip: (clipId: number, review_notes: string) =>
     apiFetch<any>(`/api/clips/${clipId}/reject`, {

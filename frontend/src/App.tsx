@@ -105,7 +105,7 @@ export function App() {
       {tab === "campaigns" && (
         <CampaignsPage
           campaigns={campaigns}
-          userCountry={system?.settings.user_country || "US"}
+          userCountry={system?.settings.creator_country || system?.settings.user_country || "IN"}
           onRefresh={refreshAll}
         />
       )}

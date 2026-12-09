@@ -16,6 +16,11 @@ export interface Campaign {
   eligibility_requirements: string;
   allowed_countries: string[];
   restricted_countries: string[];
+  creator_allowed_countries?: string[];
+  creator_restricted_countries?: string[];
+  audience_allowed_countries?: string[];
+  audience_restricted_countries?: string[];
+  unverified_fields?: string[];
   min_clip_duration_sec: number;
   max_clip_duration_sec: number;
   aspect_ratio: string;
@@ -35,6 +40,8 @@ export interface Campaign {
   status: string;
   effective_status: string;
   eligible_for_user: boolean;
+  creator_geo_restricted?: boolean;
+  audience_geo_restricted?: boolean;
   geo_restricted: boolean;
   is_expired: boolean;
   is_depleted: boolean;
@@ -59,6 +66,8 @@ export interface SourceMedia {
   video_codec: string;
   audio_codec: string;
   has_audio: boolean;
+  is_hdr?: boolean;
+  language_hint?: string | null;
   ownership_type: string;
   rights_holder: string;
   license_reference: string;
@@ -157,6 +166,8 @@ export interface ClipItem {
   disclosure_text_override: string | null;
   captions_override: WordToken[] | null;
   creator_minutes_spent: number;
+  platform_target?: string;
+  compliance_attestations?: Record<string, boolean>;
   render_status: string;
   output_video_path: string | null;
   thumbnail_path: string | null;
@@ -228,10 +239,16 @@ export interface BackgroundJob {
 export interface SystemStatus {
   settings: {
     user_country: string;
+    creator_country?: string;
+    audience_country?: string;
     hardware_profile: string;
     whisper_model: string;
     fallback_whisper_model: string;
+    transcription_language?: string;
     gemini_model: string;
+    daily_api_spend_limit_usd?: number;
+    max_gemini_calls_per_source?: number;
+    today_api_spend_usd?: number;
     max_concurrent_jobs: number;
     cache_max_gb: number;
   };
@@ -242,6 +259,8 @@ export interface SystemStatus {
     total_ram_gb: number;
     has_videotoolbox: boolean;
     has_nvenc: boolean;
+    verified_encoders?: string[];
+    encoder_probe_errors?: Record<string, string>;
     has_mlx_whisper: boolean;
     has_faster_whisper: boolean;
     has_mediapipe: boolean;

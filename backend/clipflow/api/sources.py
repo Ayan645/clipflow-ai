@@ -54,6 +54,7 @@ def ingest_local(req: LocalSourceIngestRequest, ctx: AppContainer = Depends(get_
             allowed_campaign_ids=req.allowed_campaign_ids,
             permission_notes=req.permission_notes,
             copy_to_managed=req.copy_to_managed,
+            language_hint=req.language_hint,
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
@@ -66,7 +67,7 @@ def ingest_local(req: LocalSourceIngestRequest, ctx: AppContainer = Depends(get_
             "ingest_transcribe",
             target_type="source",
             target_id=source_id,
-            payload={"source_id": source_id, "force": False},
+            payload={"source_id": source_id, "force": False, "language_hint": req.language_hint},
         )
         res["transcription_job_id"] = job.id
     return res
@@ -84,6 +85,7 @@ def ingest_url(req: UrlSourceIngestRequest, ctx: AppContainer = Depends(get_ctx)
             permission_verified=req.permission_verified,
             allowed_campaign_ids=req.allowed_campaign_ids,
             permission_notes=req.permission_notes,
+            language_hint=req.language_hint,
         )
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail="Download failed. Check the asset URL and network connection.") from exc
@@ -98,7 +100,7 @@ def ingest_url(req: UrlSourceIngestRequest, ctx: AppContainer = Depends(get_ctx)
             "ingest_transcribe",
             target_type="source",
             target_id=source_id,
-            payload={"source_id": source_id, "force": False},
+            payload={"source_id": source_id, "force": False, "language_hint": req.language_hint},
         )
         res["transcription_job_id"] = job.id
     return res
@@ -114,6 +116,7 @@ def upload_source(
     permission_verified: bool = Form(False),
     permission_notes: str = Form(""),
     auto_transcribe: bool = Form(True),
+    language_hint: str | None = Form(None),
     ctx: AppContainer = Depends(get_ctx),
 ):
     filename = file.filename or "upload.mp4"
@@ -135,6 +138,7 @@ def upload_source(
                 permission_verified=permission_verified,
                 permission_notes=permission_notes,
                 copy_to_managed=True,
+                language_hint=language_hint,
             )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -145,7 +149,7 @@ def upload_source(
             "ingest_transcribe",
             target_type="source",
             target_id=source_id,
-            payload={"source_id": source_id, "force": False},
+            payload={"source_id": source_id, "force": False, "language_hint": language_hint},
         )
         res["transcription_job_id"] = job.id
     return res
@@ -172,13 +176,13 @@ def trigger_transcribe(source_id: int, req: TranscribeRequest, ctx: AppContainer
             "ingest_transcribe",
             target_type="source",
             target_id=source_id,
-            payload={"source_id": source_id, "force": req.force},
+            payload={"source_id": source_id, "force": req.force, "language_hint": req.language_hint},
             deduplicate=not req.force,
         )
         return {"queued": True, "job_id": job.id}
     try:
         with ctx.processing_slots:
-            return ctx.transcription.transcribe_source(source_id, force=req.force)
+            return ctx.transcription.transcribe_source(source_id, force=req.force, language_hint=req.language_hint)
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 

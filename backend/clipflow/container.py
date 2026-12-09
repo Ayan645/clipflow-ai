@@ -67,6 +67,7 @@ class AppContainer:
             return self.transcription.transcribe_source(
                 int(payload["source_id"]),
                 force=bool(payload.get("force", False)),
+                language_hint=payload.get("language_hint"),
                 progress_cb=cb,
             )
 
@@ -102,7 +103,9 @@ class AppContainer:
                 feed_url=payload.get("feed_url"),
                 items=payload.get("items"),
                 api_key=api_key,
-                user_country=self.settings.user_country,
+                user_country=self.settings.effective_creator_country(),
+                creator_country=self.settings.effective_creator_country(),
+                audience_country=self.settings.audience_country,
             )
             cb(100.0, "feed_synced")
             return res

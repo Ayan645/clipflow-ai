@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 import gc
+import inspect
 import json
 import logging
 from pathlib import Path
 import re
-import wave
-import numpy as np
 from typing import Any, Callable
+import wave
 
+import numpy as np
 from sqlalchemy import delete
 
 from clipflow.config import Settings
@@ -19,9 +20,48 @@ from clipflow.services.ingestion import extract_audio_wav, staged_file, verify_s
 
 logger = logging.getLogger("clipflow.transcription")
 
+HINGLISH_PROMPT = (
+    "Natural Indian creator / podcast conversation mixing Hindi and English (Hinglish), "
+    "for example: matlab, yaar, basically, dekho, growth, revenue."
+)
+
 
 def _safe_model_tag(model_name: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", model_name)
+
+
+def select_whisper_model(
+    settings: Settings,
+    whisper_backend: str,
+    language_hint: str | None = None,
+) -> tuple[str, str | None, str | None]:
+    """
+    Resolve (model_name, whisper_language_arg, initial_prompt) cleanly.
+    Never forces an English-only (.en) model when multilingual, Hindi, or Hinglish is requested.
+    """
+    hint = (language_hint or settings.transcription_language or "auto").strip().lower()
+    is_mlx = whisper_backend == "mlx_whisper"
+
+    if hint == "en":
+        model = settings.english_whisper_model if is_mlx else settings.fallback_english_whisper_model
+        return model, "en", None
+
+    if is_mlx:
+        model = settings.whisper_model
+        if model.endswith(".en-mlx") or model.endswith(".en"):
+            model = "mlx-community/whisper-small-mlx"
+    else:
+        model = settings.fallback_whisper_model
+        if model.endswith(".en"):
+            model = model[:-3] or "small"
+
+    if hint in ("", "auto"):
+        return model, None, None
+    if hint in ("hinglish", "hi-en", "hi_en"):
+        return model, None, HINGLISH_PROMPT
+    if hint == "hi":
+        return model, "hi", None
+    return model, hint, None
 
 
 def _normalize_segments(raw_result: dict[str, Any]) -> list[dict[str, Any]]:
@@ -72,25 +112,36 @@ def _normalize_segments(raw_result: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 class TranscriptionService:
-    """Local transcription via MLX Whisper (Apple Silicon) or faster-whisper (Windows/NVIDIA/CPU) with disk caching."""
+    """Local multilingual transcription via MLX Whisper (Apple Silicon) or faster-whisper (NVIDIA/CPU)."""
 
     def __init__(self, db: DatabaseManager, settings: Settings) -> None:
         self.db = db
         self.settings = settings
 
-    def _run_mlx_whisper(self, wav_path: Path, model_name: str) -> dict[str, Any]:
+    def _run_mlx_whisper(
+        self,
+        wav_path: Path,
+        model_name: str,
+        *,
+        language: str | None = None,
+        initial_prompt: str | None = None,
+    ) -> dict[str, Any]:
         import mlx_whisper
 
-        logger.info("Transcribing %s using mlx-whisper (%s)", wav_path.name, model_name)
+        logger.info("Transcribing %s using mlx-whisper (%s, lang=%s)", wav_path.name, model_name, language or "auto")
+        kwargs: dict[str, Any] = {
+            "path_or_hf_repo": model_name,
+            "word_timestamps": True,
+            "verbose": False,
+        }
+        if language:
+            kwargs["language"] = language
+        if initial_prompt:
+            kwargs["initial_prompt"] = initial_prompt
         try:
-            result = mlx_whisper.transcribe(
-                str(wav_path),
-                path_or_hf_repo=model_name,
-                word_timestamps=True,
-                verbose=False,
-            )
+            result = mlx_whisper.transcribe(str(wav_path), **kwargs)
             return {
-                "language": result.get("language", "en"),
+                "language": result.get("language", language or "en"),
                 "segments": _normalize_segments(result),
             }
         finally:
@@ -102,14 +153,33 @@ class TranscriptionService:
             except Exception:
                 pass
 
-    def _run_faster_whisper(self, wav_path: Path, model_name: str, device: str) -> dict[str, Any]:
+    def _run_faster_whisper(
+        self,
+        wav_path: Path,
+        model_name: str,
+        device: str,
+        *,
+        language: str | None = None,
+        initial_prompt: str | None = None,
+    ) -> dict[str, Any]:
         from faster_whisper import WhisperModel
 
         compute_type = "float16" if device == "cuda" else "int8"
-        logger.info("Transcribing %s using faster-whisper (%s on %s)", wav_path.name, model_name, device)
+        logger.info(
+            "Transcribing %s using faster-whisper (%s on %s, lang=%s)",
+            wav_path.name,
+            model_name,
+            device,
+            language or "auto",
+        )
         model = WhisperModel(model_name, device=device, compute_type=compute_type)
         try:
-            segments_iter, info = model.transcribe(str(wav_path), word_timestamps=True)
+            kwargs: dict[str, Any] = {"word_timestamps": True}
+            if language:
+                kwargs["language"] = language
+            if initial_prompt:
+                kwargs["initial_prompt"] = initial_prompt
+            segments_iter, info = model.transcribe(str(wav_path), **kwargs)
             raw_segments = []
             for seg in segments_iter:
                 raw_segments.append(
@@ -129,31 +199,70 @@ class TranscriptionService:
                     }
                 )
             return {
-                "language": getattr(info, "language", "en"),
+                "language": getattr(info, "language", language or "en"),
                 "segments": _normalize_segments({"segments": raw_segments}),
             }
         finally:
             del model
             gc.collect()
 
-    def _infer(self, path: Path, model: str, backend: str) -> dict[str, Any]:
+    def _infer(
+        self,
+        path: Path,
+        model: str,
+        backend: str,
+        *,
+        language: str | None = None,
+        initial_prompt: str | None = None,
+    ) -> dict[str, Any]:
         if backend == "mlx_whisper":
-            return self._run_mlx_whisper(path, model)
+            return self._run_mlx_whisper(path, model, language=language, initial_prompt=initial_prompt)
         if backend in {"faster_whisper_cuda", "faster_whisper_cpu"}:
-            return self._run_faster_whisper(path, model, "cuda" if backend.endswith("cuda") else "cpu")
-        raise RuntimeError("Install mlx-whisper on Apple Silicon or faster-whisper on CPU/NVIDIA, then retry transcription.")
+            return self._run_faster_whisper(
+                path,
+                model,
+                "cuda" if backend.endswith("cuda") else "cpu",
+                language=language,
+                initial_prompt=initial_prompt,
+            )
+        raise RuntimeError(
+            "Install mlx-whisper on Apple Silicon or faster-whisper on CPU/NVIDIA, then retry transcription."
+        )
 
-    def _transcribe_wav(self, path: Path, model: str, backend: str) -> dict[str, Any]:
-        # The extractor always supplies mono signed 16-bit PCM. Bound the model's
-        # feature window and choose a quiet boundary near the end of each chunk.
+    def _call_infer(
+        self,
+        path: Path,
+        model: str,
+        backend: str,
+        *,
+        language: str | None = None,
+        initial_prompt: str | None = None,
+    ) -> dict[str, Any]:
+        params = inspect.signature(self._infer).parameters
+        kwargs: dict[str, Any] = {}
+        if "language" in params:
+            kwargs["language"] = language
+        if "initial_prompt" in params:
+            kwargs["initial_prompt"] = initial_prompt
+        return self._infer(path, model, backend, **kwargs)
+
+    def _transcribe_wav(
+        self,
+        path: Path,
+        model: str,
+        backend: str,
+        *,
+        language: str | None = None,
+        initial_prompt: str | None = None,
+    ) -> dict[str, Any]:
         segments = []
-        language = None
+        detected_language = None
         with wave.open(str(path), "rb") as audio:
             rate = audio.getframerate()
             total = audio.getnframes()
             limit = rate * 120
             if total <= limit:
-                return self._infer(path, model, backend)
+                return self._call_infer(path, model, backend, language=language, initial_prompt=initial_prompt)
             start = 0
             while start < total:
                 audio.setpos(start)
@@ -165,8 +274,7 @@ class TranscriptionService:
                     search = 5 * rate
                     tail = samples[-search:].reshape(-1, block).astype(np.float32)
                     quietest = int(np.argmin(np.mean(tail * tail, axis=1)))
-                    samples = samples[:len(samples) - search + quietest * block + block // 2]
-                # Preserve source time across digitally silent gaps without model calls.
+                    samples = samples[: len(samples) - search + quietest * block + block // 2]
                 active = np.flatnonzero(samples)
                 if active.size:
                     first = max(0, int(active[0]) - rate // 4)
@@ -177,7 +285,15 @@ class TranscriptionService:
                         with wave.open(str(chunk), "wb") as part:
                             part.setparams((1, 2, rate, 0, "NONE", "not compressed"))
                             part.writeframes(samples[first:last].tobytes())
-                        result = self._infer(chunk, model, backend)
+                        # Lock subsequent chunks to detected language after first non-silent chunk if auto
+                        chunk_lang = language or detected_language
+                        result = self._call_infer(
+                            chunk,
+                            model,
+                            backend,
+                            language=chunk_lang,
+                            initial_prompt=initial_prompt,
+                        )
                     for segment in result["segments"]:
                         for item, start_key, end_key in [
                             (segment, "start_sec", "end_sec"),
@@ -188,19 +304,20 @@ class TranscriptionService:
                             item[start_key], item[end_key] = round(offset + lo, 3), round(offset + hi, 3)
                         segment["segment_index"] = len(segments)
                         segments.append(segment)
-                    language = language or result.get("language")
+                    detected_language = detected_language or result.get("language")
                 start += len(samples)
-        return {"language": language or "none", "segments": segments}
+        return {"language": detected_language or language or "none", "segments": segments}
 
     def transcribe_source(
         self,
         source_id: int,
         *,
         force: bool = False,
+        language_hint: str | None = None,
         progress_cb: Callable[[float, str], None] | None = None,
     ) -> dict[str, Any]:
         try:
-            return self._transcribe_source(source_id, force, progress_cb)
+            return self._transcribe_source(source_id, force, language_hint, progress_cb)
         except Exception:
             with self.db.session() as session:
                 src = session.get(SourceMedia, source_id)
@@ -208,7 +325,7 @@ class TranscriptionService:
                     src.transcription_status = "failed"
             raise
 
-    def _transcribe_source(self, source_id, force, progress_cb):
+    def _transcribe_source(self, source_id: int, force: bool, language_hint: str | None, progress_cb) -> dict[str, Any]:
         with self.db.session() as session:
             src = session.get(SourceMedia, source_id)
             if not src:
@@ -217,6 +334,7 @@ class TranscriptionService:
             managed_path = verify_source_file(src)
             has_audio = src.has_audio
             existing_wav = Path(src.audio_wav_path) if src.audio_wav_path else None
+            effective_hint = language_hint or src.language_hint or self.settings.transcription_language
 
         if not has_audio:
             with self.db.session() as session:
@@ -232,12 +350,15 @@ class TranscriptionService:
         wav_path = existing_wav or (self.settings.audio_cache_dir / f"{sha256}.wav")
 
         caps = detect_hardware(self.settings.hardware_profile)
-        model_used = (
-            self.settings.whisper_model
-            if caps.whisper_backend == "mlx_whisper"
-            else self.settings.fallback_whisper_model
+        model_used, lang_arg, initial_prompt = select_whisper_model(
+            self.settings,
+            caps.whisper_backend,
+            language_hint=effective_hint,
         )
-        cache_path = self.settings.transcript_cache_dir / f"{sha256}_v2_{_safe_model_tag(model_used)}.json"
+        lang_tag = _safe_model_tag(effective_hint or "auto")
+        cache_path = (
+            self.settings.transcript_cache_dir / f"{sha256}_v3_{_safe_model_tag(model_used)}_{lang_tag}.json"
+        )
 
         cached_payload: dict[str, Any] | None = None
         if not force and cache_path.exists():
@@ -253,7 +374,13 @@ class TranscriptionService:
             if progress_cb:
                 progress_cb(30.0, f"transcribing_{caps.whisper_backend}")
 
-            cached_payload = self._transcribe_wav(wav_path, model_used, caps.whisper_backend)
+            cached_payload = self._transcribe_wav(
+                wav_path,
+                model_used,
+                caps.whisper_backend,
+                language=lang_arg,
+                initial_prompt=initial_prompt,
+            )
 
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             with staged_file(cache_path.parent, ".json") as stage:
@@ -264,7 +391,7 @@ class TranscriptionService:
             progress_cb(85.0, "saving_transcript_segments")
 
         segments = cached_payload.get("segments", [])
-        language = str(cached_payload.get("language") or "en")
+        language = str(cached_payload.get("language") or lang_arg or "auto")
 
         with self.db.session() as session:
             src = session.get(SourceMedia, source_id)
@@ -274,6 +401,8 @@ class TranscriptionService:
             src.transcript_cache_path = str(cache_path)
             src.whisper_model_used = model_used
             src.language = language
+            if language_hint:
+                src.language_hint = language_hint
             src.transcription_status = "completed"
 
             session.execute(delete(TranscriptSegment).where(TranscriptSegment.source_id == source_id))

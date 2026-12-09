@@ -46,6 +46,11 @@ class Campaign(Base):
     eligibility_requirements: Mapped[str] = mapped_column(Text, default="", nullable=False)
     allowed_countries_json: Mapped[str] = mapped_column(Text, default='["GLOBAL"]', nullable=False)
     restricted_countries_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    creator_allowed_countries_json: Mapped[str] = mapped_column(Text, default='["GLOBAL"]', nullable=False)
+    creator_restricted_countries_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    audience_allowed_countries_json: Mapped[str] = mapped_column(Text, default='["GLOBAL"]', nullable=False)
+    audience_restricted_countries_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    unverified_fields_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
 
     # Footage & Editing rules
     min_clip_duration_sec: Mapped[int] = mapped_column(Integer, default=20, nullable=False)
@@ -93,6 +98,12 @@ class SourceMedia(Base):
     video_codec: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     audio_codec: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     has_audio: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    color_space: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    color_transfer: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    color_primaries: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    pix_fmt: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    is_hdr: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    language_hint: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
 
     # Ownership and usage permission ledger
     ownership_type: Mapped[str] = mapped_column(String(64), default="campaign_asset", nullable=False)
@@ -228,6 +239,8 @@ class Clip(Base):
 
     compliance_status: Mapped[str] = mapped_column(String(32), default="unchecked", nullable=False)
     compliance_results_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    compliance_attestations_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    platform_target: Mapped[str] = mapped_column(String(32), default="universal_vertical", nullable=False)
     review_status: Mapped[str] = mapped_column(String(32), default="pending_review", nullable=False)
     approved_by: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     approved_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -352,3 +365,18 @@ class BackgroundJob(Base):
     started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class ApiUsageLog(Base):
+    __tablename__ = "api_usage_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    provider: Mapped[str] = mapped_column(String(32), default="gemini", nullable=False)
+    model: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    operation: Mapped[str] = mapped_column(String(64), default="moment_detection", nullable=False)
+    source_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    input_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    output_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    estimated_cost_usd: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    cached: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)

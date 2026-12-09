@@ -22,6 +22,11 @@ class CampaignCreateRequest(BaseModel):
     eligibility_requirements: str = ""
     allowed_countries: list[str] = Field(default_factory=lambda: ["GLOBAL"])
     restricted_countries: list[str] = Field(default_factory=list)
+    creator_allowed_countries: list[str] = Field(default_factory=lambda: ["GLOBAL"])
+    creator_restricted_countries: list[str] = Field(default_factory=list)
+    audience_allowed_countries: list[str] = Field(default_factory=lambda: ["GLOBAL"])
+    audience_restricted_countries: list[str] = Field(default_factory=list)
+    unverified_fields: list[str] = Field(default_factory=list)
     min_clip_duration_sec: int = Field(default=20, ge=3, le=180)
     max_clip_duration_sec: int = Field(default=60, ge=5, le=300)
     aspect_ratio: str = "9:16"
@@ -57,6 +62,11 @@ class CampaignUpdateRequest(BaseModel):
     eligibility_requirements: Optional[str] = None
     allowed_countries: Optional[list[str]] = None
     restricted_countries: Optional[list[str]] = None
+    creator_allowed_countries: Optional[list[str]] = None
+    creator_restricted_countries: Optional[list[str]] = None
+    audience_allowed_countries: Optional[list[str]] = None
+    audience_restricted_countries: Optional[list[str]] = None
+    unverified_fields: Optional[list[str]] = None
     min_clip_duration_sec: Optional[int] = Field(default=None, ge=3, le=180)
     max_clip_duration_sec: Optional[int] = Field(default=None, ge=5, le=300)
     disclosure_required: Optional[bool] = None
@@ -97,6 +107,7 @@ class LocalSourceIngestRequest(BaseModel):
     permission_notes: str = ""
     copy_to_managed: bool = False
     auto_transcribe: bool = True
+    language_hint: Optional[str] = None
 
 
 class UrlSourceIngestRequest(BaseModel):
@@ -109,6 +120,7 @@ class UrlSourceIngestRequest(BaseModel):
     allowed_campaign_ids: list[int] = Field(default_factory=list)
     permission_notes: str = ""
     auto_transcribe: bool = True
+    language_hint: Optional[str] = None
 
 
 class SourcePermissionUpdateRequest(BaseModel):
@@ -123,6 +135,7 @@ class SourcePermissionUpdateRequest(BaseModel):
 class TranscribeRequest(BaseModel):
     force: bool = False
     async_job: bool = True
+    language_hint: Optional[str] = None
 
 
 class DetectMomentsRequest(BaseModel):
@@ -188,6 +201,7 @@ class ClipCreateRequest(BaseModel):
     title: Optional[str] = None
     trim_start_sec: Optional[float] = None
     trim_end_sec: Optional[float] = None
+    platform_target: Optional[str] = None
     auto_render: bool = True
 
 
@@ -217,12 +231,15 @@ class ClipUpdateRequest(BaseModel):
     disclosure_text_override: Optional[str] = None
     captions_override: Optional[list[CaptionWord]] = None
     creator_minutes_spent: Optional[float] = Field(default=None, ge=0.5)
+    platform_target: Optional[str] = None
+    compliance_attestations: Optional[dict[str, bool]] = None
     review_notes: Optional[str] = None
 
 
 class ClipApproveRequest(BaseModel):
     approved_by: str = "creator"
     review_notes: str = ""
+    attestations: Optional[dict[str, bool]] = None
 
 
 class ClipRejectRequest(BaseModel):
@@ -280,6 +297,11 @@ class SecretSetRequest(BaseModel):
 
 class RuntimeSettingsUpdateRequest(BaseModel):
     user_country: Optional[str] = Field(default=None, min_length=2, max_length=8)
+    creator_country: Optional[str] = Field(default=None, min_length=2, max_length=8)
+    audience_country: Optional[str] = Field(default=None, min_length=2, max_length=16)
     hardware_profile: Optional[Literal["auto", "apple_silicon", "nvidia", "cpu"]] = None
     whisper_model: Optional[str] = None
+    transcription_language: Optional[str] = Field(default=None, min_length=2, max_length=16)
     gemini_model: Optional[str] = None
+    daily_api_spend_limit_usd: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    max_gemini_calls_per_source: Optional[int] = Field(default=None, ge=1, le=50)

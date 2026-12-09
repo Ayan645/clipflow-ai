@@ -47,15 +47,53 @@ class DatabaseManager:
             expire_on_commit=False,
         )
 
+    @staticmethod
+    def _ensure_columns(session: Session, table: str, specs: list[tuple[str, str]]) -> None:
+        existing = {row.name for row in session.execute(text(f"PRAGMA table_info({table})")).all()}
+        for col_name, col_ddl in specs:
+            if col_name not in existing:
+                session.execute(text(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_ddl}"))
+
     def init_db(self) -> None:
-        # Import models so Base.metadata registers all tables
         from clipflow.db import models  # noqa: F401
         Base.metadata.create_all(bind=self.engine)
-        # Existing workstations predate scheduled Reels' hosted asset URL.
         with self.session(immediate=True) as session:
-            columns = session.execute(text("PRAGMA table_info(distribution_jobs)")).all()
-            if "public_video_url" not in {row.name for row in columns}:
-                session.execute(text("ALTER TABLE distribution_jobs ADD COLUMN public_video_url TEXT"))
+            self._ensure_columns(
+                session,
+                "distribution_jobs",
+                [("public_video_url", "TEXT")],
+            )
+            self._ensure_columns(
+                session,
+                "campaigns",
+                [
+                    ("creator_allowed_countries_json", "TEXT DEFAULT '[\"GLOBAL\"]' NOT NULL"),
+                    ("creator_restricted_countries_json", "TEXT DEFAULT '[]' NOT NULL"),
+                    ("audience_allowed_countries_json", "TEXT DEFAULT '[\"GLOBAL\"]' NOT NULL"),
+                    ("audience_restricted_countries_json", "TEXT DEFAULT '[]' NOT NULL"),
+                    ("unverified_fields_json", "TEXT DEFAULT '[]' NOT NULL"),
+                ],
+            )
+            self._ensure_columns(
+                session,
+                "sources",
+                [
+                    ("color_space", "VARCHAR(64) DEFAULT '' NOT NULL"),
+                    ("color_transfer", "VARCHAR(64) DEFAULT '' NOT NULL"),
+                    ("color_primaries", "VARCHAR(64) DEFAULT '' NOT NULL"),
+                    ("pix_fmt", "VARCHAR(64) DEFAULT '' NOT NULL"),
+                    ("is_hdr", "BOOLEAN DEFAULT 0 NOT NULL"),
+                    ("language_hint", "VARCHAR(32)"),
+                ],
+            )
+            self._ensure_columns(
+                session,
+                "clips",
+                [
+                    ("platform_target", "VARCHAR(32) DEFAULT 'universal_vertical' NOT NULL"),
+                    ("compliance_attestations_json", "TEXT DEFAULT '{}' NOT NULL"),
+                ],
+            )
 
     @contextmanager
     def session(self, *, immediate: bool = False) -> Iterator[Session]:
