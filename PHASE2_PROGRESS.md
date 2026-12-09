@@ -48,6 +48,6 @@ Base Commit: `4c36028` (`main`)
   - [x] Configurable API spend limit enforcement & tracking
   - [x] Draft low-res preview pipeline, artifact reuse, automatic temporary cleanup (`maintenance.py` + `cache_max_gb`), and bounded memory benchmarks (`713.95 MB` peak RSS)
 
-- [ ] **Phase 2G — Independent QA Verification & Final Deliverables**
-  - [ ] Independent QA verification across backend, UI (Playwright browser automation), rendered sample clips, failure recovery, and DB persistence
-  - [ ] Finalize `PRODUCT_AUDIT.md`, `BENCHMARK_REPORT.md`, `CAMPAIGN_INTEGRATIONS.md`, `README.md`, and clean commits
+- [x] **Phase 2G — Independent QA Verification & Final Deliverables**
+  - [x] Independent QA verification across backend, UI (browser subagent + headless Chromium Playwright + FFmpeg inspection), rendered sample clips, crash recovery, and DB persistence
+  - [x] Finalize `PRODUCT_AUDIT.md`, `AUDIT_REPORT.md`, `BENCHMARK_REPORT.md`, `CAMPAIGN_INTEGRATIONS.md`, `README.md`, compliance regression tests, and branch commits

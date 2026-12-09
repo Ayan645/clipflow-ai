@@ -226,6 +226,7 @@ export function DistributionPage({
                             setError(null);
                             try {
                               await api.recordPublishedUrl(j.id, urlInputs[j.id] || "");
+                              setInfo(`Saved published URL for distribution job #${j.id} and synced submission queue.`);
                               await onRefresh();
                             } catch (err: any) {
                               setError(err.message);

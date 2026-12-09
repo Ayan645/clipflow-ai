@@ -214,3 +214,30 @@ def test_delayed_short_audio_keeps_source_clock(container, tmp_path):
     assert np.max(np.abs(samples[:6000])) < .005
     assert np.max(np.abs(samples[9000:14000])) > .03
     assert np.max(np.abs(samples[20000:])) < .005
+
+
+def test_fixed_pay_in_performance_estimate(container, rendered_fixture):
+    cid, _, campaign_id = rendered_fixture
+    container.campaigns.update_campaign(campaign_id, {"fixed_pay_usd": 10, "platform_fee_pct": 10})
+    for views, expected in [(0, 9), (2000, 12.6)]:
+        result = container.analytics.record_performance(clip_id=cid, platform="manual",
+                                                       raw_views=views, eligible_views=views)
+        assert result["earnings"]["net_estimated_usd"] == expected
+        assert result["earnings"]["paid_usd"] == 0
+
+
+def test_autopilot_checks_ledger_before_analysis(container, rendered_fixture):
+    _, sid, campaign_id = rendered_fixture
+    container.ingestion.update_permissions(sid, {"allowed_campaign_ids": [campaign_id]})
+    with pytest.raises(PermissionError, match="does not cover"):
+        container.autopilot.run_production_pipeline(source_id=sid, use_gemini=False)
+
+
+def test_autopilot_ignores_old_moments(client, sample_video_path, monkeypatch):
+    ctx = client.app.state.ctx
+    sid = ctx.ingestion.ingest_local_file(sample_video_path, permission_verified=True)["source"]["id"]
+    monkeypatch.setattr(ctx.transcription, "transcribe_source", lambda *a, **kw: {})
+    monkeypatch.setattr(ctx.moments, "detect_moments", lambda *a, **kw: {"created_moment_ids": []})
+    monkeypatch.setattr(ctx.moments, "list_moments", lambda **kw: [{"id": 99, "campaign_id": None}])
+    with pytest.raises(ValueError, match="No clip-worthy"):
+        ctx.autopilot.run_production_pipeline(source_id=sid, use_gemini=False)

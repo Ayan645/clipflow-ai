@@ -424,9 +424,18 @@ def parse_assisted_brief(
     """
     text = brief_text.strip()
     lower = text.lower()
-    cpm_usd_m = re.search(r"\$\s*(\d+(?:\.\d{1,2})?)\s*(?:/|per\s*)?(?:1k|1,000|cpm)", text, re.IGNORECASE)
-    cpm_inr_m = re.search(r"(?:₹|rs\.?|inr)\s*(\d+(?:\.\d{1,2})?)\s*(?:/|per\s*)?(?:1k|1,000|cpm)", text, re.IGNORECASE)
-    fixed_m = re.search(r"\$\s*(\d+(?:\.\d{1,2})?)\s*(?:fixed|per clip|flat)", text, re.IGNORECASE)
+    cpm_usd_m = (
+        re.search(r"(?:cpm|rate(?:\s*per\s*1k)?)\s*[:\-]?\s*\$\s*(\d+(?:\.\d{1,2})?)", text, re.IGNORECASE)
+        or re.search(r"\$\s*(\d+(?:\.\d{1,2})?)\s*(?:/|per\s*)?(?:1k|1,000|cpm)\b", text, re.IGNORECASE)
+    )
+    cpm_inr_m = (
+        re.search(r"(?:cpm|rate(?:\s*per\s*1k)?)\s*[:\-]?\s*(?:₹|rs\.?|inr)\s*(\d+(?:\.\d{1,2})?)", text, re.IGNORECASE)
+        or re.search(r"(?:₹|rs\.?|inr)\s*(\d+(?:\.\d{1,2})?)\s*(?:/|per\s*)?(?:1k|1,000|cpm)\b", text, re.IGNORECASE)
+    )
+    fixed_m = (
+        re.search(r"(?:fixed(?:\s*pay)?|flat(?:\s*pay)?|per\s*clip)\s*[:\-]?\s*\$\s*(\d+(?:\.\d{1,2})?)", text, re.IGNORECASE)
+        or re.search(r"\$\s*(\d+(?:\.\d{1,2})?)\s*(?:fixed|per clip|flat)\b", text, re.IGNORECASE)
+    )
     budget_m = re.search(r"(?:budget|pool|prize|remaining)\s*[:\-]?\s*\$\s*([\d,]+(?:\.\d{1,2})?)", text, re.IGNORECASE)
     min_views_m = re.search(r"(?:min(?:imum)?\s*views?)\s*[:\-]?\s*([\d,]+)", text, re.IGNORECASE)
     max_clip_m = re.search(r"(?:max(?:imum)?\s*payout|cap(?:\s*per\s*clip)?)\s*[:\-]?\s*\$\s*([\d,]+(?:\.\d{1,2})?)", text, re.IGNORECASE)
@@ -464,9 +473,29 @@ def parse_assisted_brief(
     else:
         platform = "multi"
 
+    def _parse_geo_codes(raw_geo: str) -> list[str]:
+        alias = {"INDIA": "IN", "USA": "US", "UK": "GB", "GLOBAL": "GLOBAL", "WORLDWIDE": "GLOBAL"}
+        codes: list[str] = []
+        for tok in re.split(r"[\s,/]+", raw_geo.upper().strip()):
+            tok = tok.strip()
+            if not tok:
+                continue
+            mapped = alias.get(tok, tok)
+            if mapped == "GLOBAL" or (len(mapped) == 2 and mapped.isalpha()):
+                if mapped not in codes:
+                    codes.append(mapped)
+        return codes
+
+    creator_label_m = re.search(
+        r"(?:^|[|\n])\s*creator(?:\s+countr(?:y|ies)|\s+geo)?\s*[:\-]\s*([^|\n]+)",
+        text,
+        re.IGNORECASE,
+    )
     creator_allowed = ["GLOBAL"]
     creator_restricted: list[str] = []
-    if "us creators only" in lower or "usa creators only" in lower:
+    if creator_label_m and _parse_geo_codes(creator_label_m.group(1)):
+        creator_allowed = _parse_geo_codes(creator_label_m.group(1))
+    elif "us creators only" in lower or "usa creators only" in lower:
         creator_allowed = ["US"]
         creator_restricted = ["IN"]
     elif "india only" in lower or "indian creators" in lower or "upi" in lower:
@@ -474,8 +503,15 @@ def parse_assisted_brief(
     else:
         unverified.append("creator_country_eligibility")
 
+    audience_label_m = re.search(
+        r"(?:^|[|\n])\s*audience(?:\s+countr(?:y|ies)|\s+geo)?\s*[:\-]\s*([^|\n]+)",
+        text,
+        re.IGNORECASE,
+    )
     audience_allowed = ["GLOBAL"]
-    if "us audience" in lower or "tier 1 audience" in lower or "usa viewers" in lower:
+    if audience_label_m and _parse_geo_codes(audience_label_m.group(1)):
+        audience_allowed = _parse_geo_codes(audience_label_m.group(1))
+    elif "us audience" in lower or "tier 1 audience" in lower or "usa viewers" in lower:
         audience_allowed = ["US", "CA", "GB", "AU"]
     else:
         unverified.append("audience_country_eligibility")
@@ -488,12 +524,38 @@ def parse_assisted_brief(
     if not disclosure_required:
         unverified.append("disclosure_required")
 
+    mkt_label_m = re.search(r"(?:^|[|\n])\s*marketplace\s*[:\-]\s*([^|\n]+)", text, re.IGNORECASE)
+    resolved_marketplace = marketplace_name
+    if mkt_label_m:
+        raw_mkt = mkt_label_m.group(1).strip().lower().replace(" ", "_")
+        if "musubi" in raw_mkt:
+            resolved_marketplace = "musubi"
+        elif "vyro" in raw_mkt:
+            resolved_marketplace = "vyro"
+        elif "clipster" in raw_mkt:
+            resolved_marketplace = "clipster"
+        elif "clipgrow" in raw_mkt:
+            resolved_marketplace = "clipgrow"
+        elif "clippingalpha" in raw_mkt or "alpha" in raw_mkt:
+            resolved_marketplace = "clippingalpha"
+        elif "whop" in raw_mkt or "content_rewards" in raw_mkt:
+            resolved_marketplace = "content_rewards"
+        elif raw_mkt:
+            resolved_marketplace = raw_mkt[:64]
+
+    title_label_m = re.search(r"(?:^|[|\n])\s*(?:title|campaign(?:\s+name)?)\s*[:\-]\s*([^|\n]+)", text, re.IGNORECASE)
     first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "Imported Campaign")
+    if title_label_m:
+        parsed_title = title_label_m.group(1).strip()
+    elif "|" in first_line:
+        parsed_title = first_line.split("|", 1)[0].strip() or first_line
+    else:
+        parsed_title = first_line
     return {
-        "title": (title or first_line)[:250],
-        "brand_name": (brand_name or marketplace_name.replace("_", " ").title())[:120],
+        "title": (title or parsed_title)[:250],
+        "brand_name": (brand_name or resolved_marketplace.replace("_", " ").title())[:120],
         "source_type": "assisted_import",
-        "marketplace_name": marketplace_name,
+        "marketplace_name": resolved_marketplace,
         "campaign_url": campaign_url or (urls[0] if urls else None),
         "platform": platform,
         "advertised_cpm_usd": cpm_usd,

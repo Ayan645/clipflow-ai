@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any, Callable
 
@@ -117,6 +118,9 @@ class AutopilotService:
                 raise PermissionError(
                     f"Source #{source_id} does not have verified clipping permission. Verify rights before running Autopilot."
                 )
+            allowed = json.loads(src.allowed_campaign_ids_json or "[]")
+            if allowed and campaign_id not in allowed:
+                raise PermissionError("Source permission does not cover the selected campaign.")
             t_status = src.transcription_status
 
         # Step 2: Audio extraction + transcript generation (reuses cached WAV/JSON cleanly)
@@ -135,11 +139,11 @@ class AutopilotService:
             max_candidates=max(eff_top_n * 2, 6),
             use_gemini=use_gemini,
         )
-        all_moments = self.moments.list_moments(source_id=source_id, campaign_id=campaign_id)
-        if not all_moments:
-            # Fallback if campaign filter yielded no campaign-tagged rows yet
-            all_moments = self.moments.list_moments(source_id=source_id)
-        selected_moments = all_moments[:eff_top_n]
+        current_ids = set(det["created_moment_ids"])
+        selected_moments = [
+            moment for moment in self.moments.list_moments(source_id=source_id, campaign_id=campaign_id)
+            if moment["id"] in current_ids and moment["campaign_id"] == campaign_id
+        ][:eff_top_n]
         if not selected_moments:
             raise ValueError("No clip-worthy speech moments found in source.")
 
@@ -250,11 +254,7 @@ class AutopilotService:
                     results.append({"clip_id": cid, "ok": True, "review_status": rej["review_status"]})
                 elif action == "prepare_submissions":
                     with self.db.session() as session:
-                        clip_obj = session.get(Clip, cid)
-                        if not clip_obj:
-                            raise KeyError(f"Clip {cid} not found.")
-                        if clip_obj.review_status != "approved":
-                            raise ValueError("Clip must be explicitly approved before preparing submission materials.")
+                        clip_obj = self.distribution._assert_clip_publish_ready(session, cid)
                         camp_id = clip_obj.campaign_id
                     bundle = self.review.export_metadata_bundle(cid)
                     sub = None

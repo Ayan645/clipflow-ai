@@ -96,6 +96,8 @@ def create_submission(req: SubmissionUpsertRequest, ctx: AppContainer = Depends(
             rejection_reason=req.rejection_reason,
             checklist=req.checklist,
         )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -118,3 +120,5 @@ def update_submission(
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))

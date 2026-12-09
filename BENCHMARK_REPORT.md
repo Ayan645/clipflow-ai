@@ -63,3 +63,34 @@ Measured end-to-end across deduplication, cached transcript reuse, draft/final e
 | Peak process RSS (`RUSAGE_SELF`) | `713.95 MB` | `<9%` of 8 GB M1 memory; bounded via `gc.collect()` |
 | Full regression suite (`.venv/bin/pytest -v`, Phases 1–2F) | `51 passed in 53.58 s` | Zero skips; includes `test_phase2f_optimization.py` |
 | Frontend production bundle (`npm run build`) | `1.31 s` | `245.24 kB` (`dist/assets/index-BNP6YJnA.js`) |
+
+## Independent M1 measurements
+
+The following paired measurements precede the Phase 2 feature commits. They apply to a 330-frame, two-voice fixture with captions and 1080×1920 VideoToolbox output. Three consecutive renders used the same source, stored transcript, trim and cached face model in each condition. Wall times were 7.443, 5.922 and 6.418 seconds initially and 4.659, 4.443 and 4.290 seconds after the renderer fixes. Median time fell from **6.418 to 4.443 seconds**. Peak Python process RSS across the three trials fell from 402.8 to 325.4 MiB. RSS excludes FFmpeg child processes. The later split-screen and B-roll paths have different costs.
+
+On 600 seconds of continuously repeated generated speech, the local small English MLX model took 136.196 seconds. Rendering a minute near the end took 16.985 seconds. The process peaked at 586.4 MiB RSS. macOS reported no recorded thermal warnings. There was no temperature trace or hour-long thermal soak.
+
+On the sparse-speech fixture, the original tiny English model emitted 87 nonempty segments starting inside a known silent interval. The bounded-chunk implementation returned just the three spoken segments in 2.387 seconds, versus 18.496 seconds for the original pass. Two static portrait positions tested automatic reframing at four timestamps. After per-frame fallback the horizontal face centers in the output were 0.500, 0.500, 0.496 and 0.499 of frame width. Four audio waveform comparisons found zero measurable lag at 8 kHz. These measurements do not establish accuracy on simultaneous talking faces.
+
+## Verification after Phase 2F
+
+The local HTTP verifier exercised all five fixture classes on the Phase 2F checkout. It generated single-voice, alternating-voice, 160×90, silent-audio and 30-minute no-audio inputs, queued the workflow and downloaded each export. The 30-minute case rendered a five-second interval near the end. MLX tiny English returned 21, 40 and 21 words on the speech cases and zero on both silent cases. Each ZIP contained the same MP4 bytes served by preview. Reopened SQLite passed integrity and foreign-key checks. The five synthetic performance entries totaled $18 estimated and $0 paid. Concurrent test activity makes this run unsuitable for timing comparisons. [Per-fixture media probes, hashes and timings](samples/verification-results.json)
+
+A separate real Autopilot run using the two-voice source produced one 13.76-second draft with the local heuristic. It remained pending review and failed the final-output compliance gate. Headless Chrome opened the studio, sought to a word at 2.2 seconds in a 1080×1920 preview, approved the fixture and downloaded its bundle without a page exception. No publication, paid model call or external submission was performed.
+
+## 7. Phase 2G Live Production Workflow & Recovery Benchmarks
+
+Executed end-to-end against a clean isolated live server (`http://127.0.0.1:8742`, `CLIPFLOW_CREATOR_COUNTRY=IN`, `CLIPFLOW_AUDIENCE_COUNTRY=GLOBAL`, `8.0 GB` M1) driven through Chromium UI workflows + Playwright verification across server restart:
+
+| Workflow Stage | Measured Outcome | Verification Notes |
+|---|---|---|
+| Source video (`qa_clip_sample.mp4`) | `23.87 s`, `1920x1080`, 2 scenes | Synthetic spoken macOS TTS + AAC 44.1 kHz |
+| `ingest_transcribe` (Job #1, `mlx-community/whisper-small-mlx`) | `6.99 s`, `6` verbatim segments | Cached locally; `$0.0000` API cost |
+| `detect_moments` (Job #2, local heuristic) | `1.62 s`, `2` ranked candidates | Full transcript scored without truncation |
+| `autopilot_produce` (Job #3, Top-2 drafts `540x960`) | `19.66 s` (`2` clips produced) | Both clips held at `pending_review` compliance gate |
+| `render_clip` (Job #4, Clip #2 Final `1080x1920`) | `14.52 s`, `942.9 KB` (`542.7 kbps`) | `bt709/bt709/bt709`, audio mean `-16.3 dB` / max `-3.1 dB` |
+| ZIP metadata publish bundle (`clip_2_bundle.zip`) | `944.6 KB` (`206`/download OK) | Verified edited `"Minimum"` SRT/VTT/JSON/MP4 parity |
+| Server restart + crash recovery (Playwright Chrome) | `1080x1920` `readyState=4`, `0` errors | Persisted campaigns/clips/payouts; recovered crashed Clip #1 -> `failed` (`pending_review`) |
+| Post-GC idle server RSS (`uvicorn`) | `41.0 MB` (`41,936 KB`) | Pipeline active peak `713.95 MB` (`bench_phase2f.py`) |
+| Final Phase 2A–2G test suite (`pytest -v`) | `58 passed in 66.99 s` | Zero skips; includes `test_phase2g_compliance_and_recovery.py` |
+| Final frontend production build (`npm run build`) | `1.33 s` | `245.33 kB` (`dist/assets/index-ClgoMxnf.js`) |

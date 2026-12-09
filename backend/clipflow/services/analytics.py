@@ -37,20 +37,12 @@ def compute_payout_breakdown(
     platform_fee_pct: float,
     max_payout_per_clip_usd: float | None,
     payout_cap_usd: float | None,
+    fixed_pay_usd: float = 0.0,
 ) -> dict[str, Any]:
     """Deterministic campaign payout calculation respecting minimums, caps, and fees."""
     ev = max(0, int(eligible_views))
-    if ev < max(0, int(min_views_for_payout)) or cpm_usd <= 0:
-        return {
-            "uncapped_gross_usd": 0.0,
-            "capped_gross_usd": 0.0,
-            "cap_deduction_usd": 0.0,
-            "platform_fee_usd": 0.0,
-            "net_estimated_usd": 0.0,
-            "eligible_for_payout": False,
-        }
-
-    uncapped = (ev / 1000.0) * float(cpm_usd)
+    views_gross = ev / 1000 * max(0.0, cpm_usd) if ev >= min_views_for_payout else 0.0
+    uncapped = max(0.0, fixed_pay_usd) + views_gross
     capped = uncapped
     if max_payout_per_clip_usd is not None:
         capped = min(capped, float(max_payout_per_clip_usd))
@@ -145,6 +137,7 @@ class AnalyticsService:
                 calc = compute_payout_breakdown(
                     eligible_views=total_eligible,
                     cpm_usd=campaign.cpm_usd,
+                    fixed_pay_usd=campaign.fixed_pay_usd,
                     min_views_for_payout=campaign.min_views_for_payout,
                     platform_fee_pct=campaign.platform_fee_pct,
                     max_payout_per_clip_usd=campaign.max_payout_per_clip_usd,
