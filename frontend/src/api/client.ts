@@ -190,6 +190,8 @@ export const api = {
     }),
   syncYoutubeStats: (clipId: number) =>
     apiFetch<any>(`/api/analytics/clips/${clipId}/sync-youtube`, { method: "POST" }),
+  applyObservedFeedback: () =>
+    apiFetch<any>("/api/analytics/apply-feedback", { method: "POST" }),
 
   // System & Jobs
   getSystemStatus: () => apiFetch<any>("/api/system/status"),

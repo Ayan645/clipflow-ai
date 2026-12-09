@@ -39,10 +39,10 @@ Base Commit: `4c36028` (`main`)
   - [x] Unified 14-step end-to-end `autopilot_produce` workflow on persistent SQLite job queue (`autopilot.py`, `api/autopilot.py`, `container.py`)
   - [x] Draft preview -> Review Inbox -> keyboard shortcuts (`J`/`K`/`Space`/`V`/`R`/`A`/`X`) -> batch render/validate/approve/prepare-submissions (`api/clips.py`, `EditorReviewPage.tsx`, `IngestionMomentsPage.tsx`, `test_phase2d_pipeline.py`)
 
-- [ ] **Phase 2E — Earnings Intelligence**
-  - [ ] Track views, eligible views, watch duration, retention, campaign approvals/rejections, API costs, active human minutes, processing time
-  - [ ] Observed-feedback weighting for future campaign/moment ranking
-  - [ ] Profitability dashboard by campaign, topic, editing style, and social account
+- [x] **Phase 2E — Earnings Intelligence**
+  - [x] Track views, eligible views, `avg_watch_duration_sec`, `avg_watch_pct` retention, campaign approvals/rejections (`rejection_reason`), API costs (`ApiUsageLog`), active human minutes, processing time (`analytics.py`, `models.py`)
+  - [x] Observed-feedback weighting recalibrating campaign approval probability / expected views & moment category bonuses (`analytics.py`, `moments.py`)
+  - [x] Profitability dashboard by campaign, topic, editing style, and social account + net profit after API spend (`AnalyticsPage.tsx`, `test_phase2e_intelligence.py`)
 
 - [ ] **Phase 2F — Local Performance Optimization (8 GB M1)**
   - [ ] Configurable API spend limit enforcement & tracking

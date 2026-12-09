@@ -14,6 +14,9 @@ export function AnalyticsPage({ clips, analytics, onRefresh }: AnalyticsPageProp
   const [rawViews, setRawViews] = useState("0");
   const [eligibleViews, setEligibleViews] = useState("0");
   const [hoursOverride, setHoursOverride] = useState("");
+  const [avgWatchPct, setAvgWatchPct] = useState("0");
+  const [avgWatchDur, setAvgWatchDur] = useState("0");
+  const [accountLabel, setAccountLabel] = useState("primary_account");
   const [approvedUsd, setApprovedUsd] = useState("");
   const [paidUsd, setPaidUsd] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -32,6 +35,9 @@ export function AnalyticsPage({ clips, analytics, onRefresh }: AnalyticsPageProp
         platform,
         raw_views: Number(rawViews),
         eligible_views: Number(eligibleViews),
+        avg_watch_pct: Number(avgWatchPct) || 0,
+        avg_watch_duration_sec: Number(avgWatchDur) || 0,
+        social_account_label: accountLabel.trim() || "primary_account",
         creator_hours_override: hoursOverride ? Number(hoursOverride) : null,
       });
       setInfo("Recorded performance snapshot and recalculated fee/cap earnings.");
@@ -62,12 +68,27 @@ export function AnalyticsPage({ clips, analytics, onRefresh }: AnalyticsPageProp
     <div>
       <div className="page-header">
         <div>
-          <h2>Module 7: Financial &amp; Performance Analytics</h2>
+          <h2>Module 7: Earnings Intelligence &amp; Profitability</h2>
           <p>
-            Separates raw vs eligible views, models platform fees/caps/minimums, and compares expected vs actual
-            net revenue per clip and per hour.
+            Separates raw vs eligible views, models API expenses, processing &amp; active work hours, retention,
+            rejection reasons, and calibrates campaign rankings from real outcomes.
           </p>
         </div>
+        <button
+          className="btn btn-primary"
+          onClick={async () => {
+            setError(null);
+            try {
+              const res = await api.applyObservedFeedback();
+              setInfo(`Calibrated ${res.campaigns_calibrated} campaign(s) using real approval/payout feedback.`);
+              await onRefresh();
+            } catch (err: any) {
+              setError(err.message);
+            }
+          }}
+        >
+          Apply Observed Feedback to Rankings
+        </button>
       </div>
 
       {error && <div className="alert alert-error">{error}</div>}
@@ -86,29 +107,26 @@ export function AnalyticsPage({ clips, analytics, onRefresh }: AnalyticsPageProp
           <div className="stat-label">Estimated / Approved / Paid</div>
           <div className="stat-value">${Number(totals.paid_usd || 0).toFixed(2)} paid</div>
           <div className="stat-sub">
-            Est: ${Number(totals.estimated_net_usd || 0).toFixed(2)} • Appr: $
-            {Number(totals.approved_usd || 0).toFixed(2)}
+            Net after API (${Number(totals.api_expenses_usd || 0).toFixed(3)}): $
+            {Number(totals.net_after_api_usd ?? totals.paid_usd ?? 0).toFixed(2)}
           </div>
         </div>
         <div className="card">
-          <div className="stat-label">Paid Revenue / Hour</div>
+          <div className="stat-label">Paid Revenue / Active Hr</div>
           <div className="stat-value">
             ${Number(totals.net_revenue_per_hour_realized_usd || 0).toFixed(2)}/hr
           </div>
           <div className="stat-sub">
-            {Number(totals.creator_hours_spent || 0).toFixed(2)} hrs • $
-            {Number(totals.net_revenue_per_clip_realized_usd || 0).toFixed(2)}/clip
+            {Number(totals.creator_hours_spent || 0).toFixed(2)} human hrs • {Number(totals.processing_time_sec || 0).toFixed(1)}s render
           </div>
         </div>
         <div className="card">
-          <div className="stat-label">Expected vs Actual Delta</div>
+          <div className="stat-label">Approval Rate &amp; Watch Retention</div>
           <div className="stat-value">
-            {Number(totals.expected_vs_actual_delta_usd || 0) >= 0 ? "+" : ""}$
-            {Number(totals.expected_vs_actual_delta_usd || 0).toFixed(2)}
+            {totals.submission_approval_rate_pct != null ? `${totals.submission_approval_rate_pct}%` : "N/A"} appr.
           </div>
           <div className="stat-sub">
-            Fees: ${Number(totals.platform_fees_usd || 0).toFixed(2)} • Cap cuts: $
-            {Number(totals.cap_deductions_usd || 0).toFixed(2)}
+            Avg watch: {Number(totals.avg_watch_duration_sec || 0).toFixed(1)}s ({Number(totals.avg_watch_pct || 0).toFixed(1)}%)
           </div>
         </div>
       </div>
@@ -147,6 +165,17 @@ export function AnalyticsPage({ clips, analytics, onRefresh }: AnalyticsPageProp
             <div className="field">
               <label>Hours Spent (optional override)</label>
               <input type="number" step="0.05" value={hoursOverride} onChange={(e) => setHoursOverride(e.target.value)} />
+            </div>
+            <div className="field">
+              <label>Avg Watch Duration (sec) / Retention %</label>
+              <div className="row-flex">
+                <input type="number" step="0.5" min="0" value={avgWatchDur} onChange={(e) => setAvgWatchDur(e.target.value)} placeholder="sec" />
+                <input type="number" step="1" min="0" max="100" value={avgWatchPct} onChange={(e) => setAvgWatchPct(e.target.value)} placeholder="%" />
+              </div>
+            </div>
+            <div className="field">
+              <label>Social Account Handle / Label</label>
+              <input value={accountLabel} onChange={(e) => setAccountLabel(e.target.value)} placeholder="primary_account" />
             </div>
           </div>
           <div className="row-flex">
@@ -262,6 +291,64 @@ export function AnalyticsPage({ clips, analytics, onRefresh }: AnalyticsPageProp
               </tbody>
             </table>
           </div>
+        </div>
+      </div>
+
+      <div className="grid-2">
+        <div className="card">
+          <div className="card-title">Profitability by Social Account</div>
+          {(analytics?.by_social_account || []).length === 0 ? (
+            <p style={{ color: "var(--muted)", margin: 0 }}>Log performance metrics to track per-account ROI.</p>
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Account</th>
+                    <th>Clips</th>
+                    <th>Eligible / Raw</th>
+                    <th>Paid USD</th>
+                    <th>$/Hour</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(analytics?.by_social_account || []).map((a: any) => (
+                    <tr key={a.account_label}>
+                      <td><strong>{a.account_label}</strong></td>
+                      <td>{a.clips}</td>
+                      <td>{a.eligible_views.toLocaleString()} / {a.raw_views.toLocaleString()}</td>
+                      <td>${Number(a.paid_usd || 0).toFixed(2)}</td>
+                      <td><strong>${Number(a.net_revenue_per_hour_usd || 0).toFixed(2)}/hr</strong></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+
+        <div className="card">
+          <div className="card-title">Recorded Rejection Reasons</div>
+          {(analytics?.rejection_reasons || []).length === 0 ? (
+            <p style={{ color: "var(--muted)", margin: 0 }}>No rejections recorded.</p>
+          ) : (
+            <table>
+              <thead>
+                <tr>
+                  <th>Reason</th>
+                  <th>Count</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(analytics?.rejection_reasons || []).map((r: any, idx: number) => (
+                  <tr key={idx}>
+                    <td>{r.reason}</td>
+                    <td><span className="badge badge-red">{r.count}</span></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </div>
       </div>
     </div>

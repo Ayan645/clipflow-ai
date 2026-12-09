@@ -16,7 +16,7 @@ from sqlalchemy import func, select
 from clipflow.config import Settings
 from clipflow.core.secrets import SecretStore
 from clipflow.db.database import DatabaseManager
-from clipflow.db.models import ApiUsageLog, Campaign, MomentCandidate, SourceMedia, TranscriptSegment
+from clipflow.db.models import ApiUsageLog, Campaign, Clip, EarningsEntry, MomentCandidate, SourceMedia, TranscriptSegment
 from clipflow.services.ingestion import staged_file
 
 logger = logging.getLogger("clipflow.moments")
@@ -707,6 +707,24 @@ TIMESTAMPED TRANSCRIPT WINDOW:
 
         saved_ids: list[int] = []
         with self.db.session(immediate=True) as session:
+            # Observed feedback loop: modestly boost categories with strong realized paid performance
+            cat_paid: dict[str, list[float]] = {}
+            paid_rows = session.execute(
+                select(MomentCandidate.category, EarningsEntry.paid_usd)
+                .join(Clip, Clip.moment_id == MomentCandidate.id)
+                .join(EarningsEntry, EarningsEntry.clip_id == Clip.id)
+                .where(EarningsEntry.paid_usd > 0)
+            ).all()
+            for cat, paid_val in paid_rows:
+                cat_paid.setdefault(str(cat), []).append(float(paid_val))
+            cat_bonuses: dict[str, float] = {}
+            if paid_rows:
+                overall_avg = sum(p for _, p in paid_rows) / len(paid_rows)
+                for cat, vals in cat_paid.items():
+                    avg_c = sum(vals) / len(vals)
+                    if overall_avg > 0 and avg_c > overall_avg * 1.15:
+                        cat_bonuses[cat] = min(5.0, round(((avg_c / overall_avg) - 1.0) * 6.0, 2))
+
             for item in raw_candidates[:max_candidates]:
                 req_start = max(0.0, float(item["start_sec"]))
                 req_end = min(duration_sec or float(item["end_sec"]), float(item["end_sec"]))
@@ -750,9 +768,10 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                     saved_ids.append(existing.id)
                     continue
 
+                cat_name = str(item.get("category") or "hook")[:64]
                 standalone = float(item.get("standalone_score", 70.0))
                 retention = float(item.get("retention_score", 70.0))
-                relevance = float(item.get("campaign_relevance_score", 70.0))
+                relevance = min(100.0, float(item.get("campaign_relevance_score", 70.0)) + cat_bonuses.get(cat_name, 0.0))
                 composite = round(0.35 * standalone + 0.35 * retention + 0.30 * relevance, 2)
 
                 cuts_inside = [c for c in scene_cuts if snapped_start < c < snapped_end]
@@ -762,7 +781,7 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                     start_sec=snapped_start,
                     end_sec=snapped_end,
                     duration_sec=dur,
-                    category=str(item.get("category") or "hook")[:64],
+                    category=cat_name,
                     hook_line=str(item.get("hook_line") or verbatim_text[:120]),
                     suggested_title=str(item.get("suggested_title") or verbatim_text[:80])[:255],
                     suggested_description=str(item.get("suggested_description") or item.get("hook_line") or verbatim_text[:200])[:1000],
