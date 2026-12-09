@@ -425,7 +425,7 @@ export function IngestionMomentsPage({
           <div className="row-flex" style={{ marginBottom: 12 }}>
             <label className="row-flex" style={{ fontSize: 13 }}>
               <input type="checkbox" checked={useGemini} onChange={(e) => setUseGemini(e.target.checked)} />
-              Use Gemini API (auto-falls back to local heuristic if key unset)
+              Use Paid Gemini API (requires opt-in in System &amp; Vault; unchecked = $0 local heuristic)
             </label>
             <button
               className="btn btn-primary"

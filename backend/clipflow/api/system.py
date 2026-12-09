@@ -55,6 +55,7 @@ def system_status(ctx: AppContainer = Depends(get_ctx)):
             "whisper_model": ctx.settings.whisper_model,
             "fallback_whisper_model": ctx.settings.fallback_whisper_model,
             "transcription_language": ctx.settings.transcription_language,
+            "allow_paid_gemini": bool(ctx.settings.allow_paid_gemini),
             "gemini_model": ctx.settings.gemini_model,
             "daily_api_spend_limit_usd": ctx.settings.daily_api_spend_limit_usd,
             "max_gemini_calls_per_source": ctx.settings.max_gemini_calls_per_source,
@@ -87,6 +88,8 @@ def update_runtime_settings(req: RuntimeSettingsUpdateRequest, ctx: AppContainer
         ctx.settings.whisper_model = req.whisper_model.strip()
     if req.transcription_language is not None:
         ctx.settings.transcription_language = req.transcription_language.lower().strip()
+    if req.allow_paid_gemini is not None:
+        ctx.settings.allow_paid_gemini = bool(req.allow_paid_gemini)
     if req.gemini_model is not None:
         ctx.settings.gemini_model = req.gemini_model.strip()
     if req.daily_api_spend_limit_usd is not None:
@@ -102,6 +105,7 @@ def update_runtime_settings(req: RuntimeSettingsUpdateRequest, ctx: AppContainer
         "hardware_profile": ctx.settings.hardware_profile,
         "whisper_model": ctx.settings.whisper_model,
         "transcription_language": ctx.settings.transcription_language,
+        "allow_paid_gemini": bool(ctx.settings.allow_paid_gemini),
         "gemini_model": ctx.settings.gemini_model,
         "daily_api_spend_limit_usd": ctx.settings.daily_api_spend_limit_usd,
         "max_gemini_calls_per_source": ctx.settings.max_gemini_calls_per_source,

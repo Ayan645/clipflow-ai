@@ -624,7 +624,7 @@ TIMESTAMPED TRANSCRIPT WINDOW:
         min_duration_sec: int | None = None,
         max_duration_sec: int | None = None,
         max_candidates: int = 8,
-        use_gemini: bool = True,
+        use_gemini: bool = False,
         progress_cb: Callable[[float, str], None] | None = None,
     ) -> dict[str, Any]:
         with self.db.session() as session:
@@ -678,7 +678,13 @@ TIMESTAMPED TRANSCRIPT WINDOW:
         energy_bins = compute_wav_energy_bins(wav_path, bin_sec=0.5)
 
         words = _flatten_words(segments)
-        gemini_key = self.secrets.get_secret("gemini_api_key") if use_gemini else None
+        paid_gemini_blocked = bool(use_gemini and not self.settings.allow_paid_gemini)
+        if paid_gemini_blocked:
+            logger.info(
+                "Paid Gemini API calls are disabled by default (allow_paid_gemini=False); "
+                "using local heuristic moment detection unless explicitly opted in."
+            )
+        gemini_key = self.secrets.get_secret("gemini_api_key") if (use_gemini and self.settings.allow_paid_gemini) else None
 
         analysis_method = "local_heuristic"
         raw_candidates: list[dict[str, Any]] = []
@@ -807,6 +813,7 @@ TIMESTAMPED TRANSCRIPT WINDOW:
             "source_id": source_id,
             "campaign_id": campaign_id,
             "analysis_method": analysis_method,
+            "paid_gemini_blocked_opt_in_required": paid_gemini_blocked,
             "scene_cuts_count": len(scene_cuts),
             "created_moment_ids": saved_ids,
         }

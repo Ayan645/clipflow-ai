@@ -6,6 +6,8 @@ export interface Campaign {
   source_type: string;
   marketplace_name?: string;
   campaign_url: string | null;
+  data_attribution?: string | null;
+  data_attribution_url?: string | null;
   platform: string;
   advertised_cpm_usd?: number;
   cpm_usd: number;
@@ -275,6 +277,7 @@ export interface SystemStatus {
     whisper_model: string;
     fallback_whisper_model: string;
     transcription_language?: string;
+    allow_paid_gemini?: boolean;
     gemini_model: string;
     daily_api_spend_limit_usd?: number;
     max_gemini_calls_per_source?: number;

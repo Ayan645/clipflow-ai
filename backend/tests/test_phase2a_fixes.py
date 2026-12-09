@@ -202,6 +202,7 @@ def test_long_transcript_windowing_and_daily_api_spend_cap(container, sample_vid
             called = True
             raise AssertionError("Paid Gemini API must not be called when daily spend cap is exceeded")
 
+    container.settings.allow_paid_gemini = True
     res_cap_monkey = container.moments
     original_client = genai.Client
     genai.Client = FakeClient
@@ -209,6 +210,7 @@ def test_long_transcript_windowing_and_daily_api_spend_cap(container, sample_vid
         res = res_cap_monkey.detect_moments(src_id, max_candidates=3, use_gemini=True)
     finally:
         genai.Client = original_client
+        container.settings.allow_paid_gemini = False
     assert called is False
     assert res["analysis_method"] == "local_heuristic"
 

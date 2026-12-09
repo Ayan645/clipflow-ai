@@ -17,6 +17,7 @@ export function SystemPage({ system, jobs, onRefresh }: SystemPageProps) {
   const [whisperModel, setWhisperModel] = useState(system?.settings.whisper_model || "");
   const [transcriptionLanguage, setTranscriptionLanguage] = useState(system?.settings.transcription_language || "auto");
   const [geminiModel, setGeminiModel] = useState(system?.settings.gemini_model || "gemini-2.5-flash");
+  const [allowPaidGemini, setAllowPaidGemini] = useState(Boolean(system?.settings.allow_paid_gemini));
   const [dailySpendLimit, setDailySpendLimit] = useState(String(system?.settings.daily_api_spend_limit_usd ?? 2.0));
   const [maxGeminiCalls, setMaxGeminiCalls] = useState(String(system?.settings.max_gemini_calls_per_source ?? 8));
   const [cacheMaxGb, setCacheMaxGb] = useState(String(system?.settings.cache_max_gb ?? 6.0));
@@ -30,6 +31,7 @@ export function SystemPage({ system, jobs, onRefresh }: SystemPageProps) {
       setProfile(system.settings.hardware_profile);
       setWhisperModel(system.settings.whisper_model);
       setTranscriptionLanguage(system.settings.transcription_language || "auto");
+      setAllowPaidGemini(Boolean(system.settings.allow_paid_gemini));
       setGeminiModel(system.settings.gemini_model);
       setDailySpendLimit(String(system.settings.daily_api_spend_limit_usd ?? 2.0));
       setMaxGeminiCalls(String(system.settings.max_gemini_calls_per_source ?? 8));
@@ -53,6 +55,7 @@ export function SystemPage({ system, jobs, onRefresh }: SystemPageProps) {
         hardware_profile: profile,
         whisper_model: whisperModel,
         transcription_language: transcriptionLanguage,
+        allow_paid_gemini: allowPaidGemini,
         gemini_model: geminiModel,
         daily_api_spend_limit_usd: Number(dailySpendLimit),
         max_gemini_calls_per_source: Number(maxGeminiCalls),
@@ -117,7 +120,8 @@ export function SystemPage({ system, jobs, onRefresh }: SystemPageProps) {
                   <td>Daily Gemini API Spend</td>
                   <td className="mono">
                     ${(system.settings.today_api_spend_usd ?? 0).toFixed(4)} / $
-                    {(system.settings.daily_api_spend_limit_usd ?? 2).toFixed(2)} cap
+                    {(system.settings.daily_api_spend_limit_usd ?? 2).toFixed(2)} cap (
+                    {system.settings.allow_paid_gemini ? "Opted In" : "Disabled by default"})
                   </td>
                 </tr>
                 <tr>
@@ -179,6 +183,14 @@ export function SystemPage({ system, jobs, onRefresh }: SystemPageProps) {
                   <input type="number" step="0.5" min="0.5" value={cacheMaxGb} onChange={(e) => setCacheMaxGb(e.target.value)} />
                 </div>
               </div>
+              <label className="row-flex" style={{ marginBottom: 12, fontSize: 13 }}>
+                <input
+                  type="checkbox"
+                  checked={allowPaidGemini}
+                  onChange={(e) => setAllowPaidGemini(e.target.checked)}
+                />
+                Allow Paid Gemini API Calls (Explicit Opt-In; disabled by default so workflows run free/local)
+              </label>
               <button className="btn btn-primary" type="submit">
                 Save Runtime Settings
               </button>

@@ -93,7 +93,8 @@ export function DailyOpportunitiesPage({
       const res = await api.syncOpenMarketIndex({
         index_url: indexUrl.trim() || undefined,
       });
-      setInfo(`Open Market Index synced: ${res.created} created, ${res.updated} updated.`);
+      const attr = res.attribution ? ` (${res.attribution} — ${res.license || "CC BY 4.0"})` : "";
+      setInfo(`Open Market Index synced: ${res.created} created, ${res.updated} updated.${attr}`);
       await Promise.all([load(), onRefresh()]);
     } catch (err: any) {
       setError(err.message);
@@ -158,13 +159,30 @@ export function DailyOpportunitiesPage({
             <input type="number" step="1" min="0" value={minRevHr} onChange={(e) => setMinRevHr(e.target.value)} />
           </div>
           <div className="field">
+            <label>Target Audience Geo</label>
+            <select
+              value={audienceCountry}
+              onChange={async (e) => {
+                await api.updateRuntimeSettings({ audience_country: e.target.value });
+                await Promise.all([load(), onRefresh()]);
+              }}
+            >
+              <option value="GLOBAL">GLOBAL (Any unrestricted viewers)</option>
+              <option value="IN">IN (India audience)</option>
+              <option value="US">US (United States audience)</option>
+              <option value="GB">GB (United Kingdom audience)</option>
+              <option value="AU">AU (Australia audience)</option>
+              <option value="CA">CA (Canada audience)</option>
+            </select>
+          </div>
+          <div className="field">
             <label>Search Campaign / Brand</label>
             <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Podcast, Tech, UPI..." />
           </div>
           <div className="field" style={{ justifyContent: "flex-end" }}>
             <label className="row-flex" style={{ marginTop: 18 }}>
               <input type="checkbox" checked={eligibleOnly} onChange={(e) => setEligibleOnly(e.target.checked)} />
-              India-eligible only
+              {creatorCountry} creator eligible only
             </label>
             <label className="row-flex">
               <input type="checkbox" checked={hideUnverified} onChange={(e) => setHideUnverified(e.target.checked)} />
@@ -217,15 +235,23 @@ export function DailyOpportunitiesPage({
         <form className="card" onSubmit={handleSyncOpenIndex}>
           <div className="card-title">Permitted Public Open Index Sync (ClippingAlpha CC BY 4.0)</div>
           <p style={{ fontSize: 12, color: "var(--muted)", marginTop: 0 }}>
-            Imports permitted public market dataset snapshots without scraping login-walled portals. Leave URL
-            blank to use the default public CC BY 4.0 index.
+            Imports active public campaigns from{" "}
+            <a href="https://clippingalpha.com/data" target="_blank" rel="noreferrer">
+              Data: ClippingAlpha (clippingalpha.com)
+            </a>{" "}
+            licensed under{" "}
+            <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">
+              CC BY 4.0
+            </a>{" "}
+            and verifies official campaign pages without scraping gated logins. Leave URL blank to fetch the live
+            monthly open dataset.
           </p>
           <div className="field">
-            <label>Open JSON Index URL (optional)</label>
+            <label>Open Index CSV or JSON URL (optional)</label>
             <input
               value={indexUrl}
               onChange={(e) => setIndexUrl(e.target.value)}
-              placeholder="https://raw.githubusercontent.com/ClippingAlpha/clipping-market-data/main/data/campaigns.json"
+              placeholder="Leave blank for live monthly ClippingAlpha CSV + official page check"
             />
           </div>
           <button className="btn" disabled={busy}>
@@ -260,6 +286,17 @@ export function DailyOpportunitiesPage({
                       <div style={{ fontSize: 12, color: "var(--muted)" }}>
                         {c.marketplace_name || "manual"} • {c.brand_name || "—"} • {c.platform}
                       </div>
+                      <div style={{ fontSize: 11, color: "var(--muted)" }}>
+                        Creator: {(c.creator_allowed_countries || ["GLOBAL"]).join(", ")} • Audience:{" "}
+                        {(c.audience_allowed_countries || ["GLOBAL"]).join(", ")}
+                      </div>
+                      {c.data_attribution && (
+                        <div style={{ fontSize: 11, color: "var(--muted)" }}>
+                          <a href={c.data_attribution_url || "https://clippingalpha.com/data"} target="_blank" rel="noreferrer">
+                            {c.data_attribution}
+                          </a>
+                        </div>
+                      )}
                       {c.last_verified_at && (
                         <div style={{ fontSize: 11, color: "var(--muted)" }}>
                           Verified: {new Date(c.last_verified_at).toLocaleDateString()}

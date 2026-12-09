@@ -7,8 +7,10 @@ from pathlib import Path
 import pytest
 
 from clipflow.container import AppContainer
+from clipflow.api.schemas import AutopilotProduceRequest, DetectMomentsRequest
+from clipflow.config import Settings
 from clipflow.db.models import BackgroundJob, Campaign, Clip, DistributionJob, TranscriptSegment
-from clipflow.services.campaigns import parse_assisted_brief
+from clipflow.services.campaigns import extract_campaign_fields_from_html, parse_assisted_brief
 
 
 def _setup_approved_clip(container, sample_video_path: Path):
@@ -305,14 +307,14 @@ def test_crash_recovery_and_persistence_across_container_restart(tmp_settings, s
 def test_assisted_brief_parser_extracts_labeled_pipe_and_inr_fields():
     brief = (
         "Title: India Creator Podcast Clipping Test | Marketplace: Musubi | "
-        "URL: https://musubi.in/campaigns/podcast-qa | CPM: $2.50 | Fixed: $15 | "
+        "URL: https://musubiclip.com/campaigns/podcast-qa | CPM: $2.50 | Fixed: $15 | "
         "Budget: $4000 | Min Views: 1000 | Creator Country: IN | Audience: GLOBAL | "
         "Platform: youtube_shorts | Hashtags: #PodcastClips"
     )
     parsed = parse_assisted_brief(brief, marketplace_name="content_rewards")
     assert parsed["title"] == "India Creator Podcast Clipping Test"
     assert parsed["marketplace_name"] == "musubi"
-    assert parsed["campaign_url"] == "https://musubi.in/campaigns/podcast-qa"
+    assert parsed["campaign_url"] == "https://musubiclip.com/campaigns/podcast-qa"
     assert parsed["cpm_usd"] == 2.50
     assert parsed["fixed_pay_usd"] == 15.0
     assert parsed["remaining_budget_usd"] == 4000.0
@@ -329,3 +331,185 @@ def test_assisted_brief_parser_extracts_labeled_pipe_and_inr_fields():
     assert inr_parsed["cpm_usd"] == 2.5
     assert inr_parsed["disclosure_required"] is True
     assert "inr_to_usd_exchange_rate" in inr_parsed["unverified_fields"]
+
+
+def test_paid_gemini_disabled_by_default_requires_explicit_opt_in(container, sample_video_path: Path, monkeypatch):
+    assert Settings().allow_paid_gemini is False
+    assert DetectMomentsRequest().use_gemini is False
+    assert AutopilotProduceRequest().use_gemini is False
+    assert container.settings.allow_paid_gemini is False
+
+    ing = container.ingestion.ingest_local_file(sample_video_path, title="OptIn Test", permission_verified=True)
+    src_id = ing["source"]["id"]
+    with container.db.session() as session:
+        session.add(
+            TranscriptSegment(
+                source_id=src_id,
+                segment_index=0,
+                start_sec=0.1,
+                end_sec=4.0,
+                text="How Indian creators avoid costly Gemini API calls by default.",
+                words_json=json.dumps([
+                    {"word": "How", "start": 0.1, "end": 0.6},
+                    {"word": "Indian", "start": 0.6, "end": 1.2},
+                    {"word": "creators", "start": 1.2, "end": 2.0},
+                    {"word": "win.", "start": 2.0, "end": 2.8},
+                ]),
+            )
+        )
+
+    container.secrets.set_secret("gemini_api_key", "AIza-fake-optin-test-key")
+    import google.genai as genai
+
+    called = False
+
+    class ForbiddenClient:
+        def __init__(self, *a, **kw):
+            nonlocal called
+            called = True
+            raise AssertionError("Gemini Client must never be constructed while allow_paid_gemini=False")
+
+    orig_client = genai.Client
+    monkeypatch.setattr(genai, "Client", ForbiddenClient)
+    res = container.moments.detect_moments(src_id, max_candidates=2, use_gemini=True)
+    assert called is False
+    assert res["analysis_method"] == "local_heuristic"
+    assert res["paid_gemini_blocked_opt_in_required"] is True
+    genai.Client = orig_client
+
+
+def test_autopilot_retry_reuses_manifest_without_duplicate_clips(container, sample_video_path: Path, monkeypatch):
+    container.settings.user_country = "IN"
+    container.settings.creator_country = "IN"
+    camp = container.campaigns.create_campaign(
+        {
+            "title": "Retry Idempotency Campaign",
+            "cpm_usd": 2.5,
+            "total_budget_usd": 1000,
+            "remaining_budget_usd": 1000,
+            "min_clip_duration_sec": 2,
+            "max_clip_duration_sec": 30,
+            "disclosure_required": False,
+            "creator_allowed_countries": ["IN"],
+            "audience_allowed_countries": ["GLOBAL"],
+        },
+        creator_country="IN",
+    )
+    ing = container.ingestion.ingest_local_file(sample_video_path, title="Retry Vid", permission_verified=True)
+    src_id = ing["source"]["id"]
+    with container.db.session() as session:
+        session.add(
+            TranscriptSegment(
+                source_id=src_id,
+                segment_index=0,
+                start_sec=0.1,
+                end_sec=6.8,
+                text="First why creators struggle with hooks. Second how disciplined retries prevent duplicate renders.",
+                words_json=json.dumps([
+                    {"word": "First", "start": 0.2, "end": 0.6},
+                    {"word": "hooks.", "start": 0.6, "end": 1.2},
+                    {"word": "Second", "start": 3.5, "end": 4.2},
+                    {"word": "retries.", "start": 4.2, "end": 5.0},
+                ]),
+            )
+        )
+        m1 = container.moments._analyze_local_heuristic
+        assert callable(m1)
+
+    # Seed two deterministic moments and attach a queued BackgroundJob
+    from clipflow.db.models import MomentCandidate
+    with container.db.session() as session:
+        cand1 = MomentCandidate(
+            source_id=src_id, campaign_id=camp["id"], start_sec=0.0, end_sec=3.0, duration_sec=3.0,
+            category="hook", hook_line="First hooks.", suggested_title="Moment One", verbatim_transcript="First hooks.",
+            standalone_score=85.0, retention_score=82.0, campaign_relevance_score=80.0, composite_score=82.5,
+            analysis_method="local_heuristic", grounding_verified=True,
+        )
+        cand2 = MomentCandidate(
+            source_id=src_id, campaign_id=camp["id"], start_sec=3.2, end_sec=6.5, duration_sec=3.3,
+            category="story", hook_line="Second retries.", suggested_title="Moment Two", verbatim_transcript="Second retries.",
+            standalone_score=80.0, retention_score=78.0, campaign_relevance_score=79.0, composite_score=79.1,
+            analysis_method="local_heuristic", grounding_verified=True,
+        )
+        session.add_all([cand1, cand2])
+        session.flush()
+        mids = [cand1.id, cand2.id]
+        bg = BackgroundJob(job_type="autopilot_produce", status="running", payload_json="{}")
+        session.add(bg)
+        session.flush()
+        job_id = bg.id
+
+    monkeypatch.setattr(
+        container.moments,
+        "detect_moments",
+        lambda *_a, **_kw: {"analysis_method": "local_heuristic", "created_moment_ids": mids},
+    )
+
+    real_render = container.editor.render_clip
+    call_count = 0
+
+    def flaky_render(cid: int, quality: str = "final", **kw):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 2:
+            raise RuntimeError("Simulated mid-batch render failure on second clip")
+        return real_render(cid, quality=quality, **kw)
+
+    monkeypatch.setattr(container.editor, "render_clip", flaky_render)
+    with pytest.raises(RuntimeError, match="Simulated mid-batch render failure"):
+        container.autopilot.run_production_pipeline(
+            source_id=src_id,
+            campaign_id=camp["id"],
+            top_n=2,
+            preview_quality="draft",
+            use_gemini=False,
+            job_id=job_id,
+        )
+
+    # Restore working renderer and retry the SAME job_id -> must finish with exactly 2 clips total, not 3 or 4!
+    monkeypatch.setattr(container.editor, "render_clip", real_render)
+    retried = container.autopilot.run_production_pipeline(
+        source_id=src_id,
+        campaign_id=camp["id"],
+        top_n=2,
+        preview_quality="draft",
+        use_gemini=False,
+        job_id=job_id,
+    )
+    assert retried["clips_produced"] == 2
+    assert retried["clips"][0]["reused_on_retry"] is True
+    assert retried["clips"][1]["reused_on_retry"] is False
+    all_clips = container.review.list_clips(campaign_id=camp["id"])
+    assert len(all_clips) == 2
+
+
+def test_clippingalpha_official_extraction_attribution_and_audience_geo_check(container):
+    url = "https://clippingalpha.com/campaigns/9daily/golf-game-play-it-it"
+    html = """
+    <html><head><title>Golf Game Play It It by 9Daily, UGC, $2.20 per 1K | ClippingAlpha</title></head>
+    <body>
+    Platform: Content Rewards 9Daily Golf Game Play It It UGC campaign Post on TikTok, Instagram, YouTube
+    Views count from Australia, New Zealand and South Africa CPM $2.20 $2.20 per 1K views AFTER 10% FEE $1.98
+    $1,000 of $1,000 left Pay per clip at most $135 a clip MIN PAYOUT $2.20 no ad disclosure
+    </body></html>
+    """
+    fields = extract_campaign_fields_from_html(url, html)
+    assert fields["cpm_usd"] == 2.2
+    assert fields["platform_fee_pct"] == 10.0
+    assert fields["remaining_budget_usd"] == 1000.0
+    assert fields["total_budget_usd"] == 1000.0
+    assert fields["max_payout_per_clip_usd"] == 135.0
+    assert fields["min_views_for_payout"] == 1000
+    assert fields["audience_allowed_countries"] == ["AU", "NZ", "ZA"]
+    assert fields["marketplace_name"] == "content_rewards"
+
+    created = container.campaigns.create_campaign(fields, creator_country="IN", audience_country="GLOBAL")
+    assert "ClippingAlpha" in (created.get("data_attribution") or "")
+    # Creator is IN and audience_country is GLOBAL -> AU/NZ/ZA-only audience MUST NOT silently pass!
+    assert created["audience_geo_restricted"] is True
+    assert created["eligible_for_user"] is False
+
+    # When runtime audience targets AU, India creator becomes eligible!
+    aud_au = container.campaigns.get_campaign(created["id"], creator_country="IN", audience_country="AU")
+    assert aud_au["eligible_for_user"] is True
+    assert aud_au["audience_geo_restricted"] is False

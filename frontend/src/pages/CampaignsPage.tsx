@@ -354,6 +354,13 @@ export function CampaignsPage({ campaigns, userCountry, onRefresh }: CampaignsPa
                       <div style={{ fontSize: 12, color: "var(--muted)" }}>
                         {c.brand_name || "—"} • {c.platform}
                       </div>
+                      {c.data_attribution && (
+                        <div style={{ fontSize: 11, color: "var(--muted)" }}>
+                          <a href={c.data_attribution_url || "https://clippingalpha.com/data"} target="_blank" rel="noreferrer">
+                            {c.data_attribution}
+                          </a>
+                        </div>
+                      )}
                     </td>
                     <td>
                       <div>${c.cpm_usd.toFixed(2)} CPM</div>

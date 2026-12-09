@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     transcription_language: str = "auto"
 
     authenticated_feed_url: str = ""
+    allow_paid_gemini: bool = False
     gemini_model: str = "gemini-2.5-flash"
     daily_api_spend_limit_usd: float = 2.0
     max_gemini_calls_per_source: int = 8

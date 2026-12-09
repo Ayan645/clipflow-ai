@@ -18,7 +18,7 @@ def run_autopilot_production(req: AutopilotProduceRequest, ctx: AppContainer = D
             target_type="source" if req.source_id else "campaign",
             target_id=req.source_id or req.campaign_id,
             payload=payload,
-            deduplicate=False,
+            deduplicate=True,
         )
         return {"queued": True, "job_id": job.id}
 

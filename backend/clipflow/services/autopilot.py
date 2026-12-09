@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import json
 import logging
+from pathlib import Path
 from typing import Any, Callable
 
 from sqlalchemy import select
 
 from clipflow.config import Settings
 from clipflow.db.database import DatabaseManager
-from clipflow.db.models import Campaign, Clip, SourceMedia
+from clipflow.db.models import BackgroundJob, Campaign, Clip, MomentCandidate, SourceMedia
 from clipflow.services.campaigns import evaluate_campaign_metrics
 from clipflow.services.distribution import DistributionService
 from clipflow.services.editor import EditorService
@@ -47,6 +48,30 @@ class AutopilotService:
         self.review = review
         self.distribution = distribution
 
+    def _load_job_manifest(self, job_id: int | None) -> dict[str, Any]:
+        if not job_id:
+            return {}
+        with self.db.session() as session:
+            job = session.get(BackgroundJob, job_id)
+            if not job or not job.result_json:
+                return {}
+            try:
+                data = json.loads(job.result_json)
+                if isinstance(data, dict) and data.get("_autopilot_manifest"):
+                    return data
+            except Exception:
+                return {}
+        return {}
+
+    def _save_job_manifest(self, job_id: int | None, manifest: dict[str, Any]) -> None:
+        if not job_id:
+            return
+        payload = {"_autopilot_manifest": True, **manifest}
+        with self.db.session(immediate=True) as session:
+            job = session.get(BackgroundJob, job_id)
+            if job is not None:
+                job.result_json = json.dumps(payload, ensure_ascii=False)
+
     def run_production_pipeline(
         self,
         *,
@@ -61,12 +86,16 @@ class AutopilotService:
         template_id: int | None = None,
         top_n: int = 3,
         preview_quality: str = "draft",
-        use_gemini: bool = True,
+        use_gemini: bool = False,
         social_account_label: str = "primary_account",
+        job_id: int | None = None,
         progress_cb: Callable[[float, str], None] | None = None,
     ) -> dict[str, Any]:
         eff_creator = self.settings.effective_creator_country()
         eff_audience = self.settings.audience_country
+        manifest = self._load_job_manifest(job_id)
+        if source_id is None and manifest.get("source_id") is not None:
+            source_id = int(manifest["source_id"])
 
         if campaign_id is not None:
             with self.db.session() as session:
@@ -129,50 +158,106 @@ class AutopilotService:
         if t_status != "completed":
             self.transcription.transcribe_source(source_id, language_hint=language_hint)
 
-        # Steps 3-4: Full-video highlight detection + ranking
+        # Steps 3-4: Full-video highlight detection + ranking (or reuse persisted retry manifest)
         if progress_cb:
             progress_cb(38.0, "step3_4_analyzing_full_video_moments")
         eff_top_n = max(1, min(8, int(top_n)))
-        det = self.moments.detect_moments(
-            source_id,
-            campaign_id=campaign_id,
-            max_candidates=max(eff_top_n * 2, 6),
-            use_gemini=use_gemini,
-        )
-        current_ids = set(det["created_moment_ids"])
-        selected_moments = [
-            moment for moment in self.moments.list_moments(source_id=source_id, campaign_id=campaign_id)
-            if moment["id"] in current_ids and moment["campaign_id"] == campaign_id
-        ][:eff_top_n]
-        if not selected_moments:
-            raise ValueError("No clip-worthy speech moments found in source.")
+        saved_moment_ids = [int(mid) for mid in manifest.get("selected_moment_ids") or []]
+        completed_clips: dict[str, int] = {
+            str(k): int(v) for k, v in (manifest.get("completed_clips") or {}).items()
+        }
+        analysis_method = str(manifest.get("analysis_method") or "local_heuristic")
+        selected_moments: list[dict[str, Any]] = []
 
-        # Steps 5-11: Create clips, reframe speakers, add captions & overlays, render previews, validate rules
+        if saved_moment_ids:
+            by_id = {
+                int(m["id"]): m
+                for m in self.moments.list_moments(source_id=source_id, campaign_id=campaign_id)
+                if int(m["id"]) in saved_moment_ids and m["campaign_id"] == campaign_id
+            }
+            selected_moments = [by_id[mid] for mid in saved_moment_ids if mid in by_id][:eff_top_n]
+
+        if not selected_moments:
+            det = self.moments.detect_moments(
+                source_id,
+                campaign_id=campaign_id,
+                max_candidates=max(eff_top_n * 2, 6),
+                use_gemini=use_gemini,
+            )
+            analysis_method = str(det.get("analysis_method") or "local_heuristic")
+            current_ids = set(det["created_moment_ids"])
+            selected_moments = [
+                moment for moment in self.moments.list_moments(source_id=source_id, campaign_id=campaign_id)
+                if moment["id"] in current_ids and moment["campaign_id"] == campaign_id
+            ][:eff_top_n]
+            if not selected_moments:
+                raise ValueError("No clip-worthy speech moments found in source.")
+            manifest = {
+                "source_id": source_id,
+                "campaign_id": campaign_id,
+                "analysis_method": analysis_method,
+                "selected_moment_ids": [int(m["id"]) for m in selected_moments],
+                "completed_clips": completed_clips,
+            }
+            self._save_job_manifest(job_id, manifest)
+
+        # Steps 5-11: Create clips (idempotent across retries), reframe, captions, render previews, validate
         eff_quality = "final" if preview_quality == "final" else "draft"
         produced: list[dict[str, Any]] = []
         total = len(selected_moments)
 
         for idx, moment in enumerate(selected_moments):
+            mid = int(moment["id"])
             base_pct = 50.0 + (45.0 * (idx / max(1, total)))
             if progress_cb:
                 progress_cb(round(base_pct, 1), f"step5_11_producing_clip_{idx+1}_of_{total}")
 
-            clip = self.editor.create_clip_from_moment(
-                source_id=source_id,
-                moment_id=int(moment["id"]),
-                campaign_id=campaign_id,
-                template_id=template_id,
-                render_quality=eff_quality,
-                social_account_label=social_account_label,
-            )
-            render_info = self.editor.render_clip(int(clip["id"]), quality=eff_quality)
+            existing_clip_id = completed_clips.get(str(mid))
+            reused_rendered = False
+            target_clip_id: int | None = None
+            render_info: dict[str, Any] = {}
+
+            if existing_clip_id is not None:
+                with self.db.session() as session:
+                    c_row = session.get(Clip, int(existing_clip_id))
+                    if c_row and c_row.source_id == source_id and c_row.campaign_id == campaign_id:
+                        target_clip_id = int(c_row.id)
+                        if (
+                            c_row.render_status == "rendered"
+                            and getattr(c_row, "render_quality", "draft") == eff_quality
+                            and c_row.output_video_path
+                            and Path(c_row.output_video_path).exists()
+                        ):
+                            reused_rendered = True
+                            render_info = {
+                                "duration_sec": float(c_row.rendered_duration_sec or 0.0),
+                                "layout_used": "reused_from_manifest",
+                            }
+
+            if target_clip_id is None:
+                clip = self.editor.create_clip_from_moment(
+                    source_id=source_id,
+                    moment_id=mid,
+                    campaign_id=campaign_id,
+                    template_id=template_id,
+                    render_quality=eff_quality,
+                    social_account_label=social_account_label,
+                )
+                target_clip_id = int(clip["id"])
+                completed_clips[str(mid)] = target_clip_id
+                manifest["completed_clips"] = completed_clips
+                self._save_job_manifest(job_id, manifest)
+
+            if not reused_rendered:
+                render_info = self.editor.render_clip(target_clip_id, quality=eff_quality)
+
             validation = self.review.validate_compliance(
-                int(clip["id"]),
+                target_clip_id,
                 user_country=eff_creator,
                 creator_country=eff_creator,
                 audience_country=eff_audience,
             )
-            clip_detail = self.review.get_clip_detail(int(clip["id"]))
+            clip_detail = self.review.get_clip_detail(target_clip_id)
             produced.append(
                 {
                     "clip_id": clip_detail["id"],
@@ -183,6 +268,7 @@ class AutopilotService:
                     "processing_time_sec": clip_detail.get("processing_time_sec", 0.0),
                     "compliance_status": validation["compliance_status"],
                     "review_status": clip_detail["review_status"],
+                    "reused_on_retry": reused_rendered,
                 }
             )
 
@@ -192,11 +278,13 @@ class AutopilotService:
         return {
             "source_id": source_id,
             "campaign_id": campaign_id,
-            "analysis_method": det.get("analysis_method"),
+            "analysis_method": analysis_method,
             "preview_quality": eff_quality,
             "clips_produced": len(produced),
             "clip_ids": [p["clip_id"] for p in produced],
             "clips": produced,
+            "completed_clips": completed_clips,
+            "selected_moment_ids": [int(m["id"]) for m in selected_moments],
             "requires_human_approval": True,
         }
 

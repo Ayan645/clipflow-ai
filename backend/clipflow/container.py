@@ -100,7 +100,7 @@ class AppContainer:
                 min_duration_sec=payload.get("min_duration_sec"),
                 max_duration_sec=payload.get("max_duration_sec"),
                 max_candidates=int(payload.get("max_candidates", 8)),
-                use_gemini=bool(payload.get("use_gemini", True)),
+                use_gemini=bool(payload.get("use_gemini", False)),
                 progress_cb=cb,
             )
 
@@ -142,7 +142,7 @@ class AppContainer:
                     return handler(job_id, payload, cb)
             return run
 
-        def _handle_autopilot_produce(_job_id: int, payload: dict[str, Any], cb) -> dict[str, Any]:
+        def _handle_autopilot_produce(job_id: int, payload: dict[str, Any], cb) -> dict[str, Any]:
             return self.autopilot.run_production_pipeline(
                 campaign_id=payload.get("campaign_id"),
                 source_id=payload.get("source_id"),
@@ -155,8 +155,9 @@ class AppContainer:
                 template_id=payload.get("template_id"),
                 top_n=int(payload.get("top_n", 3)),
                 preview_quality=str(payload.get("preview_quality") or "draft"),
-                use_gemini=bool(payload.get("use_gemini", True)),
+                use_gemini=bool(payload.get("use_gemini", False)),
                 social_account_label=str(payload.get("social_account_label") or "primary_account"),
+                job_id=job_id,
                 progress_cb=cb,
             )
 

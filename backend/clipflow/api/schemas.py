@@ -123,6 +123,8 @@ class OpenMarketIndexSyncRequest(BaseModel):
     index_url: Optional[str] = None
     items: Optional[list[dict[str, Any]]] = None
     marketplace_filter: Optional[str] = None
+    max_items: int = Field(default=15, ge=1, le=50)
+    hydrate_official_pages: bool = True
 
 
 class CampaignFeedSyncRequest(BaseModel):
@@ -178,7 +180,7 @@ class DetectMomentsRequest(BaseModel):
     min_duration_sec: Optional[int] = Field(default=None, ge=3, le=120)
     max_duration_sec: Optional[int] = Field(default=None, ge=5, le=180)
     max_candidates: int = Field(default=8, ge=1, le=25)
-    use_gemini: bool = True
+    use_gemini: bool = False
     async_job: bool = True
 
 
@@ -320,7 +322,7 @@ class AutopilotProduceRequest(BaseModel):
     template_id: Optional[int] = None
     top_n: int = Field(default=3, ge=1, le=8)
     preview_quality: Literal["draft", "final"] = "draft"
-    use_gemini: bool = True
+    use_gemini: bool = False
     social_account_label: str = "primary_account"
     async_job: bool = True
 
@@ -384,6 +386,7 @@ class RuntimeSettingsUpdateRequest(BaseModel):
     hardware_profile: Optional[Literal["auto", "apple_silicon", "nvidia", "cpu"]] = None
     whisper_model: Optional[str] = None
     transcription_language: Optional[str] = Field(default=None, min_length=2, max_length=16)
+    allow_paid_gemini: Optional[bool] = None
     gemini_model: Optional[str] = None
     daily_api_spend_limit_usd: Optional[float] = Field(default=None, ge=0.0, le=100.0)
     max_gemini_calls_per_source: Optional[int] = Field(default=None, ge=1, le=50)
