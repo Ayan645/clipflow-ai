@@ -35,9 +35,9 @@ Base Commit: `4c36028` (`main`)
   - [x] Multi-factor revenue/active-hour scoring (`risk_adjusted_rev_per_hour_usd`: approval probability, budget availability, production difficulty, eligible views) (`campaigns.py`)
   - [x] Assisted brief import, CC BY 4.0 open index sync & `Daily Opportunities` page with India/eligibility filters (`DailyOpportunitiesPage.tsx`, `test_phase2c_autopilot.py`)
 
-- [ ] **Phase 2D — Automated Production Pipeline**
-  - [ ] Unified 14-step end-to-end autopilot workflow using persistent SQLite job queue
-  - [ ] Draft preview -> review inbox -> keyboard shortcuts -> batch actions -> one-click approval -> full-quality render + submission materials
+- [x] **Phase 2D — Automated Production Pipeline**
+  - [x] Unified 14-step end-to-end `autopilot_produce` workflow on persistent SQLite job queue (`autopilot.py`, `api/autopilot.py`, `container.py`)
+  - [x] Draft preview -> Review Inbox -> keyboard shortcuts (`J`/`K`/`Space`/`V`/`R`/`A`/`X`) -> batch render/validate/approve/prepare-submissions (`api/clips.py`, `EditorReviewPage.tsx`, `IngestionMomentsPage.tsx`, `test_phase2d_pipeline.py`)
 
 - [ ] **Phase 2E — Earnings Intelligence**
   - [ ] Track views, eligible views, watch duration, retention, campaign approvals/rejections, API costs, active human minutes, processing time

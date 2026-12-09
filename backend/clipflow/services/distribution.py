@@ -79,6 +79,7 @@ class DistributionService:
             "status": sub.status,
             "external_submission_id": sub.external_submission_id,
             "submission_notes": sub.submission_notes,
+            "rejection_reason": getattr(sub, "rejection_reason", None),
             "submitted_at": sub.submitted_at.isoformat() if sub.submitted_at else None,
             "created_at": sub.created_at.isoformat(),
             "updated_at": sub.updated_at.isoformat(),
@@ -510,6 +511,7 @@ class DistributionService:
         status: str | None = None,
         external_submission_id: str | None = None,
         submission_notes: str | None = None,
+        rejection_reason: str | None = None,
         checklist: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         with self.db.session() as session:
@@ -532,6 +534,8 @@ class DistributionService:
                 sub.external_submission_id = external_submission_id.strip()
             if submission_notes is not None:
                 sub.submission_notes = submission_notes
+            if rejection_reason is not None:
+                sub.rejection_reason = rejection_reason
             if checklist is not None:
                 sub.checklist_json = json.dumps(checklist)
             session.flush()

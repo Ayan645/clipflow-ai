@@ -254,6 +254,9 @@ class Clip(Base):
     rendered_height: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     encoder_used: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     render_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    processing_time_sec: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    social_account_label: Mapped[str] = mapped_column(String(128), default="primary_account", nullable=False)
+    rejection_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     compliance_status: Mapped[str] = mapped_column(String(32), default="unchecked", nullable=False)
     compliance_results_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
@@ -308,6 +311,7 @@ class CampaignSubmission(Base):
     status: Mapped[str] = mapped_column(String(32), default="pending_manual_submit", nullable=False)
     external_submission_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     submission_notes: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    rejection_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     submitted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
@@ -330,6 +334,8 @@ class PerformanceMetric(Base):
     comments: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     shares: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     avg_watch_pct: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    avg_watch_duration_sec: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    social_account_label: Mapped[str] = mapped_column(String(128), default="primary_account", nullable=False)
     source_method: Mapped[str] = mapped_column(String(32), default="manual", nullable=False)
     notes: Mapped[str] = mapped_column(Text, default="", nullable=False)
     recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)

@@ -122,6 +122,28 @@ export const api = {
     apiFetch<any>(`/api/clips/${clipId}`, { method: "PATCH", body: JSON.stringify(body) }),
   renderClip: (clipId: number, quality: "draft" | "final" = "final") =>
     apiFetch<any>(`/api/clips/${clipId}/render?async_job=true&quality=${quality}`, { method: "POST" }),
+  batchClipAction: (body: {
+    clip_ids: number[];
+    action: "render_final" | "validate" | "approve" | "reject" | "prepare_submissions";
+    approved_by?: string;
+    review_notes?: string;
+    rejection_reason?: string;
+    attestations?: Record<string, boolean>;
+  }) => apiFetch<any>("/api/clips/batch", { method: "POST", body: JSON.stringify(body) }),
+  runAutopilotProduction: (body: {
+    campaign_id?: number | null;
+    source_id?: number;
+    file_path?: string;
+    source_url?: string;
+    permission_verified?: boolean;
+    language_hint?: string;
+    template_id?: number | null;
+    top_n?: number;
+    preview_quality?: "draft" | "final";
+    use_gemini?: boolean;
+    social_account_label?: string;
+    async_job?: boolean;
+  }) => apiFetch<any>("/api/autopilot/produce", { method: "POST", body: JSON.stringify(body) }),
   validateClip: (clipId: number) =>
     apiFetch<any>(`/api/clips/${clipId}/validate`, { method: "POST" }),
   approveClip: (clipId: number, body: { approved_by: string; review_notes: string; attestations?: Record<string, boolean> }) =>

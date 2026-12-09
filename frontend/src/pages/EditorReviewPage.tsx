@@ -57,6 +57,8 @@ export function EditorReviewPage({
   const [words, setWords] = useState<WordToken[]>([]);
   const [reviewNotes, setReviewNotes] = useState("");
   const [approvedBy, setApprovedBy] = useState("creator");
+  const [socialAccountLabel, setSocialAccountLabel] = useState("primary_account");
+  const [checkedClipIds, setCheckedClipIds] = useState<number[]>([]);
   const [exportRes, setExportRes] = useState<any>(null);
 
   useEffect(() => {
@@ -95,6 +97,7 @@ export function EditorReviewPage({
         setBrollStart(c.broll_start_sec != null ? String(c.broll_start_sec) : "2");
         setBrollEnd(c.broll_end_sec != null ? String(c.broll_end_sec) : "5");
         setCreatorMinutes(String(c.creator_minutes_spent || 10));
+        setSocialAccountLabel(c.social_account_label || "primary_account");
         setWords(c.captions_override || []);
         setReviewNotes(c.review_notes || "");
       })
@@ -155,6 +158,7 @@ export function EditorReviewPage({
         disclosure_text_override: disclosureText.trim() || null,
         captions_override: words.length > 0 ? words : null,
         creator_minutes_spent: Number(creatorMinutes),
+        social_account_label: socialAccountLabel.trim() || "primary_account",
         review_notes: reviewNotes,
       });
       if (andRerender) {
@@ -213,6 +217,65 @@ export function EditorReviewPage({
       setError(err.message);
     }
   }
+
+  async function handleBatchAction(action: "render_final" | "validate" | "approve" | "reject" | "prepare_submissions") {
+    if (checkedClipIds.length === 0) return;
+    setError(null);
+    setInfo(null);
+    setBusy(true);
+    try {
+      const res = await api.batchClipAction({
+        clip_ids: checkedClipIds,
+        action,
+        approved_by: approvedBy,
+        review_notes: reviewNotes,
+        attestations,
+      });
+      setInfo(`Batch "${action}": ${res.succeeded}/${res.requested} succeeded` + (res.failed ? `, ${res.failed} flagged/failed.` : "."));
+      await onRefresh();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Review Inbox keyboard shortcuts (J/K next-prev, V validate, R render final, A approve, X reject)
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+      if (tag && ["input", "textarea", "select", "button"].includes(tag)) return;
+      if (clips.length === 0) return;
+      const curIdx = clips.findIndex((c) => c.id === selectedClipId);
+      if (e.key === "j" || e.key === "ArrowDown") {
+        e.preventDefault();
+        const next = clips[(curIdx + 1 + clips.length) % clips.length];
+        onSelectClip(next.id);
+      } else if (e.key === "k" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const prev = clips[(curIdx - 1 + clips.length) % clips.length];
+        onSelectClip(prev.id);
+      } else if (e.key === "v" && detail) {
+        e.preventDefault();
+        handleValidate();
+      } else if (e.key === "r" && detail) {
+        e.preventDefault();
+        handleSaveEdits(true, "final");
+      } else if (e.key === "a" && detail) {
+        e.preventDefault();
+        handleApprove();
+      } else if (e.key === "x" && detail) {
+        e.preventDefault();
+        handleReject();
+      } else if (e.key === " " && videoRef.current) {
+        e.preventDefault();
+        if (videoRef.current.paused) videoRef.current.play().catch(() => {});
+        else videoRef.current.pause();
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  });
 
   async function handleExport() {
     if (!detail) return;
@@ -301,17 +364,51 @@ export function EditorReviewPage({
           </form>
 
           <div className="card">
-            <div className="card-title">Clips ({clips.length})</div>
+            <div className="card-title">
+              <span>Review Inbox ({clips.length})</span>
+              {clips.length > 0 && (
+                <button
+                  className="btn btn-sm"
+                  onClick={() =>
+                    setCheckedClipIds(
+                      checkedClipIds.length === clips.length ? [] : clips.map((c) => c.id)
+                    )
+                  }
+                >
+                  {checkedClipIds.length === clips.length ? "Clear" : "Select All"}
+                </button>
+              )}
+            </div>
+            <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 8 }}>
+              Shortcuts: J/K navigate • Space play/pause • V validate • R render 1080p • A approve • X reject
+            </div>
+            {checkedClipIds.length > 0 && (
+              <div className="row-flex" style={{ marginBottom: 10, gap: 6, flexWrap: "wrap" }}>
+                <button className="btn btn-sm" disabled={busy} onClick={() => handleBatchAction("render_final")}>
+                  Render Final ({checkedClipIds.length})
+                </button>
+                <button className="btn btn-sm" disabled={busy} onClick={() => handleBatchAction("validate")}>
+                  Validate
+                </button>
+                <button className="btn btn-sm btn-success" disabled={busy} onClick={() => handleBatchAction("approve")}>
+                  Approve
+                </button>
+                <button className="btn btn-sm btn-primary" disabled={busy} onClick={() => handleBatchAction("prepare_submissions")}>
+                  Prepare ZIP/Submit
+                </button>
+              </div>
+            )}
             {clips.length === 0 ? (
               <p style={{ color: "var(--muted)", margin: 0 }}>No clips yet.</p>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 {clips.map((c) => (
-                  <button
+                  <div
                     key={c.id}
-                    onClick={() => onSelectClip(c.id)}
                     style={{
-                      textAlign: "left",
+                      display: "flex",
+                      alignItems: "flex-start",
+                      gap: 8,
                       padding: 10,
                       borderRadius: 8,
                       border:
@@ -319,38 +416,62 @@ export function EditorReviewPage({
                           ? "1px solid var(--accent)"
                           : "1px solid var(--border)",
                       background: c.id === selectedClipId ? "rgba(56,189,248,0.1)" : "#0d131f",
-                      color: "var(--text)",
-                      cursor: "pointer",
                     }}
                   >
-                    <div style={{ fontWeight: 600 }}>
-                      #{c.id} {c.title}
-                    </div>
-                    <div className="row-flex" style={{ marginTop: 5 }}>
-                      <span
-                        className={`badge ${
-                          c.render_status === "rendered"
-                            ? "badge-green"
-                            : c.render_status === "failed"
-                            ? "badge-red"
-                            : "badge-blue"
-                        }`}
-                      >
-                        {c.render_status}
-                      </span>
-                      <span
-                        className={`badge ${
-                          c.review_status === "approved"
-                            ? "badge-green"
-                            : c.review_status === "rejected"
-                            ? "badge-red"
-                            : "badge-amber"
-                        }`}
-                      >
-                        {c.review_status}
-                      </span>
-                    </div>
-                  </button>
+                    <input
+                      type="checkbox"
+                      aria-label={`Select clip ${c.id}`}
+                      checked={checkedClipIds.includes(c.id)}
+                      onChange={(e) =>
+                        setCheckedClipIds(
+                          e.target.checked
+                            ? [...checkedClipIds, c.id]
+                            : checkedClipIds.filter((id) => id !== c.id)
+                        )
+                      }
+                      style={{ marginTop: 4 }}
+                    />
+                    <button
+                      onClick={() => onSelectClip(c.id)}
+                      style={{
+                        flex: 1,
+                        textAlign: "left",
+                        background: "transparent",
+                        border: "none",
+                        padding: 0,
+                        color: "var(--text)",
+                        cursor: "pointer",
+                      }}
+                    >
+                      <div style={{ fontWeight: 600 }}>
+                        #{c.id} {c.title}
+                      </div>
+                      <div className="row-flex" style={{ marginTop: 5 }}>
+                        <span
+                          className={`badge ${
+                            c.render_status === "rendered"
+                              ? "badge-green"
+                              : c.render_status === "failed"
+                              ? "badge-red"
+                              : "badge-blue"
+                          }`}
+                        >
+                          {c.render_status} ({c.render_quality || "final"})
+                        </span>
+                        <span
+                          className={`badge ${
+                            c.review_status === "approved"
+                              ? "badge-green"
+                              : c.review_status === "rejected"
+                              ? "badge-red"
+                              : "badge-amber"
+                          }`}
+                        >
+                          {c.review_status}
+                        </span>
+                      </div>
+                    </button>
+                  </div>
                 ))}
               </div>
             )}
@@ -488,6 +609,10 @@ export function EditorReviewPage({
                       <div className="field">
                         <label>Creator Minutes Spent</label>
                         <input type="number" step="1" value={creatorMinutes} onChange={(e) => setCreatorMinutes(e.target.value)} />
+                      </div>
+                      <div className="field">
+                        <label>Social Account Handle / Label</label>
+                        <input value={socialAccountLabel} onChange={(e) => setSocialAccountLabel(e.target.value)} placeholder="@my_clips_channel" />
                       </div>
                       <div className="field">
                         <label>Licensed B-Roll Local Path (optional)</label>

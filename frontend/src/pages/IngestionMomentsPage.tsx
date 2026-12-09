@@ -164,6 +164,31 @@ export function IngestionMomentsPage({
     }
   }
 
+  async function handleRunAutopilot() {
+    if (!selectedSourceId) return;
+    setError(null);
+    setInfo(null);
+    setBusy(true);
+    try {
+      const res = await api.runAutopilotProduction({
+        source_id: selectedSourceId,
+        campaign_id: targetCampaignId ? Number(targetCampaignId) : null,
+        template_id: selectedTemplateId ? Number(selectedTemplateId) : null,
+        language_hint: languageHint,
+        top_n: 3,
+        preview_quality: "draft",
+        use_gemini: useGemini,
+        async_job: true,
+      });
+      setInfo(`Queued 14-step Autopilot Production Pipeline (Job #${res.job_id}). Top 3 draft clips will appear in Editor & Review Inbox.`);
+      await onRefresh();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleCreateClipFromMoment(m: MomentCandidate) {
     setError(null);
     setBusy(true);
@@ -408,6 +433,13 @@ export function IngestionMomentsPage({
               onClick={handleDetectMoments}
             >
               Detect 20–60s Moments
+            </button>
+            <button
+              className="btn btn-success"
+              disabled={!selectedSource || busy || !selectedSource.permission_verified}
+              onClick={handleRunAutopilot}
+            >
+              Launch 1-Click Autopilot (Top 3)
             </button>
           </div>
 

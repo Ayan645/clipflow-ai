@@ -8,6 +8,7 @@ from fastapi.responses import FileResponse
 from clipflow.api.deps import get_ctx
 from clipflow.api.schemas import (
     ClipApproveRequest,
+    ClipBatchRequest,
     ClipCreateRequest,
     ClipRejectRequest,
     ClipUpdateRequest,
@@ -43,6 +44,7 @@ def create_clip(req: ClipCreateRequest, ctx: AppContainer = Depends(get_ctx)):
             broll_path=req.broll_path,
             broll_start_sec=req.broll_start_sec,
             broll_end_sec=req.broll_end_sec,
+            social_account_label=req.social_account_label,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
@@ -141,9 +143,26 @@ def approve_clip(clip_id: int, req: ClipApproveRequest, ctx: AppContainer = Depe
 @router.post("/{clip_id}/reject")
 def reject_clip(clip_id: int, req: ClipRejectRequest, ctx: AppContainer = Depends(get_ctx)):
     try:
-        return ctx.review.reject_clip(clip_id, review_notes=req.review_notes)
+        return ctx.review.reject_clip(
+            clip_id,
+            review_notes=req.review_notes,
+            rejection_reason=req.rejection_reason,
+        )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post("/batch")
+def batch_clip_action(req: ClipBatchRequest, ctx: AppContainer = Depends(get_ctx)):
+    with ctx.processing_slots:
+        return ctx.autopilot.execute_batch_clip_action(
+            clip_ids=req.clip_ids,
+            action=req.action,
+            approved_by=req.approved_by,
+            review_notes=req.review_notes,
+            rejection_reason=req.rejection_reason,
+            attestations=req.attestations,
+        )
 
 
 @router.post("/{clip_id}/export")

@@ -542,7 +542,12 @@ class ReviewService:
             session.refresh(clip)
             return EditorService.serialize_clip(clip)
 
-    def reject_clip(self, clip_id: int, review_notes: str = "") -> dict[str, Any]:
+    def reject_clip(
+        self,
+        clip_id: int,
+        review_notes: str = "",
+        rejection_reason: str = "",
+    ) -> dict[str, Any]:
         with self.db.session(immediate=True) as session:
             clip = session.get(Clip, clip_id)
             if not clip:
@@ -552,6 +557,10 @@ class ReviewService:
             clip.approved_by = None
             clip.approved_at = None
             clip.review_notes = review_notes
+            if rejection_reason:
+                clip.rejection_reason = rejection_reason
+            elif review_notes:
+                clip.rejection_reason = review_notes
             session.flush()
             session.refresh(clip)
             return EditorService.serialize_clip(clip)

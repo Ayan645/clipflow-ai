@@ -247,6 +247,7 @@ class ClipCreateRequest(BaseModel):
     broll_path: Optional[str] = None
     broll_start_sec: Optional[float] = Field(default=None, ge=0.0)
     broll_end_sec: Optional[float] = Field(default=None, ge=0.0)
+    social_account_label: str = "primary_account"
     auto_render: bool = True
 
 
@@ -281,8 +282,10 @@ class ClipUpdateRequest(BaseModel):
     broll_path: Optional[str] = None
     broll_start_sec: Optional[float] = Field(default=None, ge=0.0)
     broll_end_sec: Optional[float] = Field(default=None, ge=0.0)
+    social_account_label: Optional[str] = None
     compliance_attestations: Optional[dict[str, bool]] = None
     review_notes: Optional[str] = None
+    rejection_reason: Optional[str] = None
 
 
 class ClipApproveRequest(BaseModel):
@@ -293,6 +296,33 @@ class ClipApproveRequest(BaseModel):
 
 class ClipRejectRequest(BaseModel):
     review_notes: str = ""
+    rejection_reason: str = ""
+
+
+class ClipBatchRequest(BaseModel):
+    clip_ids: list[int] = Field(min_length=1, max_length=50)
+    action: Literal["render_final", "validate", "approve", "reject", "prepare_submissions"]
+    approved_by: str = "creator"
+    review_notes: str = ""
+    rejection_reason: str = ""
+    attestations: Optional[dict[str, bool]] = None
+
+
+class AutopilotProduceRequest(BaseModel):
+    campaign_id: Optional[int] = None
+    source_id: Optional[int] = None
+    file_path: Optional[str] = None
+    source_url: Optional[str] = None
+    permission_verified: bool = False
+    rights_holder: str = ""
+    license_reference: str = ""
+    language_hint: Optional[str] = None
+    template_id: Optional[int] = None
+    top_n: int = Field(default=3, ge=1, le=8)
+    preview_quality: Literal["draft", "final"] = "draft"
+    use_gemini: bool = True
+    social_account_label: str = "primary_account"
+    async_job: bool = True
 
 
 class DistributionCreateRequest(BaseModel):
@@ -315,6 +345,7 @@ class SubmissionUpsertRequest(BaseModel):
     status: Optional[str] = None
     external_submission_id: Optional[str] = None
     submission_notes: Optional[str] = None
+    rejection_reason: Optional[str] = None
     checklist: Optional[list[dict[str, Any]]] = None
 
 
@@ -327,6 +358,8 @@ class PerformanceRecordRequest(BaseModel):
     comments: int = Field(default=0, ge=0)
     shares: int = Field(default=0, ge=0)
     avg_watch_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    avg_watch_duration_sec: float = Field(default=0.0, ge=0.0)
+    social_account_label: str = "primary_account"
     source_method: str = "manual"
     notes: str = ""
     creator_hours_override: Optional[float] = Field(default=None, gt=0.0)

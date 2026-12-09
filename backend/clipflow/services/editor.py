@@ -1287,6 +1287,7 @@ class EditorService:
         broll_path: str | None = None,
         broll_start_sec: float | None = None,
         broll_end_sec: float | None = None,
+        social_account_label: str = "primary_account",
     ) -> dict[str, Any]:
         with self.db.session() as session:
             src = session.get(SourceMedia, source_id)
@@ -1350,6 +1351,7 @@ class EditorService:
                 broll_path=broll_path,
                 broll_start_sec=broll_start_sec,
                 broll_end_sec=broll_end_sec,
+                social_account_label=social_account_label or "primary_account",
                 disclosure_text_override=(campaign.disclosure_text if (campaign and campaign.disclosure_required) else None),
             )
             if moment:
@@ -1392,6 +1394,9 @@ class EditorService:
             "rendered_height": c.rendered_height,
             "encoder_used": c.encoder_used,
             "render_error": c.render_error,
+            "processing_time_sec": getattr(c, "processing_time_sec", 0.0),
+            "social_account_label": getattr(c, "social_account_label", "primary_account"),
+            "rejection_reason": getattr(c, "rejection_reason", None),
             "compliance_status": c.compliance_status,
             "compliance_results": json.loads(c.compliance_results_json or "[]"),
             "review_status": c.review_status,
@@ -1435,6 +1440,8 @@ class EditorService:
             raise
 
     def _render(self, clip_id: int, quality: str, progress_cb, resources: ExitStack):
+        import time as _time
+        _t_render_start = _time.perf_counter()
         with self.db.session() as session:
             clip = session.get(Clip, clip_id)
             if not clip:
@@ -1943,6 +1950,10 @@ class EditorService:
             clip.rendered_height = out_probe.height
             clip.encoder_used = caps.video_encoder
             clip.render_error = None
+            clip.processing_time_sec = round(
+                float(getattr(clip, "processing_time_sec", 0.0) or 0.0) + (_time.perf_counter() - _t_render_start),
+                3,
+            )
             # Store remapped words in captions_override_json on first render so Review UI can inspect/edit exact sync
             if clip.captions_override_json is None:
                 clip.captions_override_json = json.dumps(remapped_words, ensure_ascii=False)

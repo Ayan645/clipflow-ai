@@ -122,6 +122,22 @@ class DatabaseManager:
                     ("broll_path", "TEXT"),
                     ("broll_start_sec", "FLOAT"),
                     ("broll_end_sec", "FLOAT"),
+                    ("processing_time_sec", "FLOAT DEFAULT 0.0 NOT NULL"),
+                    ("social_account_label", "VARCHAR(128) DEFAULT 'primary_account' NOT NULL"),
+                    ("rejection_reason", "TEXT"),
+                ],
+            )
+            self._ensure_columns(
+                session,
+                "campaign_submissions",
+                [("rejection_reason", "TEXT")],
+            )
+            self._ensure_columns(
+                session,
+                "performance_metrics",
+                [
+                    ("avg_watch_duration_sec", "FLOAT DEFAULT 0.0 NOT NULL"),
+                    ("social_account_label", "VARCHAR(128) DEFAULT 'primary_account' NOT NULL"),
                 ],
             )
 

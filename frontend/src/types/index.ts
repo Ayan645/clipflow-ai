@@ -192,6 +192,9 @@ export interface ClipItem {
   compliance_attestations?: Record<string, boolean>;
   render_status: string;
   render_quality?: string;
+  processing_time_sec?: number;
+  social_account_label?: string;
+  rejection_reason?: string | null;
   output_video_path: string | null;
   thumbnail_path: string | null;
   broll_path?: string | null;
@@ -243,6 +246,7 @@ export interface CampaignSubmission {
   status: string;
   external_submission_id: string | null;
   submission_notes: string;
+  rejection_reason?: string | null;
   submitted_at: string | null;
 }
 

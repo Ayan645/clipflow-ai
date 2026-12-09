@@ -14,6 +14,7 @@ from clipflow.core.queue import JobQueue
 from clipflow.core.secrets import SecretStore
 from clipflow.db.database import DatabaseManager
 from clipflow.services.analytics import AnalyticsService
+from clipflow.services.autopilot import AutopilotService
 from clipflow.services.campaigns import CampaignService
 from clipflow.services.distribution import DistributionService
 from clipflow.services.editor import EditorService
@@ -50,6 +51,16 @@ class AppContainer:
         self.review = ReviewService(self.db, self.settings)
         self.distribution = DistributionService(self.db, self.settings, self.secrets, self.review)
         self.analytics = AnalyticsService(self.db, self.secrets)
+        self.autopilot = AutopilotService(
+            self.db,
+            self.settings,
+            self.ingestion,
+            self.transcription,
+            self.moments,
+            self.editor,
+            self.review,
+            self.distribution,
+        )
 
         caps = detect_hardware(self.settings.hardware_profile)
         effective_workers = min(self.settings.max_concurrent_jobs, caps.recommended_max_concurrent_jobs)
@@ -120,9 +131,28 @@ class AppContainer:
                     return handler(job_id, payload, cb)
             return run
 
+        def _handle_autopilot_produce(_job_id: int, payload: dict[str, Any], cb) -> dict[str, Any]:
+            return self.autopilot.run_production_pipeline(
+                campaign_id=payload.get("campaign_id"),
+                source_id=payload.get("source_id"),
+                file_path=payload.get("file_path"),
+                source_url=payload.get("source_url"),
+                permission_verified=bool(payload.get("permission_verified", False)),
+                rights_holder=str(payload.get("rights_holder") or ""),
+                license_reference=str(payload.get("license_reference") or ""),
+                language_hint=payload.get("language_hint"),
+                template_id=payload.get("template_id"),
+                top_n=int(payload.get("top_n", 3)),
+                preview_quality=str(payload.get("preview_quality") or "draft"),
+                use_gemini=bool(payload.get("use_gemini", True)),
+                social_account_label=str(payload.get("social_account_label") or "primary_account"),
+                progress_cb=cb,
+            )
+
         self.queue.register_handler("ingest_transcribe", bounded(_handle_transcribe))
         self.queue.register_handler("detect_moments", bounded(_handle_detect_moments))
         self.queue.register_handler("render_clip", bounded(_handle_render_clip))
+        self.queue.register_handler("autopilot_produce", bounded(_handle_autopilot_produce))
         self.queue.register_handler("publish_clip", _handle_publish_clip)
         self.queue.register_handler("sync_campaign_feed", _handle_sync_feed)
 
