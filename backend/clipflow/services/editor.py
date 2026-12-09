@@ -1963,6 +1963,8 @@ class EditorService:
                 clip.approved_by = None
                 clip.approved_at = None
 
+        gc.collect()
+
         if progress_cb:
             progress_cb(100.0, "render_complete")
 

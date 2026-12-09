@@ -44,9 +44,9 @@ Base Commit: `4c36028` (`main`)
   - [x] Observed-feedback weighting recalibrating campaign approval probability / expected views & moment category bonuses (`analytics.py`, `moments.py`)
   - [x] Profitability dashboard by campaign, topic, editing style, and social account + net profit after API spend (`AnalyticsPage.tsx`, `test_phase2e_intelligence.py`)
 
-- [ ] **Phase 2F — Local Performance Optimization (8 GB M1)**
-  - [ ] Configurable API spend limit enforcement & tracking
-  - [ ] Draft low-res preview pipeline, artifact reuse, automatic temporary cleanup, bounded memory benchmarks
+- [x] **Phase 2F — Local Performance Optimization (8 GB M1)**
+  - [x] Configurable API spend limit enforcement & tracking
+  - [x] Draft low-res preview pipeline, artifact reuse, automatic temporary cleanup (`maintenance.py` + `cache_max_gb`), and bounded memory benchmarks (`713.95 MB` peak RSS)
 
 - [ ] **Phase 2G — Independent QA Verification & Final Deliverables**
   - [ ] Independent QA verification across backend, UI (Playwright browser automation), rendered sample clips, failure recovery, and DB persistence

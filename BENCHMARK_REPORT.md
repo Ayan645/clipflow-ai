@@ -34,3 +34,32 @@ Measured with live execution across `AppContainer`, `ffmpeg`, `ffprobe`, `mlx_wh
 1. **Thermal & Memory Headroom**: Even running `mlx_whisper` (Small multilingual model), `MediaPipe`, `PySceneDetect`, and Pillow overlay compositing sequentially in one Python process kept peak RSS under `1.0 GB` (`926.58 MB`), leaving >6.5 GB for macOS, VideoToolbox, and Chromium/UI.
 2. **HDR Decode Cost**: 10-bit software PQ tone-mapping (`format=gbrpf32le,tonemap=hable`) takes ~2.4x real time (`8.44s` for `3.5s` clip), whereas standard SDR renders at ~0.72x real time (`4.29s` for `6.0s` clip). Phase 2B/2F should generate fast lower-resolution draft previews during iteration and reserve final 1080x1920 VideoToolbox renders for reviewed/approved clips.
 3. **Prior Local Audit Artifacts**: Pre-Phase-2 audit run logs observed in host `/tmp/clipflow-audit.WISgVA` (`after.jsonl` / `asr-final.jsonl`) were evaluated separately from Phase 2 and are not mixed into Phase 2 measurements above.
+
+## 5. Phase 2B Preset & Quality Comparison Benchmarks
+
+Rendered on Apple M1 8 GB (`h264_videotoolbox`, `bt709/bt709/bt709`, stored in `samples/`):
+
+| Sample File | Preset | Quality | Resolution | Render Time | Output Size | Notes |
+|---|---|---|---:|---:|---:|---|
+| `samples/before_static_promo.mp4` | Campaign Branded Promo | `final` | `1080x1920` | `1.949 s` | `260.0 KB` | Baseline `single_speaker` promo |
+| `samples/after_dual_split_podcast.mp4` | Dual-Speaker Podcast Split | `final` | `1080x1920` | `3.514 s` | `213.8 KB` | Dual stacked `split_screen` compositor |
+| `samples/after_business_executive.mp4` | Business & Founder Executive | `final` | `1080x1920` | `2.712 s` | `207.8 KB` | Editorial `clean_caption`, 0 punch zoom |
+| `samples/after_tech_broll_final.mp4` | Tech & B-Roll Deep Dive | `final` | `1080x1920` | `4.283 s` | `230.3 KB` | Licensed B-roll cutaway (`1.5–3.0 s`) |
+| `samples/after_tech_broll_draft.mp4` | Tech & B-Roll Deep Dive | `draft` | `540x960` | `2.851 s` | `158.1 KB` | `540p` fast preview (`-33%` render time, `-31%` size) |
+
+## 6. Phase 2F Local M1 Optimization Benchmarks
+
+Measured end-to-end across deduplication, cached transcript reuse, draft/final encoding, automated pipeline execution, cache quota maintenance, and memory footprint (`bench_phase2f.py` on Apple M1 `8.0 GB`, `recommended_max_concurrent_jobs = 1`):
+
+| Metric | Measured Result | Optimization Note |
+|---|---:|---|
+| Media ingestion (`ingest_local_file` 1080p synthetic MP4) | `0.0571 s` | Fast metadata probe + SHA-256 hash |
+| Duplicate SHA-256 re-ingestion guard | `0.0014 s` | Zero redundant audio extraction/DB copy |
+| Warm MLX Whisper (`whisper-small-mlx`) | `5.0859 s` | Apple Silicon Unified Memory acceleration |
+| Cached transcript reuse (`cached_flag = true`) | `0.0022 s` | `>2,300x` faster than re-transcribing |
+| `540x960` draft render (cold MediaPipe init) | `3.913 s` | Intermediate CV/audio artifacts cached |
+| `1080x1920` final VideoToolbox render (warm reuse) | `3.098 s` | Reuses cached scenes & `gc.collect()` cleanup |
+| Autopilot `run_production_pipeline` end-to-end | `4.516 s` | Ingest -> scenes/moments -> 540p draft -> compliance check |
+| Peak process RSS (`RUSAGE_SELF`) | `713.95 MB` | `<9%` of 8 GB M1 memory; bounded via `gc.collect()` |
+| Full regression suite (`.venv/bin/pytest -v`, Phases 1–2F) | `51 passed in 53.58 s` | Zero skips; includes `test_phase2f_optimization.py` |
+| Frontend production bundle (`npm run build`) | `1.31 s` | `245.24 kB` (`dist/assets/index-BNP6YJnA.js`) |

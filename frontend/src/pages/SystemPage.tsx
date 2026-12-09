@@ -19,6 +19,7 @@ export function SystemPage({ system, jobs, onRefresh }: SystemPageProps) {
   const [geminiModel, setGeminiModel] = useState(system?.settings.gemini_model || "gemini-2.5-flash");
   const [dailySpendLimit, setDailySpendLimit] = useState(String(system?.settings.daily_api_spend_limit_usd ?? 2.0));
   const [maxGeminiCalls, setMaxGeminiCalls] = useState(String(system?.settings.max_gemini_calls_per_source ?? 8));
+  const [cacheMaxGb, setCacheMaxGb] = useState(String(system?.settings.cache_max_gb ?? 6.0));
   const [info, setInfo] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -32,6 +33,7 @@ export function SystemPage({ system, jobs, onRefresh }: SystemPageProps) {
       setGeminiModel(system.settings.gemini_model);
       setDailySpendLimit(String(system.settings.daily_api_spend_limit_usd ?? 2.0));
       setMaxGeminiCalls(String(system.settings.max_gemini_calls_per_source ?? 8));
+      setCacheMaxGb(String(system.settings.cache_max_gb ?? 6.0));
     }
     api
       .getLogs()
@@ -54,6 +56,7 @@ export function SystemPage({ system, jobs, onRefresh }: SystemPageProps) {
         gemini_model: geminiModel,
         daily_api_spend_limit_usd: Number(dailySpendLimit),
         max_gemini_calls_per_source: Number(maxGeminiCalls),
+        cache_max_gb: Number(cacheMaxGb),
       });
       setInfo("Updated runtime settings.");
       await onRefresh();
@@ -171,6 +174,10 @@ export function SystemPage({ system, jobs, onRefresh }: SystemPageProps) {
                   <label>Max Gemini Windows / Source</label>
                   <input type="number" min="1" max="50" value={maxGeminiCalls} onChange={(e) => setMaxGeminiCalls(e.target.value)} />
                 </div>
+                <div className="field">
+                  <label>Cache Quota Limit (GB)</label>
+                  <input type="number" step="0.5" min="0.5" value={cacheMaxGb} onChange={(e) => setCacheMaxGb(e.target.value)} />
+                </div>
               </div>
               <button className="btn btn-primary" type="submit">
                 Save Runtime Settings
@@ -180,21 +187,33 @@ export function SystemPage({ system, jobs, onRefresh }: SystemPageProps) {
 
           <div className="card">
             <div className="card-title">
-              <span>Disk Cache Management</span>
-              <button
-                className="btn btn-sm"
-                onClick={async () => {
-                  const res = await api.cleanupCache({
-                    clear_audio: true,
-                    clear_scenes: true,
-                    clear_exports: false,
-                  });
-                  setInfo(`Cleaned up ${res.freed_mb} MB of intermediate audio/scene cache.`);
-                  await onRefresh();
-                }}
-              >
-                Clean Audio/Scene Cache
-              </button>
+              <span>Disk Cache Management ({system.settings.cache_max_gb} GB cap)</span>
+              <div className="row-flex">
+                <button
+                  className="btn btn-sm"
+                  onClick={async () => {
+                    const res = await api.enforceCacheQuota();
+                    setInfo(`Quota check freed ${res.quota.freed_mb} MB (Usage: ${res.quota.after_mb} MB / ${res.quota.quota_mb} MB).`);
+                    await onRefresh();
+                  }}
+                >
+                  Enforce Quota
+                </button>
+                <button
+                  className="btn btn-sm"
+                  onClick={async () => {
+                    const res = await api.cleanupCache({
+                      clear_audio: true,
+                      clear_scenes: true,
+                      clear_exports: false,
+                    });
+                    setInfo(`Cleaned up ${res.freed_mb} MB of intermediate audio/scene cache.`);
+                    await onRefresh();
+                  }}
+                >
+                  Clean Audio/Scene Cache
+                </button>
+              </div>
             </div>
             <table>
               <tbody>

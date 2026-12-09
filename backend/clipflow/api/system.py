@@ -9,6 +9,7 @@ from clipflow.api.deps import get_ctx
 from clipflow.api.schemas import RuntimeSettingsUpdateRequest, SecretSetRequest
 from clipflow.container import AppContainer
 from clipflow.core.hardware import detect_hardware
+from clipflow.core.maintenance import cleanup_stale_staging_files, enforce_cache_quota
 from clipflow.core.secrets import SUPPORTED_SECRET_KEYS
 
 router = APIRouter(prefix="/api/system", tags=["system"])
@@ -92,6 +93,8 @@ def update_runtime_settings(req: RuntimeSettingsUpdateRequest, ctx: AppContainer
         ctx.settings.daily_api_spend_limit_usd = float(req.daily_api_spend_limit_usd)
     if req.max_gemini_calls_per_source is not None:
         ctx.settings.max_gemini_calls_per_source = int(req.max_gemini_calls_per_source)
+    if req.cache_max_gb is not None:
+        ctx.settings.cache_max_gb = float(req.cache_max_gb)
     return {
         "creator_country": ctx.settings.effective_creator_country(),
         "audience_country": ctx.settings.audience_country,
@@ -102,6 +105,7 @@ def update_runtime_settings(req: RuntimeSettingsUpdateRequest, ctx: AppContainer
         "gemini_model": ctx.settings.gemini_model,
         "daily_api_spend_limit_usd": ctx.settings.daily_api_spend_limit_usd,
         "max_gemini_calls_per_source": ctx.settings.max_gemini_calls_per_source,
+        "cache_max_gb": ctx.settings.cache_max_gb,
     }
 
 
@@ -147,6 +151,13 @@ def cleanup_caches(
                 freed_bytes += item.stat().st_size
                 item.unlink(missing_ok=True)
     return {"freed_mb": round(freed_bytes / (1024 * 1024), 2)}
+
+
+@router.post("/cache/enforce-quota")
+def run_cache_quota_enforcement(ctx: AppContainer = Depends(get_ctx)):
+    temp_res = cleanup_stale_staging_files(ctx.settings)
+    quota_res = enforce_cache_quota(ctx.settings)
+    return {"temp_cleanup": temp_res, "quota": quota_res}
 
 
 @router.get("/logs")

@@ -10,6 +10,7 @@ from typing import Any
 from clipflow.config import Settings, get_settings
 from clipflow.core.hardware import detect_hardware
 from clipflow.core.logging_setup import configure_logging
+from clipflow.core.maintenance import cleanup_stale_staging_files, enforce_cache_quota
 from clipflow.core.queue import JobQueue
 from clipflow.core.secrets import SecretStore
 from clipflow.db.database import DatabaseManager
@@ -66,10 +67,20 @@ class AppContainer:
         effective_workers = min(self.settings.max_concurrent_jobs, caps.recommended_max_concurrent_jobs)
         self.processing_slots = BoundedSemaphore(max(1, effective_workers))
         self._worker_lock = FileLock(str(self.settings.resolved_data_dir() / ".worker.lock"), thread_local=False)
+        self._maintenance_counter = 0
+
+        def _periodic_maintenance() -> int:
+            processed = self.distribution.process_due_scheduled_jobs()
+            self._maintenance_counter += 1
+            if self._maintenance_counter % 60 == 0:
+                cleanup_stale_staging_files(self.settings, max_age_sec=3600.0)
+                enforce_cache_quota(self.settings)
+            return processed
+
         self.queue = JobQueue(
             self.db,
             max_workers=max(1, effective_workers),
-            periodic_tick=self.distribution.process_due_scheduled_jobs,
+            periodic_tick=_periodic_maintenance,
         )
         self._register_job_handlers()
 
@@ -170,13 +181,9 @@ class AppContainer:
                 session.execute(update(DistributionJob).where(DistributionJob.status == "publishing").values(
                     status="needs_confirmation", error_message="Execution interrupted. Check the platform before retrying.",
                 ))
-            # Files with this prefix are created exclusively by staged_file.
-            for directory in (self.settings.renders_dir, self.settings.audio_cache_dir,
-                              self.settings.sources_dir, self.settings.transcript_cache_dir,
-                              self.settings.scene_cache_dir, self.settings.models_dir):
-                for staged in directory.glob(".clipflow-*"):
-                    if staged.is_file():
-                        staged.unlink(missing_ok=True)
+            # Clean orphaned `.clipflow-*` staging files and enforce configured cache size quota
+            cleanup_stale_staging_files(self.settings)
+            enforce_cache_quota(self.settings)
             self.queue.start()
         except BaseException:
             self._worker_lock.release()

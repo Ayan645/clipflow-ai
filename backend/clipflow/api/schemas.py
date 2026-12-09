@@ -387,3 +387,4 @@ class RuntimeSettingsUpdateRequest(BaseModel):
     gemini_model: Optional[str] = None
     daily_api_spend_limit_usd: Optional[float] = Field(default=None, ge=0.0, le=100.0)
     max_gemini_calls_per_source: Optional[int] = Field(default=None, ge=1, le=50)
+    cache_max_gb: Optional[float] = Field(default=None, gt=0.0, le=500.0)

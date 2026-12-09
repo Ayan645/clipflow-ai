@@ -206,6 +206,7 @@ export const api = {
       `/api/system/cache/cleanup?clear_audio=${opts.clear_audio}&clear_scenes=${opts.clear_scenes}&clear_exports=${opts.clear_exports}`,
       { method: "POST" }
     ),
+  enforceCacheQuota: () => apiFetch<any>("/api/system/cache/enforce-quota", { method: "POST" }),
   getLogs: () => apiFetch<{ entries: any[] }>("/api/system/logs"),
   listJobs: () => apiFetch<any[]>("/api/jobs"),
   retryJob: (id: number) => apiFetch<any>(`/api/jobs/${id}/retry`, { method: "POST" }),
