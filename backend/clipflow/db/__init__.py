@@ -1,5 +1,6 @@
 from clipflow.db.database import Base, DatabaseManager
 from clipflow.db.models import (
+    ApiUsageLog,
     BackgroundJob,
     Campaign,
     CampaignSubmission,
@@ -16,6 +17,7 @@ from clipflow.db.models import (
 __all__ = [
     "Base",
     "DatabaseManager",
+    "ApiUsageLog",
     "BackgroundJob",
     "Campaign",
     "CampaignSubmission",

@@ -93,8 +93,11 @@ def create_submission(req: SubmissionUpsertRequest, ctx: AppContainer = Depends(
             status=req.status,
             external_submission_id=req.external_submission_id,
             submission_notes=req.submission_notes,
+            rejection_reason=req.rejection_reason,
             checklist=req.checklist,
         )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -112,7 +115,10 @@ def update_submission(
             status=req.status,
             external_submission_id=req.external_submission_id,
             submission_notes=req.submission_notes,
+            rejection_reason=req.rejection_reason,
             checklist=req.checklist,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))

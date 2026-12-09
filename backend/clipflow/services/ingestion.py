@@ -36,6 +36,11 @@ class MediaProbeInfo:
     video_codec: str
     audio_codec: str
     has_audio: bool
+    color_space: str = ""
+    color_transfer: str = ""
+    color_primaries: str = ""
+    pix_fmt: str = ""
+    is_hdr: bool = False
 
 
 @contextmanager
@@ -127,6 +132,16 @@ def probe_media(path: Path, ffprobe_path: str | None = None) -> MediaProbeInfo:
     fps = _parse_fps((v_stream or {}).get("avg_frame_rate") or (v_stream or {}).get("r_frame_rate"))
     v_codec = str((v_stream or {}).get("codec_name") or "")
     a_codec = str((a_stream or {}).get("codec_name") or "")
+    color_space = str((v_stream or {}).get("color_space") or "").lower()
+    color_transfer = str((v_stream or {}).get("color_transfer") or "").lower()
+    color_primaries = str((v_stream or {}).get("color_primaries") or "").lower()
+    pix_fmt = str((v_stream or {}).get("pix_fmt") or "").lower()
+    is_hdr = (
+        color_transfer in {"smpte2084", "arib-std-b67", "smpte428"}
+        or color_primaries == "bt2020"
+        or "10le" in pix_fmt
+        or "10be" in pix_fmt
+    )
     return MediaProbeInfo(
         duration_sec=duration,
         width=width,
@@ -135,6 +150,11 @@ def probe_media(path: Path, ffprobe_path: str | None = None) -> MediaProbeInfo:
         video_codec=v_codec,
         audio_codec=a_codec,
         has_audio=a_stream is not None,
+        color_space=color_space,
+        color_transfer=color_transfer,
+        color_primaries=color_primaries,
+        pix_fmt=pix_fmt,
+        is_hdr=is_hdr,
     )
 
 
@@ -194,6 +214,12 @@ def serialize_source(source: SourceMedia, segments_count: int = 0) -> dict[str, 
         "video_codec": source.video_codec,
         "audio_codec": source.audio_codec,
         "has_audio": source.has_audio,
+        "color_space": source.color_space,
+        "color_transfer": source.color_transfer,
+        "color_primaries": source.color_primaries,
+        "pix_fmt": source.pix_fmt,
+        "is_hdr": source.is_hdr,
+        "language_hint": source.language_hint,
         "ownership_type": source.ownership_type,
         "rights_holder": source.rights_holder,
         "license_reference": source.license_reference,
@@ -305,6 +331,7 @@ class IngestionService:
         copy_to_managed: bool = False,
         source_type: str = "local_file",
         source_url: str | None = None,
+        language_hint: str | None = None,
     ) -> dict[str, Any]:
         path = Path(file_path).expanduser().resolve()
         if not path.exists() or not path.is_file():
@@ -355,6 +382,12 @@ class IngestionService:
                 video_codec=probe.video_codec,
                 audio_codec=probe.audio_codec,
                 has_audio=probe.has_audio,
+                color_space=probe.color_space,
+                color_transfer=probe.color_transfer,
+                color_primaries=probe.color_primaries,
+                pix_fmt=probe.pix_fmt,
+                is_hdr=probe.is_hdr,
+                language_hint=language_hint,
                 ownership_type=ownership_type,
                 rights_holder=rights_holder,
                 license_reference=license_reference,
@@ -382,6 +415,7 @@ class IngestionService:
         permission_verified: bool = False,
         allowed_campaign_ids: list[int] | None = None,
         permission_notes: str = "",
+        language_hint: str | None = None,
     ) -> dict[str, Any]:
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -419,6 +453,7 @@ class IngestionService:
                 permission_verified=permission_verified, allowed_campaign_ids=allowed_campaign_ids,
                 permission_notes=permission_notes, copy_to_managed=True,
                 source_type="campaign_download", source_url=url,
+                language_hint=language_hint,
             )
 
     def ensure_audio_cached(self, source_id: int) -> Path | None:

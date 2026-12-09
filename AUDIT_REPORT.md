@@ -24,3 +24,22 @@ Reviewed December 9, 2026 on the 8 GB M1. This directory has no Git history. The
 ## Baseline evidence
 
 All 13 original tests passed. They include real FFmpeg encodes but seed transcript rows and mock the campaign HTTP refusal. The original suite did not establish working ASR, a paid model call, a provider upload or receipt of money. A separate loopback run used generated speech, real MLX and manually entered fixture metrics. See BENCHMARK_REPORT.md for workload details and post-fix verification.
+
+## Follow-up review of Phase 2A–2F
+
+The original audit preceded Git initialization. The follow-up reviewed the six feature commits ending at ef58e14. They add draft rendering, B-roll, geographic and account eligibility, campaign imports, production automation, spend estimates and cache eviction. Those additions supersede the original findings about fixed-length prompt truncation and an informational cache quota.
+
+Three defects in the new automation and financial paths were corrected.
+
+- Autopilot checked that rights existed but could process footage for a campaign outside the source ledger. It now checks the specific campaign before transcription, highlight detection or rendering.
+- A run that found no new highlights could silently produce clips from an old analysis, even for another campaign. Selection now uses only candidate IDs returned by this detection run, including reused matching candidates.
+- Rankings included fixed pay, while recording performance omitted it. Estimates now apply the fixed amount once per clip, add qualifying CPM revenue, then apply caps and fees. The approved and paid fields still require separate entries.
+
+### Remaining priorities
+
+1. **High.** Autopilot can create an extra clip if a multi-clip job stops after one render and is retried. Persist a per-job manifest with completed candidate IDs before extending unattended batch use.
+2. **High.** Provider credentials, publication confirmation and platform-specific approval requirements still require authorized live verification. TikTok processing can require manual reconciliation. Keep manual export available.
+3. **Medium.** Campaign-wide payout allocation across multiple clips and verification of partner-reported budgets remain open. Financial records in fixture tests are synthetic. No actual earnings or revenue lift were measured.
+4. **Medium.** Draft eviction, long voiced passages across chunk boundaries, overlapping speakers and multilingual word alignment need representative creator footage. Static moving portraits test crop placement only.
+
+The follow-up suite passed all 54 tests, including three new regressions. The React production build also passed. The two Autopilot selection/permission regressions use controlled service inputs. The live five-file run and separate Autopilot draft used actual MLX, FFmpeg and SQLite. See the benchmark report for their outcomes.

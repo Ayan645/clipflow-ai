@@ -26,6 +26,8 @@ def record_performance(req: PerformanceRecordRequest, ctx: AppContainer = Depend
             comments=req.comments,
             shares=req.shares,
             avg_watch_pct=req.avg_watch_pct,
+            avg_watch_duration_sec=req.avg_watch_duration_sec,
+            social_account_label=req.social_account_label,
             source_method=req.source_method,
             notes=req.notes,
             creator_hours_override=req.creator_hours_override,
@@ -49,6 +51,11 @@ def update_earnings(clip_id: int, req: EarningsUpdateRequest, ctx: AppContainer 
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post("/apply-feedback")
+def apply_observed_feedback(ctx: AppContainer = Depends(get_ctx)):
+    return ctx.analytics.apply_observed_learning()
 
 
 @router.post("/clips/{clip_id}/sync-youtube")

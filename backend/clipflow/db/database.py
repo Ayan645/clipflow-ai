@@ -47,15 +47,114 @@ class DatabaseManager:
             expire_on_commit=False,
         )
 
+    @staticmethod
+    def _ensure_columns(session: Session, table: str, specs: list[tuple[str, str]]) -> None:
+        existing = {row.name for row in session.execute(text(f"PRAGMA table_info({table})")).all()}
+        for col_name, col_ddl in specs:
+            if col_name not in existing:
+                session.execute(text(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_ddl}"))
+
     def init_db(self) -> None:
-        # Import models so Base.metadata registers all tables
         from clipflow.db import models  # noqa: F401
         Base.metadata.create_all(bind=self.engine)
-        # Existing workstations predate scheduled Reels' hosted asset URL.
         with self.session(immediate=True) as session:
-            columns = session.execute(text("PRAGMA table_info(distribution_jobs)")).all()
-            if "public_video_url" not in {row.name for row in columns}:
-                session.execute(text("ALTER TABLE distribution_jobs ADD COLUMN public_video_url TEXT"))
+            self._ensure_columns(
+                session,
+                "distribution_jobs",
+                [("public_video_url", "TEXT")],
+            )
+            self._ensure_columns(
+                session,
+                "campaigns",
+                [
+                    ("creator_allowed_countries_json", "TEXT DEFAULT '[\"GLOBAL\"]' NOT NULL"),
+                    ("creator_restricted_countries_json", "TEXT DEFAULT '[]' NOT NULL"),
+                    ("audience_allowed_countries_json", "TEXT DEFAULT '[\"GLOBAL\"]' NOT NULL"),
+                    ("audience_restricted_countries_json", "TEXT DEFAULT '[]' NOT NULL"),
+                    ("unverified_fields_json", "TEXT DEFAULT '[]' NOT NULL"),
+                    ("marketplace_name", "VARCHAR(64) DEFAULT 'manual' NOT NULL"),
+                    ("advertised_cpm_usd", "FLOAT"),
+                    ("fixed_pay_usd", "FLOAT DEFAULT 0.0 NOT NULL"),
+                    ("social_account_requirements", "TEXT DEFAULT '' NOT NULL"),
+                    ("approved_source_urls_json", "TEXT DEFAULT '[]' NOT NULL"),
+                    ("payout_approval_requirements", "TEXT DEFAULT '' NOT NULL"),
+                    ("approval_probability", "FLOAT DEFAULT 1.0 NOT NULL"),
+                    ("production_difficulty", "VARCHAR(16) DEFAULT 'medium' NOT NULL"),
+                    ("content_category", "VARCHAR(32) DEFAULT 'podcast' NOT NULL"),
+                    ("submission_deadline", "DATETIME"),
+                    ("last_verified_at", "DATETIME"),
+                ],
+            )
+            self._ensure_columns(
+                session,
+                "sources",
+                [
+                    ("color_space", "VARCHAR(64) DEFAULT '' NOT NULL"),
+                    ("color_transfer", "VARCHAR(64) DEFAULT '' NOT NULL"),
+                    ("color_primaries", "VARCHAR(64) DEFAULT '' NOT NULL"),
+                    ("pix_fmt", "VARCHAR(64) DEFAULT '' NOT NULL"),
+                    ("is_hdr", "BOOLEAN DEFAULT 0 NOT NULL"),
+                    ("language_hint", "VARCHAR(32)"),
+                ],
+            )
+            self._ensure_columns(
+                session,
+                "moment_candidates",
+                [
+                    ("suggested_description", "TEXT DEFAULT '' NOT NULL"),
+                ],
+            )
+            self._ensure_columns(
+                session,
+                "editing_templates",
+                [
+                    ("preset_category", "VARCHAR(32) DEFAULT 'podcast' NOT NULL"),
+                    ("punch_in_zoom", "BOOLEAN DEFAULT 1 NOT NULL"),
+                    ("split_screen_enabled", "BOOLEAN DEFAULT 1 NOT NULL"),
+                    ("font_family", "VARCHAR(64) DEFAULT 'Inter' NOT NULL"),
+                    ("secondary_font_family", "VARCHAR(64) DEFAULT 'Playfair Display' NOT NULL"),
+                    ("font_weight", "INTEGER DEFAULT 600 NOT NULL"),
+                    ("letter_spacing", "FLOAT DEFAULT 0.0 NOT NULL"),
+                    ("line_spacing", "FLOAT DEFAULT 1.22 NOT NULL"),
+                    ("subtitle_animation", "VARCHAR(32) DEFAULT 'fade_rise' NOT NULL"),
+                    ("caption_auto_contrast", "BOOLEAN DEFAULT 1 NOT NULL"),
+                    ("effects_json", "TEXT DEFAULT '{}' NOT NULL"),
+                    ("hook_style_default", "VARCHAR(32) DEFAULT 'animated_headline' NOT NULL"),
+                    ("hook_duration_default_sec", "FLOAT DEFAULT 2.6 NOT NULL"),
+                ],
+            )
+            self._ensure_columns(
+                session,
+                "clips",
+                [
+                    ("platform_target", "VARCHAR(32) DEFAULT 'universal_vertical' NOT NULL"),
+                    ("compliance_attestations_json", "TEXT DEFAULT '{}' NOT NULL"),
+                    ("render_quality", "VARCHAR(16) DEFAULT 'final' NOT NULL"),
+                    ("broll_path", "TEXT"),
+                    ("broll_start_sec", "FLOAT"),
+                    ("broll_end_sec", "FLOAT"),
+                    ("hook_text", "TEXT"),
+                    ("hook_style", "VARCHAR(32) DEFAULT 'animated_headline' NOT NULL"),
+                    ("hook_duration_sec", "FLOAT DEFAULT 2.6 NOT NULL"),
+                    ("style_overrides_json", "TEXT DEFAULT '{}' NOT NULL"),
+                    ("processing_time_sec", "FLOAT DEFAULT 0.0 NOT NULL"),
+                    ("social_account_label", "VARCHAR(128) DEFAULT 'primary_account' NOT NULL"),
+                    ("rejection_reason", "TEXT"),
+                ],
+            )
+            self._ensure_columns(
+                session,
+                "campaign_submissions",
+                [("rejection_reason", "TEXT")],
+            )
+            self._ensure_columns(
+                session,
+                "performance_metrics",
+                [
+                    ("avg_watch_duration_sec", "FLOAT DEFAULT 0.0 NOT NULL"),
+                    ("social_account_label", "VARCHAR(128) DEFAULT 'primary_account' NOT NULL"),
+                ],
+            )
 
     @contextmanager
     def session(self, *, immediate: bool = False) -> Iterator[Session]:

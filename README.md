@@ -8,51 +8,57 @@ It is engineered specifically to run fast and lean on an **8 GB Apple MacBook Ai
 
 ## Core Architecture & Modules
 
-1. **Campaign Intelligence (`/api/campaigns`)**
-   - Manual campaign creation, public URL metadata import (`OpenGraph` / public text parsing), and official JSON feed sync.
-   - Tracks CPM, remaining budget, payout caps, min views, platform fees, geographical allow/restrict lists, and footage/editing rules.
-   - Ranks eligible campaigns by **estimated net revenue per hour**, automatically flagging `expired`, `depleted`, `paused`, and `geo_restricted` campaigns.
-   - **Never** bypasses authentication, paywalls, or anti-bot/CAPTCHA checks.
+1. **Campaign Intelligence & Daily Opportunities (`/api/campaigns`, `/api/campaigns/opportunities`)**
+   - Separates **creator domicile** (`creator_country="IN"` default) from **audience geography** (`audience_country="GLOBAL"`), preventing false blocks on international viewer bounties.
+   - Multi-factor ranking by **risk-adjusted net revenue per human hour** (net CPM, fixed pay per clip, minimum qualifying views, approval probability, budget runway, and production difficulty).
+   - Supports manual entry, public URL import, **Assisted Brief Import** (`POST /api/campaigns/import-assisted`, parsing Whop Content Rewards, Musubi, Vyro, Clipster, ClipGrow, and INR/USD rates), permitted public open-index sync (**ClippingAlpha CC BY 4.0**), and optional authenticated JSON feeds.
+   - Flags unverified terms (`unverified_fields`), `expired`, `depleted`, `paused`, and `geo_restricted` campaigns. **Never** bypasses logins, paywalls, or CAPTCHAs.
 
 2. **Source Ingestion (`/api/sources`)**
    - Accepts authorized local video files (zero-copy path reference or upload) and direct campaign-provided downloadable assets.
-   - Enforces a source ownership and usage-permission ledger (`owned_creator`, `campaign_asset`, `licensed_partner`, `creative_commons`).
-   - Prevents duplicate ingestion and redundant transcription using streaming `SHA-256` hashing.
-   - Extracts and caches 16 kHz mono WAV audio and local Whisper word-timestamped transcripts (`mlx-whisper` on Apple Silicon, `faster-whisper` on NVIDIA/CPU).
+   - Enforces a source ownership and usage-permission ledger (`owned_creator`, `campaign_asset`, `licensed_partner`, `creative_commons`) and per-campaign scope (`allowed_campaign_ids`).
+   - Prevents duplicate ingestion and redundant transcription using streaming `SHA-256` hashing, and records source color metadata (including PQ/HLG HDR detection).
+   - Extracts and caches 16 kHz mono WAV audio and **multilingual** local Whisper word-timestamped transcripts (`mlx-community/whisper-small-mlx` supporting Hindi, Hinglish, and English out of the box; NVIDIA `faster-whisper` or CPU fallback).
 
 3. **AI Moment Detection (`/api/moments`, `/api/sources/{id}/detect-moments`)**
-   - Combines **PySceneDetect** shot-cut detection, cached WAV RMS audio energy analysis, and **Gemini API** semantic highlight analysis (with a deterministic local heuristic fallback when offline or unconfigured).
-   - Scores 20–60 second candidates for standalone context, retention potential, and campaign relevance.
-   - **Anti-fabrication guarantee**: clip transcripts are reconstructed strictly verbatim from local Whisper timestamps and verified against the source transcript.
+   - Combines **PySceneDetect** shot-cut detection, cached WAV RMS audio energy, speaking pace, hook strength, payoff cues, and optional **Gemini 2.5 Flash** semantic analysis (with deterministic local heuristic fallback) across **overlapping full-video transcript windows** (no 48k-char truncation).
+   - Enforces configurable **daily API spend caps** (`daily_api_spend_limit_usd`) and per-source Gemini call budgets (`max_gemini_calls_per_source`) with SQLite `ApiUsageLog` accounting.
+   - Scores 20–60 second candidates as explicit estimates (`score_is_estimate = true`) and reconstructs verbatim grounded transcripts without fabricating quotes.
 
-4. **Automated Video Editor (`/api/clips`, `/api/templates`)**
-   - Converts horizontal/mixed source footage into **1080×1920** (9:16) vertical H.264 MP4 clips.
-   - Uses **MediaPipe** (`FaceLandmarker` lip-aperture / blendshapes, with OpenCV Haar fallback) for active-speaker tracking and EMA-smoothed crop transitions that reset cleanly at PySceneDetect shot boundaries.
-   - Conservative inter-word silence removal with breath padding and deterministic A/V/caption timeline remapping.
-   - Word-level animated captions (`karaoke_pill`, `bold_pop`, `minimal_bar`) + campaign disclosure & branding overlays composited cleanly without requiring `libass`/`drawtext` in FFmpeg.
-   - Hardware-accelerated H.264 export (`h264_videotoolbox` on Apple Silicon, `h264_nvenc` on NVIDIA, `libx264` fallback) with optional `-14 LUFS` loudness normalization.
+4. **Automated Video Editor, Style Studio & Optical Effects (`/api/clips`, `/api/templates`)**
+   - Specializes in long-form podcasts, streamer VODs, interviews, gaming livestreams, long-form YouTube, and storytelling with dedicated **Daily Opportunities** category filters.
+   - Replaces generic boxes with **10 premiere editorial typography presets** (`Modern Podcast`, `Cinematic Editorial`, `Documentary`, `Minimalist`, `Luxury Editorial`, `Vintage Film`, `Streamer Reaction`, `Gaming VOD Split`, `Kinetic Typography`, `Emotional Storytelling`) powered by SIL OFL fonts (`Inter`, `Manrope`, `Montserrat`, `DM Sans`, `Playfair Display`, `Cormorant Garamond`, `Bebas Neue` + macOS Devanagari fallback).
+   - **Procedural Film Effects Engine (`effects.py`)**: configurable `16mm`/`35mm` grain, optical red-orange halation, highlight bloom, analog light leaks, meaningful-beat film burns, gate weave, chromatic aberration, exposure ramps, directional motion blur, smooth fades, built-in color grades, and `.cube` 1D/3D LUT support — every effect has intensity `0.0–1.0` controls and an off switch.
+   - **Content-Aware Editing Director & Opening Hook Engine**: generates grounded 3–6 word animated on-screen headlines and feathered title cards (`[0..hook_duration]`), automatically switches into **Source Preservation Mode** on already-edited promotional videos, and strictly enforces campaign restrictions (disabling B-roll, filters, or overlays when campaign rules prohibit them).
+   - Converts horizontal/mixed source footage into **1080×1920** (9:16) vertical H.264 MP4 clips (plus fast `<120 ms` **Style Studio single-frame preview** `POST /api/clips/{id}/preview-frame` and batch preset application), dual-speaker split screen, and **gaming corner-facecam + gameplay** stacked layouts.
+   - **HDR-to-SDR tone-mapping** (`tonemap=hable`, explicit `bt709` color tagging), 12 ms `afade` silence transitions, and hardware-verified H.264 encoding (`h264_videotoolbox` / `h264_nvenc` / `libx264` fallback).
 
-5. **Human Review (`/api/clips/{id}/validate`, `/approve`, `/export`)**
-   - HTML5 video preview with clickable word-timestamp scrubbing.
-   - Edit trim start/end, crop mode / X-bias, word captions, disclosure text, and metadata, then re-render.
-   - Automated Campaign Rule Validator checks duration, 1080×1920 resolution, source permissions, disclosure, required hashtags/mentions, and forbidden words.
-   - Explicit human approval gate required before distribution. Exports `.srt`, `.vtt`, `metadata.json`, `post_copy.txt`, and a ready-to-post `.zip` bundle.
+5. **Autopilot Production Pipeline & Human Review (`/api/autopilot/produce`, `/api/clips`)**
+   - 14-step background **Autopilot** workflow ingests verified sources, transcribes, scores the full video, produces draft previews, checks rules, and routes clips to the **Review Inbox** (`J/K/Space/V/R/A/X` shortcuts + batch actions).
+   - Enforces compliance validation and **explicit human approval** (blocking `draft` previews, invalid geo/permissions, missing attestations, or expired campaigns) before distribution, URL submission, or batch submission preparation.
+   - Exports `.srt`, `.vtt`, `metadata.json`, `post_copy.txt`, and ready-to-post `.zip` publish packages.
 
 6. **Distribution (`/api/distribution`)**
-   - Supports official API publishing (**YouTube Data API v3** resumable upload, **TikTok Content Posting API v2**, **Instagram Graph API** Reels) when real credentials are configured.
-   - Supports future scheduling and deterministic **manual export fallback**.
-   - Tracks real published post URLs (never simulated) and maintains a **Manual Campaign Submission Queue** with checklists and portal tracking.
+   - Official social API publishing (**YouTube Data API v3**, **TikTok Content Posting API v2**, **Instagram Graph API**) when real credentials are configured, plus scheduling and deterministic **manual export fallback**.
+   - Refuses simulated uploads and tracks real published URLs alongside a **Manual Campaign Submission Queue** and portal checklists.
 
-7. **Financial Analytics (`/api/analytics`)**
-   - Tracks **raw views** and **eligible views** separately.
-   - Distinguishes **estimated**, **approved**, and **paid** earnings, deducting platform fees, per-clip caps, and minimum-view thresholds.
-   - Calculates **net revenue per clip**, **net revenue per hour**, **expected vs actual payout delta**, and profitability by campaign, editing template, and moment category.
+7. **Earnings Intelligence (`/api/analytics`)**
+   - Tracks **raw views**, **eligible views**, watch duration, retention %, rejection reasons, per-social-account ROI, fixed clip pay + CPM + caps + fees, and API costs (`net_after_api_usd`).
+   - Closes the loop with `POST /api/analytics/apply-feedback` to calibrate campaign rankings and moment category prioritization using observed payouts and approval outcomes.
 
-8. **Reliability & Security (`/api/jobs`, `/api/system`)**
-   - SQLite WAL database + persistent background `JobQueue` with exponential-backoff retries, dead-letter handling, and startup recovery of interrupted jobs.
-   - RAM-conscious sequential pipeline (`max_concurrent_jobs=1` on <= 9.5 GB RAM hosts) with explicit ML cache clearing after transcription/CV stages.
-   - Encrypted secret vault (`OS Keyring` + `Fernet` AES/HMAC vault file) — secrets are never returned unmasked over HTTP.
-   - Rotating log files (`data/logs/clipflow.log`), in-memory diagnostic tail, and cache cleanup tools.
+8. **Reliability, Cache Quota & Security (`/api/jobs`, `/api/system`)**
+   - SQLite WAL database + persistent `JobQueue` with exponential backoff, startup recovery of interrupted `rendering` / `publishing` / `running` jobs, and orphan staging cleanup.
+   - Bounded 8 GB M1 concurrency (`max_concurrent_jobs=1`), explicit `gc.collect()` memory release, and `cache_max_gb` LRU quota eviction of draft previews/WAV/scene caches (preserving final renders and cached transcripts).
+   - Encrypted secret vault (`OS Keyring` + `Fernet` vault file).
+
+## Documentation & Audit Reports
+
+- [PHASE2_PROGRESS.md](PHASE2_PROGRESS.md) — Phase 2A–2G checklist
+- [PHASE2_AUDIT.md](PHASE2_AUDIT.md) — Baseline review & 10 confirmed technical fixes
+- [AUDIT_REPORT.md](AUDIT_REPORT.md) — Pre-Phase-2 and follow-up engineering audit
+- [PRODUCT_AUDIT.md](PRODUCT_AUDIT.md) — Implemented vs tested vs mocked vs credential-gated summary & QA findings
+- [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) — Measured M1 timing, RAM RSS, HDR/SDR & sample render benchmarks
+- [CAMPAIGN_INTEGRATIONS.md](CAMPAIGN_INTEGRATIONS.md) — Marketplace integration matrix & compliance boundaries
 
 ---
 
@@ -151,3 +157,21 @@ ClipFlow AI strictly refuses to implement or automate:
 - Authentication bypass, CAPTCHA solving, or scraping protected portals
 - View bots, engagement inflation, account farms, or location spoofing
 - Fabricated transcript quotes or simulated uploads/earnings
+
+## Local verification on the M1
+
+From the repository root, install the Apple and development extras as described above, then run:
+
+```sh
+(cd frontend && npm ci && npm run build)
+.venv/bin/python -m pytest -q
+./scripts/start.sh
+```
+
+Open http://127.0.0.1:8742. Use one server per data directory. To exercise the local workflow without touching your library, supply a downloaded MLX Whisper model directory and a new output directory:
+
+```sh
+.venv/bin/python scripts/verify_local.py --model /path/to/mlx-whisper-model --output /tmp/clipflow-verification
+```
+
+The verifier uses macOS speech synthesis, generated videos, local highlight selection, SQLite and manual ZIP export. Pass `--face-model /path/to/face_landmarker.task` to reuse downloaded MediaPipe weights. The JSON results, rendered clips and export bundles are retained under the output directory.

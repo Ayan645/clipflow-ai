@@ -4,9 +4,17 @@ export interface Campaign {
   title: string;
   brand_name: string;
   source_type: string;
+  marketplace_name?: string;
   campaign_url: string | null;
+  data_attribution?: string | null;
+  data_attribution_url?: string | null;
   platform: string;
+  content_category?: string;
+  automation_fit?: string;
+  advertised_cpm_usd?: number;
   cpm_usd: number;
+  net_cpm_usd?: number;
+  fixed_pay_usd?: number;
   total_budget_usd: number;
   remaining_budget_usd: number;
   payout_cap_usd: number | null;
@@ -14,8 +22,16 @@ export interface Campaign {
   min_views_for_payout: number;
   platform_fee_pct: number;
   eligibility_requirements: string;
+  social_account_requirements?: string;
+  approved_source_urls?: string[];
+  payout_approval_requirements?: string;
   allowed_countries: string[];
   restricted_countries: string[];
+  creator_allowed_countries?: string[];
+  creator_restricted_countries?: string[];
+  audience_allowed_countries?: string[];
+  audience_restricted_countries?: string[];
+  unverified_fields?: string[];
   min_clip_duration_sec: number;
   max_clip_duration_sec: number;
   aspect_ratio: string;
@@ -31,16 +47,27 @@ export interface Campaign {
   editing_rules: string;
   estimated_avg_views_per_clip: number;
   estimated_minutes_per_clip: number;
+  approval_probability?: number;
+  production_difficulty?: string;
+  budget_health?: string;
+  submission_deadline?: string | null;
   expires_at: string | null;
+  last_verified_at?: string | null;
   status: string;
   effective_status: string;
   eligible_for_user: boolean;
+  creator_geo_restricted?: boolean;
+  audience_geo_restricted?: boolean;
   geo_restricted: boolean;
   is_expired: boolean;
   is_depleted: boolean;
   flags: string[];
   expected_net_per_clip_usd: number;
   est_revenue_per_hour_usd: number;
+  risk_adjusted_net_per_clip_usd?: number;
+  risk_adjusted_rev_per_hour_usd?: number;
+  recommendation_reason?: string;
+  action_items?: string[];
 }
 
 export interface SourceMedia {
@@ -59,6 +86,8 @@ export interface SourceMedia {
   video_codec: string;
   audio_codec: string;
   has_audio: boolean;
+  is_hdr?: boolean;
+  language_hint?: string | null;
   ownership_type: string;
   rights_holder: string;
   license_reference: string;
@@ -98,24 +127,48 @@ export interface MomentCandidate {
   category: string;
   hook_line: string;
   suggested_title: string;
+  suggested_description?: string;
   why_it_works: string;
   verbatim_transcript: string;
   standalone_score: number;
   retention_score: number;
   campaign_relevance_score: number;
   composite_score: number;
+  score_is_estimate?: boolean;
+  score_note?: string;
   analysis_method: string;
   grounding_verified: boolean;
   scene_boundaries: number[];
   status: string;
 }
 
+export interface EffectsProfile {
+  film_grain_style: string;
+  film_grain_intensity: number;
+  halation_intensity: number;
+  bloom_intensity: number;
+  light_leak_intensity: number;
+  film_burn_intensity: number;
+  vignette_intensity: number;
+  gate_weave_intensity: number;
+  chromatic_aberration_intensity: number;
+  exposure_ramp_intensity: number;
+  motion_blur_intensity: number;
+  fade_transition_sec: number;
+  color_grade_preset: string;
+  color_lut_path?: string | null;
+  preserve_original_edit: boolean;
+}
+
 export interface EditingTemplate {
   id: number;
   name: string;
   description: string;
+  preset_category?: string;
   framing_mode: string;
   smoothing_alpha: number;
+  punch_in_zoom?: boolean;
+  split_screen_enabled?: boolean;
   remove_silence: boolean;
   min_silence_ms: number;
   silence_threshold_db: number;
@@ -127,6 +180,16 @@ export interface EditingTemplate {
   subtitle_highlight_color: string;
   subtitle_position_y_pct: number;
   max_words_per_line: number;
+  font_family?: string;
+  secondary_font_family?: string;
+  font_weight?: number;
+  letter_spacing?: number;
+  line_spacing?: number;
+  subtitle_animation?: string;
+  caption_auto_contrast?: boolean;
+  effects?: EffectsProfile;
+  hook_style_default?: string;
+  hook_duration_default_sec?: number;
   show_disclosure_overlay: boolean;
   disclosure_position: string;
   brand_badge_text: string | null;
@@ -156,10 +219,23 @@ export interface ClipItem {
   remove_silence: boolean;
   disclosure_text_override: string | null;
   captions_override: WordToken[] | null;
+  hook_text?: string | null;
+  hook_style?: string;
+  hook_duration_sec?: number;
+  style_overrides?: Record<string, any> | null;
   creator_minutes_spent: number;
+  platform_target?: string;
+  compliance_attestations?: Record<string, boolean>;
   render_status: string;
+  render_quality?: string;
+  processing_time_sec?: number;
+  social_account_label?: string;
+  rejection_reason?: string | null;
   output_video_path: string | null;
   thumbnail_path: string | null;
+  broll_path?: string | null;
+  broll_start_sec?: number | null;
+  broll_end_sec?: number | null;
   rendered_duration_sec: number | null;
   rendered_width: number | null;
   rendered_height: number | null;
@@ -206,6 +282,7 @@ export interface CampaignSubmission {
   status: string;
   external_submission_id: string | null;
   submission_notes: string;
+  rejection_reason?: string | null;
   submitted_at: string | null;
 }
 
@@ -228,10 +305,17 @@ export interface BackgroundJob {
 export interface SystemStatus {
   settings: {
     user_country: string;
+    creator_country?: string;
+    audience_country?: string;
     hardware_profile: string;
     whisper_model: string;
     fallback_whisper_model: string;
+    transcription_language?: string;
+    allow_paid_gemini?: boolean;
     gemini_model: string;
+    daily_api_spend_limit_usd?: number;
+    max_gemini_calls_per_source?: number;
+    today_api_spend_usd?: number;
     max_concurrent_jobs: number;
     cache_max_gb: number;
   };
@@ -242,6 +326,8 @@ export interface SystemStatus {
     total_ram_gb: number;
     has_videotoolbox: boolean;
     has_nvenc: boolean;
+    verified_encoders?: string[];
+    encoder_probe_errors?: Record<string, string>;
     has_mlx_whisper: boolean;
     has_faster_whisper: boolean;
     has_mediapipe: boolean;

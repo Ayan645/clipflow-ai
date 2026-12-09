@@ -1,0 +1,357 @@
+"""Content-aware Editing Director and campaign rule arbitration.
+
+Selects coherent subtitle typography, cinematic effects, framing mode,
+and opening hook styling based on content category, speech delivery, audio
+reactions, scene pacing, source visual characteristics (preserving already
+edited promotional footage), and mandatory campaign restrictions.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+
+from clipflow.core.effects import EffectsConfig, build_default_effects_for_style
+from clipflow.db.models import Campaign, EditingTemplate, MomentCandidate
+
+
+HIGH_AUTOMATION_CATEGORIES = {
+    "podcast",
+    "streamer_vod",
+    "interview",
+    "gaming",
+    "youtube_longform",
+    "storytelling",
+}
+
+
+def infer_content_category(
+    title: str = "",
+    brand_name: str = "",
+    rules: str = "",
+    explicit: str | None = None,
+) -> str:
+    """Infer primary long-form clipping specialty category from metadata."""
+    val = (explicit or "").strip().lower()
+    if val in HIGH_AUTOMATION_CATEGORIES:
+        return val
+    blob = f"{title} {brand_name} {rules}".lower()
+    if any(k in blob for k in ("gaming", "valorant", "bgmi", "fortnite", "minecraft", "gta", "esports", "gameplay", "clutch")):
+        return "gaming"
+    if any(k in blob for k in ("twitch", "kick", "stream", "vod", "livestream", "streamer", "reaction")):
+        return "streamer_vod"
+    if any(k in blob for k in ("interview", "q&a", "firechat", "roundtable")):
+        return "interview"
+    if any(k in blob for k in ("podcast", "joe rogan", "trs", "talk show", "host", "guest")):
+        return "podcast"
+    if any(k in blob for k in ("story", "documentary", "cinema", "emotional", "film", "essay")):
+        return "storytelling"
+    if any(k in blob for k in ("youtube", "creator", "vlog", "deep dive", "long-form", "longform")):
+        return "youtube_longform"
+    return "general"
+
+
+def detect_already_edited_promo(
+    source_path: Path | None,
+    *,
+    start_sec: float = 0.0,
+    end_sec: float = 10.0,
+    scene_cuts: list[float] | None = None,
+) -> tuple[bool, str]:
+    """Heuristically detect already professionally edited promotional footage.
+
+    Looks for rapid commercial cut cadence alongside glossy letterbox bars or
+    high contrast/vignette grading so we preserve existing composition and audio.
+    """
+    cuts_in_window = [
+        c for c in (scene_cuts or []) if start_sec <= float(c) <= end_sec
+    ]
+    dur = max(1.0, end_sec - start_sec)
+    cuts_per_10s = (len(cuts_in_window) / dur) * 10.0
+    if cuts_per_10s >= 4.2:
+        return True, f"High commercial cut cadence ({cuts_per_10s:.1f} cuts/10s) detected"
+
+    if source_path is None or not source_path.exists():
+        return False, ""
+
+    cap = cv2.VideoCapture(str(source_path))
+    if not cap.isOpened():
+        return False, ""
+    try:
+        cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, (start_sec + min(2.0, dur * 0.3)) * 1000.0))
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            return False, ""
+        h, w = frame.shape[:2]
+        if h < 120 or w < 120:
+            return False, ""
+        # Check crisp cinema letterboxing (pure black top & bottom strips)
+        top_mean = float(np.mean(frame[: max(8, int(h * 0.07)), :, :]))
+        bot_mean = float(np.mean(frame[h - max(8, int(h * 0.07)) :, :, :]))
+        mid_mean = float(np.mean(frame[int(h * 0.25) : int(h * 0.75), :, :]))
+        has_letterbox = top_mean < 8.5 and bot_mean < 8.5 and mid_mean > 32.0
+        if has_letterbox and cuts_per_10s >= 2.0:
+            return True, "Cinema letterbox + multi-cut editorial grading detected"
+        return False, ""
+    finally:
+        cap.release()
+
+
+def build_concise_hook_suggestion(moment: MomentCandidate | None, fallback_title: str = "") -> str:
+    """Create a grounded 3-6 word on-screen hook from verbatim transcript without fabricating quotes."""
+    if moment is None:
+        words = [w for w in re.split(r"\s+", fallback_title.strip()) if w]
+        return " ".join(words[:6])
+    raw = (moment.hook_line or moment.verbatim_transcript or fallback_title or "").strip()
+    # Keep first sentence or clause so on-screen opening hook stays punchy and accurate
+    first_clause = re.split(r"[.!?\n।]+", raw, maxsplit=1)[0].strip(" ,:;-\"'")
+    words = [w for w in first_clause.split() if w]
+    if not words:
+        words = [w for w in raw.split() if w]
+    return " ".join(words[:6])
+
+
+@dataclass
+class DirectorDecision:
+    """Concrete styling & framing plan emitted by the Editing Director."""
+
+    subtitle_style: str
+    framing_mode: str
+    punch_in_zoom: bool
+    effects: EffectsConfig
+    hook_text: str
+    hook_style: str
+    hook_duration_sec: float
+    preserve_original_edit: bool
+    allow_broll: bool
+    overlay_allowed: bool
+    director_notes: list[str]
+    campaign_overrides: list[str]
+
+
+class EditingDirector:
+    """Chooses editorial direction and strictly enforces campaign compliance boundaries."""
+
+    def apply_campaign_guardrails(
+        self,
+        campaign: Campaign | None,
+        effects: EffectsConfig,
+        *,
+        allow_broll: bool = False,
+        overlay_allowed: bool = True,
+        punch_in_zoom: bool = False,
+    ) -> tuple[EffectsConfig, bool, bool, bool, list[str]]:
+        """Enforce campaign restrictions so aesthetics never violate campaign rules."""
+        overrides: list[str] = []
+        eff = EffectsConfig.from_dict(effects.to_dict())
+        out_broll = allow_broll
+        out_overlay = overlay_allowed
+        out_punch = punch_in_zoom
+
+        if campaign is None:
+            return eff, out_broll, out_overlay, out_punch, overrides
+
+        rules_blob = f"{campaign.footage_rules or ''} {campaign.editing_rules or ''}".lower()
+
+        if any(
+            phrase in rules_blob
+            for phrase in ("no outside footage", "no external footage", "no b-roll", "no broll", "no stock footage")
+        ):
+            if out_broll:
+                out_broll = False
+                overrides.append("Disabled B-roll (prohibited by campaign footage rules)")
+
+        if not bool(campaign.overlay_logo_allowed):
+            if out_overlay:
+                out_overlay = False
+                overrides.append("Disabled overlay/logo badges (overlay_logo_allowed=False)")
+
+        if any(
+            phrase in rules_blob
+            for phrase in (
+                "no effects",
+                "no visual effects",
+                "no filters",
+                "no color grading",
+                "preserve original",
+                "minimal edits only",
+                "unmodified",
+                "no overlays",
+            )
+        ):
+            eff = eff.zeroed(preserve=True)
+            out_punch = False
+            out_broll = False
+            overrides.append("Preserved clean footage: disabled grading/grain/burns/zooms per campaign editing rules")
+        else:
+            if any(k in rules_blob for k in ("no film burn", "no flashing", "no light leak", "no grain")):
+                eff.film_burn_intensity = 0.0
+                eff.light_leak_intensity = 0.0
+                eff.film_grain_intensity = 0.0
+                eff.film_grain_style = "none"
+                overrides.append("Disabled burns/light leaks/grain per campaign rule")
+            if any(k in rules_blob for k in ("no lut", "no color change", "original color")):
+                eff.color_grade_preset = "none"
+                eff.color_lut_path = None
+                overrides.append("Disabled color LUT/grading per campaign rule")
+
+        return eff, out_broll, out_overlay, out_punch, overrides
+
+    def direct_clip(
+        self,
+        *,
+        campaign: Campaign | None,
+        moment: MomentCandidate | None,
+        template: EditingTemplate | None = None,
+        source_path: Path | None = None,
+        energy_bins: list[float] | None = None,
+        fallback_title: str = "",
+    ) -> DirectorDecision:
+        """Pick context-aware look & pacing while keeping campaign rules supreme."""
+        notes: list[str] = []
+        cat = infer_content_category(
+            campaign.title if campaign else "",
+            campaign.brand_name if campaign else "",
+            f"{campaign.footage_rules if campaign else ''} {campaign.editing_rules if campaign else ''}",
+            getattr(campaign, "content_category", None) if campaign else None,
+        )
+        m_cat = (moment.category if moment else "").lower()
+        transcript = (moment.verbatim_transcript if moment else "") or ""
+        dur = float(moment.duration_sec if moment else 30.0)
+        wps = len(transcript.split()) / max(1.0, dur)
+
+        scene_cuts: list[float] = []
+        if moment and moment.scene_boundaries_json:
+            try:
+                scene_cuts = [float(x) for x in json.loads(moment.scene_boundaries_json)]
+            except Exception:
+                scene_cuts = []
+
+        start_s = float(moment.start_sec) if moment else 0.0
+        end_s = float(moment.end_sec) if moment else min(12.0, dur)
+        is_promo, promo_reason = detect_already_edited_promo(
+            source_path, start_sec=start_s, end_sec=end_s, scene_cuts=scene_cuts
+        )
+
+        # Compute vocal excitement / reaction spike ratio
+        crest_ratio = 1.0
+        if energy_bins and moment is not None:
+            b0 = max(0, int(start_s / 0.5))
+            b1 = min(len(energy_bins), max(b0 + 1, int(end_s / 0.5)))
+            sl = [float(x) for x in energy_bins[b0:b1]]
+            if sl:
+                med = float(np.median(sl)) or 0.05
+                crest_ratio = max(sl) / max(0.05, med)
+
+        # Select signature aesthetic matching content intent
+        if is_promo:
+            style = "minimalist"
+            framing = "single_speaker"
+            punch = False
+            hook_style = "none"
+            hook_dur = 0.0
+            effects = EffectsConfig(preserve_original_edit=True)
+            notes.append(f"Preservation mode active: {promo_reason}")
+        elif m_cat == "gaming" or cat == "gaming":
+            style = "gaming"
+            framing = "gaming_facecam_top"
+            punch = crest_ratio >= 1.9
+            hook_style = "animated_headline"
+            hook_dur = 2.4
+            effects = build_default_effects_for_style("gaming")
+            notes.append("Gaming layout: HUD-safe captions + facecam/gameplay framing")
+        elif m_cat == "streamer_reaction" or cat == "streamer_vod" or crest_ratio >= 2.2:
+            style = "streamer_reaction"
+            framing = "single_speaker"
+            punch = True
+            hook_style = "animated_headline"
+            hook_dur = 2.2
+            effects = build_default_effects_for_style("streamer_reaction")
+            notes.append(f"Reaction-driven streamer pacing (crest={crest_ratio:.1f}x, wps={wps:.1f})")
+        elif m_cat in {"emotional", "story"} or cat == "storytelling":
+            if "luxury" in (campaign.title.lower() if campaign else ""):
+                style = "luxury_editorial"
+            elif m_cat == "emotional":
+                style = "emotional_storytelling"
+            else:
+                style = "cinematic_editorial"
+            framing = "single_speaker"
+            punch = wps >= 2.8
+            hook_style = "title_card" if m_cat == "story" else "animated_headline"
+            hook_dur = 2.8
+            effects = build_default_effects_for_style(style)
+            notes.append(f"Storytelling/emotional direction ({style}) with restrained film texture")
+        elif cat == "interview" and "split" in ((template.framing_mode if template else "") + (campaign.title if campaign else "")).lower():
+            style = "modern_podcast"
+            framing = "split_screen"
+            punch = False
+            hook_style = "animated_headline"
+            hook_dur = 2.5
+            effects = build_default_effects_for_style("modern_podcast")
+            notes.append("Interview split framing with clean podcast hierarchy")
+        elif cat in {"podcast", "interview", "youtube_longform"}:
+            # Business/executive tone vs crisp conversational podcast
+            title_blob = (campaign.title if campaign else "").lower()
+            if any(w in title_blob for w in ("business", "founder", "finance", "saas", "b2b")):
+                style = "modern_podcast"
+                effects = EffectsConfig(color_grade_preset="clean_commercial")
+                punch = False
+                notes.append("Business podcast aesthetic: clean sans typography, zero clutter")
+            elif any(w in title_blob for w in ("doc", "journal", "case study", "history")):
+                style = "documentary"
+                effects = build_default_effects_for_style("documentary")
+                punch = False
+                notes.append("Documentary restraint: subtle grain, balanced pacing")
+            else:
+                style = "modern_podcast"
+                effects = build_default_effects_for_style("modern_podcast")
+                punch = wps >= 2.7
+                notes.append("Modern Podcast direction: high readability + natural emphasis")
+            framing = template.framing_mode if (template and template.framing_mode) else "single_speaker"
+            hook_style = "animated_headline"
+            hook_dur = 2.5
+        else:
+            style = template.subtitle_style if (template and template.subtitle_style) else "modern_podcast"
+            framing = template.framing_mode if (template and template.framing_mode) else "single_speaker"
+            punch = bool(template.punch_in_zoom) if template else False
+            effects = (
+                EffectsConfig.from_dict(json.loads(template.effects_json or "{}"))
+                if (template and getattr(template, "effects_json", None))
+                else build_default_effects_for_style(style)
+            )
+            hook_style = getattr(template, "hook_style_default", "animated_headline") if template else "animated_headline"
+            hook_dur = float(getattr(template, "hook_duration_default_sec", 2.5) if template else 2.5)
+            notes.append(f"Applied template baseline ({style})")
+
+        allow_broll = bool(getattr(template, "broll_enabled", False))
+        overlay_allowed = bool(campaign.overlay_logo_allowed) if campaign else True
+
+        eff_final, allow_broll, overlay_allowed, punch, overrides = self.apply_campaign_guardrails(
+            campaign,
+            effects,
+            allow_broll=allow_broll,
+            overlay_allowed=overlay_allowed,
+            punch_in_zoom=punch,
+        )
+
+        hook_text = "" if hook_style == "none" else build_concise_hook_suggestion(moment, fallback_title)
+        return DirectorDecision(
+            subtitle_style=style,
+            framing_mode=framing,
+            punch_in_zoom=punch,
+            effects=eff_final,
+            hook_text=hook_text,
+            hook_style=hook_style,
+            hook_duration_sec=hook_dur if hook_text else 0.0,
+            preserve_original_edit=eff_final.preserve_original_edit,
+            allow_broll=allow_broll,
+            overlay_allowed=overlay_allowed,
+            director_notes=notes,
+            campaign_overrides=overrides,
+        )

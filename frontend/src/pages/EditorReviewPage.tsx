@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
+import { EMPTY_EFFECTS, StyleDraftState, StyleStudioPanel } from "../components/StyleStudioPanel";
 import { Campaign, ClipItem, EditingTemplate, SourceMedia, WordToken } from "../types";
 
 interface EditorReviewPageProps {
@@ -48,11 +49,44 @@ export function EditorReviewPage({
   const [disclosureText, setDisclosureText] = useState("");
   const [templateId, setTemplateId] = useState("");
   const [campaignId, setCampaignId] = useState("");
+  const [platformTarget, setPlatformTarget] = useState("universal_vertical");
+  const [attestations, setAttestations] = useState<Record<string, boolean>>({});
+  const [brollPath, setBrollPath] = useState("");
+  const [brollStart, setBrollStart] = useState("2");
+  const [brollEnd, setBrollEnd] = useState("5");
   const [creatorMinutes, setCreatorMinutes] = useState("10");
   const [words, setWords] = useState<WordToken[]>([]);
   const [reviewNotes, setReviewNotes] = useState("");
   const [approvedBy, setApprovedBy] = useState("creator");
+  const [socialAccountLabel, setSocialAccountLabel] = useState("primary_account");
+  const [checkedClipIds, setCheckedClipIds] = useState<number[]>([]);
+  const [batchPresetId, setBatchPresetId] = useState<string>("");
   const [exportRes, setExportRes] = useState<any>(null);
+  const [liveFrameUrl, setLiveFrameUrl] = useState<string | null>(null);
+  const [previewMode, setPreviewMode] = useState<"video" | "live_frame">("live_frame");
+  const [styleDraft, setStyleDraft] = useState<StyleDraftState>({
+    templateId: "",
+    subtitleStyle: "modern_podcast",
+    fontFamily: "Inter",
+    secondaryFontFamily: "Playfair Display",
+    fontWeight: 600,
+    letterSpacing: 0,
+    lineSpacing: 1.22,
+    subtitleAnimation: "fade_rise",
+    primaryColor: "#F8FAFC",
+    highlightColor: "#D4F44B",
+    positionYPct: 0.74,
+    hookText: "",
+    hookStyle: "animated_headline",
+    hookDurationSec: 2.5,
+    effects: { ...EMPTY_EFFECTS },
+  });
+
+  useEffect(() => {
+    if (!batchPresetId && templates[0]) {
+      setBatchPresetId(String(templates[0].id));
+    }
+  }, [templates, batchPresetId]);
 
   useEffect(() => {
     if (!selectedClipId && clips[0]) {
@@ -84,13 +118,43 @@ export function EditorReviewPage({
         setDisclosureText(c.disclosure_text_override || "");
         setTemplateId(c.template_id ? String(c.template_id) : "");
         setCampaignId(c.campaign_id ? String(c.campaign_id) : "");
+        setPlatformTarget(c.platform_target || "universal_vertical");
+        setAttestations(c.compliance_attestations || {});
+        setBrollPath(c.broll_path || "");
+        setBrollStart(c.broll_start_sec != null ? String(c.broll_start_sec) : "2");
+        setBrollEnd(c.broll_end_sec != null ? String(c.broll_end_sec) : "5");
         setCreatorMinutes(String(c.creator_minutes_spent || 10));
+        setSocialAccountLabel(c.social_account_label || "primary_account");
         setWords(c.captions_override || []);
         setReviewNotes(c.review_notes || "");
+        const matchedTpl = templates.find((t) => t.id === c.template_id) || templates.find((t) => t.is_default) || templates[0];
+        const ov = (c.style_overrides || {}) as Record<string, any>;
+        setStyleDraft({
+          templateId: c.template_id ? String(c.template_id) : (matchedTpl ? String(matchedTpl.id) : ""),
+          subtitleStyle: String(ov.subtitle_style || matchedTpl?.subtitle_style || "modern_podcast"),
+          fontFamily: String(ov.font_family || matchedTpl?.font_family || "Inter"),
+          secondaryFontFamily: String(ov.secondary_font_family || matchedTpl?.secondary_font_family || "Playfair Display"),
+          fontWeight: Number(ov.font_weight || matchedTpl?.font_weight || 600),
+          letterSpacing: Number(ov.letter_spacing ?? matchedTpl?.letter_spacing ?? 0),
+          lineSpacing: Number(ov.line_spacing ?? matchedTpl?.line_spacing ?? 1.22),
+          subtitleAnimation: String(ov.subtitle_animation || matchedTpl?.subtitle_animation || "fade_rise"),
+          primaryColor: String(ov.subtitle_primary_color || matchedTpl?.subtitle_primary_color || "#F8FAFC"),
+          highlightColor: String(ov.subtitle_highlight_color || matchedTpl?.subtitle_highlight_color || "#D4F44B"),
+          positionYPct: Number(ov.subtitle_position_y_pct ?? matchedTpl?.subtitle_position_y_pct ?? 0.74),
+          hookText: c.hook_text || "",
+          hookStyle: c.hook_style || matchedTpl?.hook_style_default || "animated_headline",
+          hookDurationSec: c.hook_duration_sec ?? matchedTpl?.hook_duration_default_sec ?? 2.5,
+          effects: {
+            ...EMPTY_EFFECTS,
+            ...(matchedTpl?.effects || {}),
+            ...(ov.effects || {}),
+          },
+        });
+        setPreviewMode(c.render_status === "rendered" ? "video" : "live_frame");
       })
       .catch((err) => setError(err.message));
     return () => { current = false; };
-  }, [selectedClipId, selectedVersion]);
+  }, [selectedClipId, selectedVersion, templates]);
 
   async function handleQuickCreate(e: React.FormEvent) {
     e.preventDefault();
@@ -117,7 +181,7 @@ export function EditorReviewPage({
     }
   }
 
-  async function handleSaveEdits(andRerender = false) {
+  async function handleSaveEdits(andRerender = false, quality: "draft" | "final" = "final") {
     if (!detail) return;
     setError(null);
     setInfo(null);
@@ -131,7 +195,28 @@ export function EditorReviewPage({
           .map((s) => s.trim())
           .filter(Boolean),
         campaign_id: campaignId ? Number(campaignId) : null,
-        template_id: templateId ? Number(templateId) : null,
+        template_id: styleDraft.templateId ? Number(styleDraft.templateId) : (templateId ? Number(templateId) : null),
+        platform_target: platformTarget,
+        hook_text: styleDraft.hookText.trim() || null,
+        hook_style: styleDraft.hookStyle,
+        hook_duration_sec: styleDraft.hookDurationSec,
+        style_overrides: {
+          subtitle_style: styleDraft.subtitleStyle,
+          font_family: styleDraft.fontFamily,
+          secondary_font_family: styleDraft.secondaryFontFamily,
+          font_weight: styleDraft.fontWeight,
+          letter_spacing: styleDraft.letterSpacing,
+          line_spacing: styleDraft.lineSpacing,
+          subtitle_animation: styleDraft.subtitleAnimation,
+          subtitle_primary_color: styleDraft.primaryColor,
+          subtitle_highlight_color: styleDraft.highlightColor,
+          subtitle_position_y_pct: styleDraft.positionYPct,
+          effects: styleDraft.effects,
+        },
+        broll_path: brollPath.trim() || null,
+        broll_start_sec: brollPath.trim() ? Number(brollStart) : null,
+        broll_end_sec: brollPath.trim() ? Number(brollEnd) : null,
+        compliance_attestations: attestations,
         trim_start_sec: Number(trimStart),
         trim_end_sec: Number(trimEnd),
         crop_mode: cropMode,
@@ -140,11 +225,12 @@ export function EditorReviewPage({
         disclosure_text_override: disclosureText.trim() || null,
         captions_override: words.length > 0 ? words : null,
         creator_minutes_spent: Number(creatorMinutes),
+        social_account_label: socialAccountLabel.trim() || "primary_account",
         review_notes: reviewNotes,
       });
       if (andRerender) {
-        const r = await api.renderClip(detail.id);
-        setInfo(`Saved edits & queued re-render (Job #${r.job_id}).`);
+        const r = await api.renderClip(detail.id, quality);
+        setInfo(`Saved edits & queued ${quality.toUpperCase()} render (Job #${r.job_id}).`);
       } else {
         setInfo("Saved clip edits.");
       }
@@ -173,7 +259,11 @@ export function EditorReviewPage({
     setError(null);
     setBusy(true);
     try {
-      await api.approveClip(detail.id, { approved_by: approvedBy, review_notes: reviewNotes });
+      await api.approveClip(detail.id, {
+        approved_by: approvedBy,
+        review_notes: reviewNotes,
+        attestations,
+      });
       setInfo(`Clip #${detail.id} explicitly approved for distribution.`);
       await onRefresh();
     } catch (err: any) {
@@ -194,6 +284,68 @@ export function EditorReviewPage({
       setError(err.message);
     }
   }
+
+  async function handleBatchAction(
+    action: "render_final" | "validate" | "approve" | "reject" | "prepare_submissions" | "apply_template"
+  ) {
+    if (checkedClipIds.length === 0) return;
+    setError(null);
+    setInfo(null);
+    setBusy(true);
+    try {
+      const res = await api.batchClipAction({
+        clip_ids: checkedClipIds,
+        action,
+        template_id: action === "apply_template" && batchPresetId ? Number(batchPresetId) : undefined,
+        approved_by: approvedBy,
+        review_notes: reviewNotes,
+        attestations,
+      });
+      setInfo(`Batch "${action}": ${res.succeeded}/${res.requested} succeeded` + (res.failed ? `, ${res.failed} flagged/failed.` : "."));
+      await onRefresh();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Review Inbox keyboard shortcuts (J/K next-prev, V validate, R render final, A approve, X reject)
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+      if (tag && ["input", "textarea", "select", "button"].includes(tag)) return;
+      if (clips.length === 0) return;
+      const curIdx = clips.findIndex((c) => c.id === selectedClipId);
+      if (e.key === "j" || e.key === "ArrowDown") {
+        e.preventDefault();
+        const next = clips[(curIdx + 1 + clips.length) % clips.length];
+        onSelectClip(next.id);
+      } else if (e.key === "k" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const prev = clips[(curIdx - 1 + clips.length) % clips.length];
+        onSelectClip(prev.id);
+      } else if (e.key === "v" && detail) {
+        e.preventDefault();
+        handleValidate();
+      } else if (e.key === "r" && detail) {
+        e.preventDefault();
+        handleSaveEdits(true, "final");
+      } else if (e.key === "a" && detail) {
+        e.preventDefault();
+        handleApprove();
+      } else if (e.key === "x" && detail) {
+        e.preventDefault();
+        handleReject();
+      } else if (e.key === " " && videoRef.current) {
+        e.preventDefault();
+        if (videoRef.current.paused) videoRef.current.play().catch(() => {});
+        else videoRef.current.pause();
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  });
 
   async function handleExport() {
     if (!detail) return;
@@ -282,17 +434,81 @@ export function EditorReviewPage({
           </form>
 
           <div className="card">
-            <div className="card-title">Clips ({clips.length})</div>
+            <div className="card-title">
+              <span>Review Inbox ({clips.length})</span>
+              {clips.length > 0 && (
+                <button
+                  className="btn btn-sm"
+                  onClick={() =>
+                    setCheckedClipIds(
+                      checkedClipIds.length === clips.length ? [] : clips.map((c) => c.id)
+                    )
+                  }
+                >
+                  {checkedClipIds.length === clips.length ? "Clear" : "Select All"}
+                </button>
+              )}
+            </div>
+            <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 8 }}>
+              Shortcuts: J/K navigate • Space play/pause • V validate • R render 1080p • A approve • X reject
+            </div>
+            {checkedClipIds.length > 0 && (
+              <div style={{ marginBottom: 10, display: "flex", flexDirection: "column", gap: 6 }}>
+                <div className="row-flex" style={{ gap: 6, flexWrap: "wrap" }}>
+                  <button className="btn btn-sm" disabled={busy} onClick={() => handleBatchAction("render_final")}>
+                    Render Final ({checkedClipIds.length})
+                  </button>
+                  <button className="btn btn-sm" disabled={busy} onClick={() => handleBatchAction("validate")}>
+                    Validate
+                  </button>
+                  <button className="btn btn-sm btn-success" disabled={busy} onClick={() => handleBatchAction("approve")}>
+                    Approve
+                  </button>
+                  <button className="btn btn-sm btn-primary" disabled={busy} onClick={() => handleBatchAction("prepare_submissions")}>
+                    Prepare ZIP/Submit
+                  </button>
+                </div>
+                <div className="row-flex" style={{ gap: 6 }}>
+                  <select
+                    value={batchPresetId}
+                    onChange={(e) => setBatchPresetId(e.target.value)}
+                    style={{
+                      flex: 1,
+                      background: "#0d131f",
+                      border: "1px solid var(--border)",
+                      color: "var(--text)",
+                      padding: "4px 6px",
+                      borderRadius: 6,
+                      fontSize: 12,
+                    }}
+                  >
+                    {templates.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        Preset: {t.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    className="btn btn-sm"
+                    disabled={busy || !batchPresetId}
+                    onClick={() => handleBatchAction("apply_template")}
+                  >
+                    Apply to Selected
+                  </button>
+                </div>
+              </div>
+            )}
             {clips.length === 0 ? (
               <p style={{ color: "var(--muted)", margin: 0 }}>No clips yet.</p>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 {clips.map((c) => (
-                  <button
+                  <div
                     key={c.id}
-                    onClick={() => onSelectClip(c.id)}
                     style={{
-                      textAlign: "left",
+                      display: "flex",
+                      alignItems: "flex-start",
+                      gap: 8,
                       padding: 10,
                       borderRadius: 8,
                       border:
@@ -300,38 +516,62 @@ export function EditorReviewPage({
                           ? "1px solid var(--accent)"
                           : "1px solid var(--border)",
                       background: c.id === selectedClipId ? "rgba(56,189,248,0.1)" : "#0d131f",
-                      color: "var(--text)",
-                      cursor: "pointer",
                     }}
                   >
-                    <div style={{ fontWeight: 600 }}>
-                      #{c.id} {c.title}
-                    </div>
-                    <div className="row-flex" style={{ marginTop: 5 }}>
-                      <span
-                        className={`badge ${
-                          c.render_status === "rendered"
-                            ? "badge-green"
-                            : c.render_status === "failed"
-                            ? "badge-red"
-                            : "badge-blue"
-                        }`}
-                      >
-                        {c.render_status}
-                      </span>
-                      <span
-                        className={`badge ${
-                          c.review_status === "approved"
-                            ? "badge-green"
-                            : c.review_status === "rejected"
-                            ? "badge-red"
-                            : "badge-amber"
-                        }`}
-                      >
-                        {c.review_status}
-                      </span>
-                    </div>
-                  </button>
+                    <input
+                      type="checkbox"
+                      aria-label={`Select clip ${c.id}`}
+                      checked={checkedClipIds.includes(c.id)}
+                      onChange={(e) =>
+                        setCheckedClipIds(
+                          e.target.checked
+                            ? [...checkedClipIds, c.id]
+                            : checkedClipIds.filter((id) => id !== c.id)
+                        )
+                      }
+                      style={{ marginTop: 4 }}
+                    />
+                    <button
+                      onClick={() => onSelectClip(c.id)}
+                      style={{
+                        flex: 1,
+                        textAlign: "left",
+                        background: "transparent",
+                        border: "none",
+                        padding: 0,
+                        color: "var(--text)",
+                        cursor: "pointer",
+                      }}
+                    >
+                      <div style={{ fontWeight: 600 }}>
+                        #{c.id} {c.title}
+                      </div>
+                      <div className="row-flex" style={{ marginTop: 5 }}>
+                        <span
+                          className={`badge ${
+                            c.render_status === "rendered"
+                              ? "badge-green"
+                              : c.render_status === "failed"
+                              ? "badge-red"
+                              : "badge-blue"
+                          }`}
+                        >
+                          {c.render_status} ({c.render_quality || "final"})
+                        </span>
+                        <span
+                          className={`badge ${
+                            c.review_status === "approved"
+                              ? "badge-green"
+                              : c.review_status === "rejected"
+                              ? "badge-red"
+                              : "badge-amber"
+                          }`}
+                        >
+                          {c.review_status}
+                        </span>
+                      </div>
+                    </button>
+                  </div>
                 ))}
               </div>
             )}
@@ -367,7 +607,24 @@ export function EditorReviewPage({
 
                 <div className="grid-2" style={{ alignItems: "start" }}>
                   <div>
-                    {detail.render_status === "rendered" ? (
+                    <div className="row-flex" style={{ marginBottom: 8 }}>
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${previewMode === "live_frame" ? "btn-primary" : ""}`}
+                        onClick={() => setPreviewMode("live_frame")}
+                      >
+                        Instant Studio Frame
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${previewMode === "video" ? "btn-primary" : ""}`}
+                        disabled={detail.render_status !== "rendered"}
+                        onClick={() => setPreviewMode("video")}
+                      >
+                        Rendered MP4
+                      </button>
+                    </div>
+                    {previewMode === "video" && detail.render_status === "rendered" ? (
                       <div className="video-vertical-frame">
                         <video
                           ref={videoRef}
@@ -376,6 +633,10 @@ export function EditorReviewPage({
                           src={`/api/clips/${detail.id}/video?t=${encodeURIComponent(detail.updated_at)}`}
                           onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
                         />
+                      </div>
+                    ) : liveFrameUrl ? (
+                      <div className="video-vertical-frame">
+                        <img src={liveFrameUrl} alt={`Live studio preview for Clip #${detail.id}`} />
                       </div>
                     ) : (
                       <div
@@ -389,7 +650,7 @@ export function EditorReviewPage({
                           textAlign: "center",
                         }}
                       >
-                        Render status: {detail.render_status}. Click "Save &amp; Re-render" to build 1080×1920 MP4.
+                        Render status: {detail.render_status}. Click "Refresh Instant Frame" or render MP4.
                       </div>
                     )}
                   </div>
@@ -419,7 +680,10 @@ export function EditorReviewPage({
                       <div className="field">
                         <label>Crop Tracking Mode</label>
                         <select value={cropMode} onChange={(e) => setCropMode(e.target.value)}>
+                          <option value="auto_layout">Auto Layout (Active / Split / Gaming)</option>
                           <option value="auto_active_speaker">Auto Active Speaker (MediaPipe)</option>
+                          <option value="gaming_facecam_top">Gaming Facecam Top + Gameplay</option>
+                          <option value="split_screen">Dual-Speaker Split Screen</option>
                           <option value="center">Center</option>
                           <option value="left">Left Speaker</option>
                           <option value="right">Right Speaker</option>
@@ -431,11 +695,11 @@ export function EditorReviewPage({
                         <input type="number" step="0.05" min="-1" max="1" value={cropBias} onChange={(e) => setCropBias(e.target.value)} />
                       </div>
                       <div className="field">
-                        <label>Template</label>
+                        <label>Preset Template</label>
                         <select value={templateId} onChange={(e) => setTemplateId(e.target.value)}>
                           {templates.map((t) => (
                             <option key={t.id} value={t.id}>
-                              {t.name}
+                              [{t.preset_category || "preset"}] {t.name}
                             </option>
                           ))}
                         </select>
@@ -452,6 +716,15 @@ export function EditorReviewPage({
                         </select>
                       </div>
                       <div className="field">
+                        <label>Safe Zone Target</label>
+                        <select value={platformTarget} onChange={(e) => setPlatformTarget(e.target.value)}>
+                          <option value="universal_vertical">Universal Vertical</option>
+                          <option value="youtube_shorts">YouTube Shorts</option>
+                          <option value="instagram_reels">Instagram Reels</option>
+                          <option value="tiktok">TikTok</option>
+                        </select>
+                      </div>
+                      <div className="field">
                         <label>Disclosure Overlay Text</label>
                         <input value={disclosureText} onChange={(e) => setDisclosureText(e.target.value)} placeholder="Paid Partnership • #ad" />
                       </div>
@@ -459,24 +732,60 @@ export function EditorReviewPage({
                         <label>Creator Minutes Spent</label>
                         <input type="number" step="1" value={creatorMinutes} onChange={(e) => setCreatorMinutes(e.target.value)} />
                       </div>
+                      <div className="field">
+                        <label>Social Account Handle / Label</label>
+                        <input value={socialAccountLabel} onChange={(e) => setSocialAccountLabel(e.target.value)} placeholder="@my_clips_channel" />
+                      </div>
+                      <div className="field">
+                        <label>Licensed B-Roll Local Path (optional)</label>
+                        <input value={brollPath} onChange={(e) => setBrollPath(e.target.value)} placeholder="/path/to/licensed_broll.mp4" />
+                      </div>
+                      <div className="field">
+                        <label>B-Roll Cutaway Window (s)</label>
+                        <div className="row-flex">
+                          <input type="number" step="0.1" min="0" value={brollStart} onChange={(e) => setBrollStart(e.target.value)} />
+                          <input type="number" step="0.1" min="0" value={brollEnd} onChange={(e) => setBrollEnd(e.target.value)} />
+                        </div>
+                      </div>
                     </div>
 
                     <label className="row-flex" style={{ marginBottom: 10 }}>
                       <input type="checkbox" checked={removeSilence} onChange={(e) => setRemoveSilence(e.target.checked)} />
-                      Conservative silence removal
+                      Conservative silence removal • Quality:{" "}
+                      <span className="badge badge-blue">{detail.render_quality || "final"}</span>
                     </label>
 
                     <div className="row-flex">
                       <button className="btn" disabled={busy} onClick={() => handleSaveEdits(false)}>
                         Save Metadata
                       </button>
-                      <button className="btn btn-primary" disabled={busy} onClick={() => handleSaveEdits(true)}>
-                        Save &amp; Re-render MP4
+                      <button className="btn" disabled={busy} onClick={() => handleSaveEdits(true, "draft")}>
+                        Fast Draft (540p)
+                      </button>
+                      <button className="btn btn-primary" disabled={busy} onClick={() => handleSaveEdits(true, "final")}>
+                        Render Final (1080p)
                       </button>
                     </div>
                   </div>
                 </div>
               </div>
+
+              <StyleStudioPanel
+                clip={detail}
+                templates={templates}
+                state={styleDraft}
+                onChange={(next) => {
+                  setStyleDraft(next);
+                  setTemplateId(next.templateId);
+                }}
+                onPreviewReady={(url) => {
+                  setLiveFrameUrl((prev) => {
+                    if (prev) URL.revokeObjectURL(prev);
+                    return url;
+                  });
+                }}
+                onPresetSaved={onRefresh}
+              />
 
               <div className="card">
                 <div className="card-title">
@@ -552,6 +861,25 @@ export function EditorReviewPage({
                     ))}
                   </div>
                 )}
+
+                <div style={{ display: "flex", gap: 14, flexWrap: "wrap", marginBottom: 10, fontSize: 12 }}>
+                  {[
+                    ["music_policy", "Music policy verified"],
+                    ["no_watermarks", "No third-party watermarks"],
+                    ["footage_rules", "Footage rules checked"],
+                    ["editing_rules", "Editing rules checked"],
+                    ["eligibility_requirements", "Eligibility checked"],
+                  ].map(([k, label]) => (
+                    <label key={k} className="row-flex">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(attestations[k])}
+                        onChange={(e) => setAttestations({ ...attestations, [k]: e.target.checked })}
+                      />
+                      {label}
+                    </label>
+                  ))}
+                </div>
 
                 <div className="form-grid">
                   <div className="field">

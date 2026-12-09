@@ -11,7 +11,9 @@ from sqlalchemy import func, select
 from clipflow.core.secrets import SecretStore
 from clipflow.db.database import DatabaseManager
 from clipflow.db.models import (
+    ApiUsageLog,
     Campaign,
+    CampaignSubmission,
     Clip,
     DistributionJob,
     EarningsEntry,
@@ -35,20 +37,12 @@ def compute_payout_breakdown(
     platform_fee_pct: float,
     max_payout_per_clip_usd: float | None,
     payout_cap_usd: float | None,
+    fixed_pay_usd: float = 0.0,
 ) -> dict[str, Any]:
     """Deterministic campaign payout calculation respecting minimums, caps, and fees."""
     ev = max(0, int(eligible_views))
-    if ev < max(0, int(min_views_for_payout)) or cpm_usd <= 0:
-        return {
-            "uncapped_gross_usd": 0.0,
-            "capped_gross_usd": 0.0,
-            "cap_deduction_usd": 0.0,
-            "platform_fee_usd": 0.0,
-            "net_estimated_usd": 0.0,
-            "eligible_for_payout": False,
-        }
-
-    uncapped = (ev / 1000.0) * float(cpm_usd)
+    views_gross = ev / 1000 * max(0.0, cpm_usd) if ev >= min_views_for_payout else 0.0
+    uncapped = max(0.0, fixed_pay_usd) + views_gross
     capped = uncapped
     if max_payout_per_clip_usd is not None:
         capped = min(capped, float(max_payout_per_clip_usd))
@@ -86,6 +80,8 @@ class AnalyticsService:
         comments: int = 0,
         shares: int = 0,
         avg_watch_pct: float = 0.0,
+        avg_watch_duration_sec: float = 0.0,
+        social_account_label: str = "primary_account",
         source_method: str = "manual",
         notes: str = "",
         distribution_job_id: int | None = None,
@@ -101,6 +97,9 @@ class AnalyticsService:
             if not clip:
                 raise KeyError(f"Clip {clip_id} not found.")
             campaign = session.get(Campaign, clip.campaign_id) if clip.campaign_id else None
+            eff_account = (social_account_label or getattr(clip, "social_account_label", None) or "primary_account").strip() or "primary_account"
+            if social_account_label and social_account_label != "primary_account":
+                clip.social_account_label = eff_account
 
             metric = PerformanceMetric(
                 clip_id=clip_id,
@@ -113,6 +112,8 @@ class AnalyticsService:
                 comments=int(comments),
                 shares=int(shares),
                 avg_watch_pct=float(avg_watch_pct),
+                avg_watch_duration_sec=float(avg_watch_duration_sec),
+                social_account_label=eff_account,
                 source_method=source_method,
                 notes=notes,
             )
@@ -136,6 +137,7 @@ class AnalyticsService:
                 calc = compute_payout_breakdown(
                     eligible_views=total_eligible,
                     cpm_usd=campaign.cpm_usd,
+                    fixed_pay_usd=campaign.fixed_pay_usd,
                     min_views_for_payout=campaign.min_views_for_payout,
                     platform_fee_pct=campaign.platform_fee_pct,
                     max_payout_per_clip_usd=campaign.max_payout_per_clip_usd,
@@ -305,7 +307,11 @@ class AnalyticsService:
             templates = {t.id: t for t in session.scalars(select(EditingTemplate)).all()}
             moments = {m.id: m for m in session.scalars(select(MomentCandidate)).all()}
             entries = session.scalars(select(EarningsEntry)).all()
-            metrics = session.scalars(select(PerformanceMetric).order_by(PerformanceMetric.recorded_at.desc()).limit(50)).all()
+            metrics = session.scalars(select(PerformanceMetric).order_by(PerformanceMetric.recorded_at.desc()).limit(100)).all()
+            submissions = session.scalars(select(CampaignSubmission)).all()
+            api_spend_total = float(
+                session.scalar(select(func.coalesce(func.sum(ApiUsageLog.estimated_cost_usd), 0.0))) or 0.0
+            )
 
         total_raw = sum(e.raw_views_snapshot for e in entries)
         total_eligible = sum(e.eligible_views_snapshot for e in entries)
@@ -316,11 +322,33 @@ class AnalyticsService:
         total_cap_deductions = sum(e.cap_deduction_usd for e in entries)
         total_expected = sum(e.expected_usd_at_approval for e in entries)
         total_hours = sum(e.creator_hours_spent for e in entries)
+        total_processing_sec = sum(float(getattr(c, "processing_time_sec", 0.0) or 0.0) for c in clips.values())
 
         tracked_ids = {entry.clip_id for entry in entries}
         total_hours += sum(c.creator_minutes_spent / 60.0 for c in clips.values() if c.id not in tracked_ids)
         realized_total = total_paid
+        net_after_api = round(realized_total - api_spend_total, 4)
         clip_count = len(clips)
+
+        watch_pcts = [float(m.avg_watch_pct) for m in metrics if m.avg_watch_pct > 0]
+        watch_durs = [float(getattr(m, "avg_watch_duration_sec", 0.0) or 0.0) for m in metrics if getattr(m, "avg_watch_duration_sec", 0.0) > 0]
+
+        approved_subs = sum(1 for s in submissions if s.status in {"approved", "paid"})
+        rejected_subs = sum(1 for s in submissions if s.status == "rejected")
+        decided_subs = approved_subs + rejected_subs
+        rej_counts: dict[str, int] = defaultdict(int)
+        for s in submissions:
+            if s.status == "rejected":
+                reason = (getattr(s, "rejection_reason", None) or s.submission_notes or "Unspecified campaign rejection").strip()
+                rej_counts[reason] += 1
+        for c in clips.values():
+            if c.review_status == "rejected":
+                reason = (getattr(c, "rejection_reason", None) or c.review_notes or "Internal QA rejection").strip()
+                rej_counts[reason] += 1
+
+        acct_agg: dict[str, dict[str, Any]] = defaultdict(
+            lambda: {"account_label": "primary_account", "clips": 0, "raw_views": 0, "eligible_views": 0, "paid_usd": 0.0, "estimated_net_usd": 0.0, "hours": 0.0}
+        )
 
         camp_agg: dict[int, dict[str, Any]] = defaultdict(
             lambda: {
@@ -383,6 +411,16 @@ class AnalyticsService:
             cb["net_value_usd"] += paid
             cb["hours"] += e.creator_hours_spent
 
+            acct_name = (getattr(clip, "social_account_label", None) or "primary_account") if clip else "primary_account"
+            ab = acct_agg[acct_name]
+            ab["account_label"] = acct_name
+            ab["clips"] += 1
+            ab["raw_views"] += e.raw_views_snapshot
+            ab["eligible_views"] += e.eligible_views_snapshot
+            ab["paid_usd"] += paid
+            ab["estimated_net_usd"] += e.net_estimated_usd
+            ab["hours"] += e.creator_hours_spent
+
         by_campaign = []
         for b in camp_agg.values():
             realized_c = b["paid_usd"]
@@ -422,6 +460,18 @@ class AnalyticsService:
         ]
         by_category.sort(key=lambda x: x["net_revenue_per_hour_usd"], reverse=True)
 
+        by_account = [
+            {
+                **ab,
+                "paid_usd": round(ab["paid_usd"], 2),
+                "estimated_net_usd": round(ab["estimated_net_usd"], 2),
+                "hours": round(ab["hours"], 2),
+                "net_revenue_per_hour_usd": round(ab["paid_usd"] / max(0.05, ab["hours"]), 2),
+            }
+            for ab in acct_agg.values()
+        ]
+        by_account.sort(key=lambda x: x["net_revenue_per_hour_usd"], reverse=True)
+
         return {
             "totals": {
                 "tracked_clips": len(entries),
@@ -433,11 +483,19 @@ class AnalyticsService:
                 "approved_usd": round(total_approved, 2),
                 "paid_usd": round(total_paid, 2),
                 "realized_usd": round(realized_total, 2),
+                "api_expenses_usd": round(api_spend_total, 4),
+                "net_after_api_usd": round(net_after_api, 2),
                 "platform_fees_usd": round(total_fees, 2),
                 "cap_deductions_usd": round(total_cap_deductions, 2),
                 "expected_at_approval_usd": round(total_expected, 2),
                 "expected_vs_actual_delta_usd": round(realized_total - total_expected, 2),
                 "creator_hours_spent": round(total_hours, 2),
+                "processing_time_sec": round(total_processing_sec, 1),
+                "avg_watch_pct": round(sum(watch_pcts) / len(watch_pcts), 1) if watch_pcts else 0.0,
+                "avg_watch_duration_sec": round(sum(watch_durs) / len(watch_durs), 2) if watch_durs else 0.0,
+                "submission_approval_rate_pct": round((approved_subs / decided_subs) * 100.0, 1) if decided_subs > 0 else None,
+                "approved_submissions": approved_subs,
+                "rejected_submissions": rejected_subs,
                 "net_revenue_per_clip_realized_usd": round(realized_total / max(1, clip_count), 2),
                 "net_revenue_per_hour_realized_usd": round(realized_total / max(0.05, total_hours), 2) if entries else 0.0,
                 "net_revenue_per_hour_estimated_usd": round(total_est_net / max(0.05, total_hours), 2) if entries else 0.0,
@@ -445,6 +503,11 @@ class AnalyticsService:
             "by_campaign": by_campaign,
             "by_format_template": by_format,
             "by_moment_category": by_category,
+            "by_social_account": by_account,
+            "rejection_reasons": [
+                {"reason": reason, "count": count}
+                for reason, count in sorted(rej_counts.items(), key=lambda kv: kv[1], reverse=True)
+            ],
             "entries": [self._serialize_earning(e) for e in entries],
             "recent_metrics": [
                 {
@@ -458,10 +521,72 @@ class AnalyticsService:
                     "comments": m.comments,
                     "shares": m.shares,
                     "avg_watch_pct": m.avg_watch_pct,
+                    "avg_watch_duration_sec": getattr(m, "avg_watch_duration_sec", 0.0),
+                    "social_account_label": getattr(m, "social_account_label", "primary_account"),
                     "source_method": m.source_method,
                     "notes": m.notes,
                     "recorded_at": m.recorded_at.isoformat(),
                 }
                 for m in metrics[:50]
             ],
+        }
+
+    def apply_observed_learning(self) -> dict[str, Any]:
+        """
+        Feed observed campaign approvals, rejections, and realized views back into campaign
+        parameters so future campaign ranking reflects real historical performance.
+        """
+        updated_campaigns: list[dict[str, Any]] = []
+        with self.db.session(immediate=True) as session:
+            campaigns = session.scalars(select(Campaign)).all()
+            submissions = session.scalars(select(CampaignSubmission)).all()
+            entries = session.scalars(select(EarningsEntry)).all()
+
+            subs_by_camp: dict[int, list[CampaignSubmission]] = defaultdict(list)
+            for s in submissions:
+                subs_by_camp[s.campaign_id].append(s)
+
+            entries_by_camp: dict[int, list[EarningsEntry]] = defaultdict(list)
+            for e in entries:
+                if e.campaign_id is not None:
+                    entries_by_camp[e.campaign_id].append(e)
+
+            for camp in campaigns:
+                c_subs = subs_by_camp.get(camp.id, [])
+                decided = [s for s in c_subs if s.status in {"approved", "paid", "rejected"}]
+                c_entries = entries_by_camp.get(camp.id, [])
+
+                old_prob = float(getattr(camp, "approval_probability", 1.0) or 1.0)
+                old_views = int(camp.estimated_avg_views_per_clip)
+                changed = False
+
+                if decided:
+                    obs_app = sum(1 for s in decided if s.status in {"approved", "paid"}) / len(decided)
+                    # Blend prior gently with real outcome evidence
+                    weight = min(0.85, 0.4 + 0.15 * len(decided))
+                    new_prob = round(min(1.0, max(0.05, (1.0 - weight) * old_prob + weight * obs_app)), 3)
+                    if abs(new_prob - old_prob) >= 0.01:
+                        camp.approval_probability = new_prob
+                        changed = True
+
+                if len(c_entries) >= 1:
+                    obs_views = int(sum(e.eligible_views_snapshot for e in c_entries) / len(c_entries))
+                    new_views = max(0, int(0.5 * old_views + 0.5 * obs_views))
+                    if abs(new_views - old_views) >= 100:
+                        camp.estimated_avg_views_per_clip = new_views
+                        changed = True
+
+                if changed:
+                    updated_campaigns.append({
+                        "campaign_id": camp.id,
+                        "title": camp.title,
+                        "old_approval_probability": old_prob,
+                        "new_approval_probability": camp.approval_probability,
+                        "old_est_views": old_views,
+                        "new_est_views": camp.estimated_avg_views_per_clip,
+                    })
+
+        return {
+            "campaigns_calibrated": len(updated_campaigns),
+            "adjustments": updated_campaigns,
         }

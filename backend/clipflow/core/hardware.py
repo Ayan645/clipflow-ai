@@ -32,6 +32,8 @@ class HardwareCapabilities:
     nvidia_gpu_name: str | None
     active_profile: HardwareProfileName
     video_encoder: str
+    verified_encoders: list[str]
+    encoder_probe_errors: dict[str, str]
     whisper_backend: str
     recommended_max_concurrent_jobs: int
     cv_analysis_width: int
@@ -76,24 +78,115 @@ def _detect_total_ram_gb() -> float:
     return 8.0
 
 
-def _probe_ffmpeg(ffmpeg_path: str | None) -> tuple[bool, bool, bool, bool, bool]:
-    if not ffmpeg_path:
-        return False, False, False, False, False
-    has_vt = has_nvenc = has_x264 = has_ass = has_drawtext = False
+def build_ffmpeg_encoder_args(encoder: str, *, quality_preset: str = "final") -> list[str]:
+    """Return tuned H.264 hardware/software encoding flags with explicit SDR BT.709 color tags."""
+    color_tags = [
+        "-colorspace", "bt709",
+        "-color_trc", "bt709",
+        "-color_primaries", "bt709",
+        "-color_range", "tv",
+        "-pix_fmt", "yuv420p",
+    ]
+    is_draft = quality_preset == "draft"
+    if encoder == "h264_videotoolbox":
+        return [
+            "-c:v", "h264_videotoolbox",
+            "-b:v", "2200k" if is_draft else "5500k",
+            "-maxrate", "3200k" if is_draft else "8000k",
+            "-bufsize", "5000k" if is_draft else "11000k",
+            "-profile:v", "high",
+            "-allow_sw", "1",
+            *color_tags,
+        ]
+    if encoder == "h264_nvenc":
+        return [
+            "-c:v", "h264_nvenc",
+            "-preset", "p1" if is_draft else "p4",
+            "-rc", "vbr",
+            "-cq", "26" if is_draft else "21",
+            "-b:v", "2200k" if is_draft else "5500k",
+            "-maxrate", "3200k" if is_draft else "8000k",
+            "-profile:v", "high",
+            *color_tags,
+        ]
+    return [
+        "-c:v", "libx264",
+        "-preset", "ultrafast" if is_draft else "medium",
+        "-crf", "26" if is_draft else "21",
+        "-profile:v", "high",
+        *color_tags,
+    ]
+
+
+def _probe_encoder_usable(ffmpeg_path: str, encoder: str) -> tuple[bool, str | None]:
+    """Actually invoke FFmpeg to verify an encoder initializes and encodes frames."""
+    cmd = [
+        ffmpeg_path,
+        "-v", "error",
+        "-f", "lavfi",
+        "-i", "color=c=black:s=256x256:d=0.1:r=24",
+        "-frames:v", "2",
+        *build_ffmpeg_encoder_args(encoder),
+        "-f", "null",
+        "-",
+    ]
     try:
-        enc_out = subprocess.check_output([ffmpeg_path, "-hide_banner", "-encoders"], text=True, stderr=subprocess.STDOUT, timeout=5)
-        has_vt = "h264_videotoolbox" in enc_out
-        has_nvenc = "h264_nvenc" in enc_out
-        has_x264 = "libx264" in enc_out
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+        if proc.returncode == 0:
+            return True, None
+        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()[-1:]
+        return False, (err[0] if err else f"exit {proc.returncode}")
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _probe_ffmpeg(ffmpeg_path: str | None) -> tuple[bool, bool, bool, bool, bool, list[str], dict[str, str]]:
+    if not ffmpeg_path:
+        return False, False, False, False, False, [], {}
+    listed_vt = listed_nvenc = listed_x264 = has_ass = has_drawtext = False
+    try:
+        enc_out = subprocess.check_output(
+            [ffmpeg_path, "-hide_banner", "-encoders"],
+            text=True,
+            stderr=subprocess.STDOUT,
+            timeout=5,
+        )
+        listed_vt = "h264_videotoolbox" in enc_out
+        listed_nvenc = "h264_nvenc" in enc_out
+        listed_x264 = "libx264" in enc_out
     except Exception:
         pass
     try:
-        flt_out = subprocess.check_output([ffmpeg_path, "-hide_banner", "-filters"], text=True, stderr=subprocess.STDOUT, timeout=5)
+        flt_out = subprocess.check_output(
+            [ffmpeg_path, "-hide_banner", "-filters"],
+            text=True,
+            stderr=subprocess.STDOUT,
+            timeout=5,
+        )
         has_ass = (" subtitles " in flt_out) or (" ass " in flt_out)
         has_drawtext = " drawtext " in flt_out
     except Exception:
         pass
-    return has_vt, has_nvenc, has_x264, has_ass, has_drawtext
+
+    verified: list[str] = []
+    errors: dict[str, str] = {}
+    for enc, listed in (
+        ("h264_videotoolbox", listed_vt),
+        ("h264_nvenc", listed_nvenc),
+        ("libx264", listed_x264),
+    ):
+        if not listed:
+            continue
+        ok, err = _probe_encoder_usable(ffmpeg_path, enc)
+        if ok:
+            verified.append(enc)
+        elif err:
+            errors[enc] = err
+
+    has_vt = "h264_videotoolbox" in verified
+    has_nvenc = "h264_nvenc" in verified
+    has_x264 = "libx264" in verified
+    return has_vt, has_nvenc, has_x264, has_ass, has_drawtext, verified, errors
 
 
 def _probe_nvidia_gpu() -> str | None:
@@ -128,7 +221,7 @@ def detect_hardware(preferred_profile: str = "auto") -> HardwareCapabilities:
 
     ffmpeg_path = shutil.which("ffmpeg")
     ffprobe_path = shutil.which("ffprobe")
-    has_vt, has_nvenc, has_x264, has_ass, has_drawtext = _probe_ffmpeg(ffmpeg_path)
+    has_vt, has_nvenc, has_x264, has_ass, has_drawtext, verified_encoders, probe_errors = _probe_ffmpeg(ffmpeg_path)
     nvidia_gpu = _probe_nvidia_gpu()
 
     has_mlx_whisper = _module_available("mlx_whisper") and os_name == "Darwin" and "arm" in arch
@@ -151,8 +244,8 @@ def detect_hardware(preferred_profile: str = "auto") -> HardwareCapabilities:
         video_encoder = "h264_nvenc"
     elif has_x264:
         video_encoder = "libx264"
-    elif has_vt:
-        video_encoder = "h264_videotoolbox"
+    elif verified_encoders:
+        video_encoder = verified_encoders[0]
     else:
         video_encoder = "libx264"
 
@@ -167,7 +260,6 @@ def detect_hardware(preferred_profile: str = "auto") -> HardwareCapabilities:
     else:
         whisper_backend = "unavailable"
 
-    # Protect 8GB unified memory machines (like MacBook Air M1) from concurrent ML/FFmpeg OOMs
     recommended_max_jobs = 1 if total_ram_gb <= 9.5 else 2
     cv_analysis_width = 480 if total_ram_gb <= 9.5 else 640
     cv_sample_fps = 3.0 if total_ram_gb <= 9.5 else 4.0
@@ -191,40 +283,10 @@ def detect_hardware(preferred_profile: str = "auto") -> HardwareCapabilities:
         nvidia_gpu_name=nvidia_gpu,
         active_profile=active_profile,
         video_encoder=video_encoder,
+        verified_encoders=verified_encoders,
+        encoder_probe_errors=probe_errors,
         whisper_backend=whisper_backend,
         recommended_max_concurrent_jobs=recommended_max_jobs,
         cv_analysis_width=cv_analysis_width,
         cv_sample_fps=cv_sample_fps,
     )
-
-
-def build_ffmpeg_encoder_args(encoder: str) -> list[str]:
-    """Return tuned H.264 hardware/software encoding flags for Apple Silicon, NVIDIA, or CPU."""
-    if encoder == "h264_videotoolbox":
-        return [
-            "-c:v", "h264_videotoolbox",
-            "-b:v", "5500k",
-            "-maxrate", "8000k",
-            "-bufsize", "11000k",
-            "-profile:v", "high",
-            "-allow_sw", "1",
-            "-pix_fmt", "yuv420p",
-        ]
-    if encoder == "h264_nvenc":
-        return [
-            "-c:v", "h264_nvenc",
-            "-preset", "p4",
-            "-rc", "vbr",
-            "-cq", "21",
-            "-b:v", "5500k",
-            "-maxrate", "8000k",
-            "-profile:v", "high",
-            "-pix_fmt", "yuv420p",
-        ]
-    return [
-        "-c:v", "libx264",
-        "-preset", "medium",
-        "-crf", "21",
-        "-profile:v", "high",
-        "-pix_fmt", "yuv420p",
-    ]

@@ -37,6 +37,7 @@ export function IngestionMomentsPage({
   const [rightsHolder, setRightsHolder] = useState("");
   const [licenseRef, setLicenseRef] = useState("");
   const [permissionVerified, setPermissionVerified] = useState(false);
+  const [languageHint, setLanguageHint] = useState("auto");
 
   useEffect(() => {
     if (!selectedSourceId && sources[0]) {
@@ -71,6 +72,7 @@ export function IngestionMomentsPage({
         rights_holder: rightsHolder,
         license_reference: licenseRef,
         permission_verified: permissionVerified,
+        language_hint: languageHint,
         auto_transcribe: true,
       });
       setSelectedSourceId(res.source.id);
@@ -102,6 +104,7 @@ export function IngestionMomentsPage({
         rights_holder: rightsHolder,
         license_reference: licenseRef,
         permission_verified: permissionVerified,
+        language_hint: languageHint,
         auto_transcribe: true,
       });
       setSelectedSourceId(res.source.id);
@@ -129,6 +132,7 @@ export function IngestionMomentsPage({
       fd.append("rights_holder", rightsHolder);
       fd.append("license_reference", licenseRef);
       fd.append("permission_verified", String(permissionVerified));
+      fd.append("language_hint", languageHint);
       fd.append("auto_transcribe", "true");
       const res = await api.uploadSource(fd);
       setSelectedSourceId(res.source.id);
@@ -152,6 +156,31 @@ export function IngestionMomentsPage({
         use_gemini: useGemini,
       });
       setInfo(`Moment detection queued (Job #${res.job_id}). Check System Queue or wait a moment.`);
+      await onRefresh();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRunAutopilot() {
+    if (!selectedSourceId) return;
+    setError(null);
+    setInfo(null);
+    setBusy(true);
+    try {
+      const res = await api.runAutopilotProduction({
+        source_id: selectedSourceId,
+        campaign_id: targetCampaignId ? Number(targetCampaignId) : null,
+        template_id: selectedTemplateId ? Number(selectedTemplateId) : null,
+        language_hint: languageHint,
+        top_n: 3,
+        preview_quality: "draft",
+        use_gemini: useGemini,
+        async_job: true,
+      });
+      setInfo(`Queued 14-step Autopilot Production Pipeline (Job #${res.job_id}). Top 3 draft clips will appear in Editor & Review Inbox.`);
       await onRefresh();
     } catch (err: any) {
       setError(err.message);
@@ -228,6 +257,15 @@ export function IngestionMomentsPage({
               placeholder="Campaign brief / written consent"
             />
           </div>
+          <div className="field">
+            <label>Spoken Language</label>
+            <select value={languageHint} onChange={(e) => setLanguageHint(e.target.value)}>
+              <option value="auto">Auto Detect (Multilingual)</option>
+              <option value="en">English</option>
+              <option value="hi">Hindi (Devanagari)</option>
+              <option value="hinglish">Hinglish (Mixed Hindi + English)</option>
+            </select>
+          </div>
         </div>
         <label className="row-flex" style={{ marginBottom: 12, fontSize: 13 }}>
           <input
@@ -302,7 +340,7 @@ export function IngestionMomentsPage({
                         </div>
                       </td>
                       <td style={{ fontSize: 12 }}>
-                        {s.duration_sec.toFixed(1)}s • {s.width}x{s.height}
+                        {s.duration_sec.toFixed(1)}s • {s.width}x{s.height} {s.is_hdr ? "• HDR→SDR" : ""}
                       </td>
                       <td>
                         <span className={`badge ${s.permission_verified ? "badge-green" : "badge-red"}`}>
@@ -323,7 +361,7 @@ export function IngestionMomentsPage({
                               className="btn btn-sm"
                               onClick={async (e) => {
                                 e.stopPropagation();
-                                await api.transcribeSource(s.id, true);
+                                await api.transcribeSource(s.id, true, languageHint);
                                 await onRefresh();
                               }}
                             >
@@ -387,7 +425,7 @@ export function IngestionMomentsPage({
           <div className="row-flex" style={{ marginBottom: 12 }}>
             <label className="row-flex" style={{ fontSize: 13 }}>
               <input type="checkbox" checked={useGemini} onChange={(e) => setUseGemini(e.target.checked)} />
-              Use Gemini API (auto-falls back to local heuristic if key unset)
+              Use Paid Gemini API (requires opt-in in System &amp; Vault; unchecked = $0 local heuristic)
             </label>
             <button
               className="btn btn-primary"
@@ -395,6 +433,13 @@ export function IngestionMomentsPage({
               onClick={handleDetectMoments}
             >
               Detect 20–60s Moments
+            </button>
+            <button
+              className="btn btn-success"
+              disabled={!selectedSource || busy || !selectedSource.permission_verified}
+              onClick={handleRunAutopilot}
+            >
+              Launch 1-Click Autopilot (Top 3)
             </button>
           </div>
 
@@ -460,11 +505,17 @@ export function IngestionMomentsPage({
                       <div style={{ marginTop: 4 }}>
                         <strong>{m.suggested_title}</strong>
                       </div>
+                      {m.suggested_description && (
+                        <div style={{ fontSize: 12, color: "#cbd5e1", marginTop: 2 }}>{m.suggested_description}</div>
+                      )}
                       <div style={{ fontSize: 12, color: "var(--muted)" }}>{m.why_it_works}</div>
                     </td>
                     <td style={{ maxWidth: 360, fontSize: 12 }}>{m.verbatim_transcript}</td>
                     <td>
-                      <strong>{m.composite_score.toFixed(1)}</strong>
+                      <strong>{m.composite_score.toFixed(1)}</strong>{" "}
+                      <span style={{ fontSize: 10, color: "var(--muted)" }} title={m.score_note || "Estimated score only"}>
+                        (est.)
+                      </span>
                       <div style={{ fontSize: 11, color: "var(--muted)" }}>
                         S:{m.standalone_score} • R:{m.retention_score} • C:{m.campaign_relevance_score}
                       </div>

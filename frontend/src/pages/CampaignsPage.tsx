@@ -21,6 +21,7 @@ export function CampaignsPage({ campaigns, userCountry, onRefresh }: CampaignsPa
     title: "",
     brand_name: "",
     platform: "youtube_shorts",
+    content_category: "podcast",
     campaign_url: "",
     cpm_usd: "2.0",
     total_budget_usd: "2500",
@@ -30,6 +31,10 @@ export function CampaignsPage({ campaigns, userCountry, onRefresh }: CampaignsPa
     platform_fee_pct: "10",
     allowed_countries: "GLOBAL",
     restricted_countries: "",
+    creator_allowed_countries: "GLOBAL",
+    creator_restricted_countries: "",
+    audience_allowed_countries: "GLOBAL",
+    audience_restricted_countries: "",
     min_clip_duration_sec: "20",
     max_clip_duration_sec: "60",
     disclosure_required: true,
@@ -88,6 +93,7 @@ export function CampaignsPage({ campaigns, userCountry, onRefresh }: CampaignsPa
         title: form.title,
         brand_name: form.brand_name,
         platform: form.platform,
+        content_category: form.content_category,
         campaign_url: form.campaign_url || null,
         cpm_usd: Number(form.cpm_usd),
         total_budget_usd: Number(form.total_budget_usd),
@@ -95,11 +101,27 @@ export function CampaignsPage({ campaigns, userCountry, onRefresh }: CampaignsPa
         max_payout_per_clip_usd: form.max_payout_per_clip_usd ? Number(form.max_payout_per_clip_usd) : null,
         min_views_for_payout: Number(form.min_views_for_payout),
         platform_fee_pct: Number(form.platform_fee_pct),
-        allowed_countries: form.allowed_countries
+        allowed_countries: form.audience_allowed_countries
           .split(",")
           .map((s) => s.trim().toUpperCase())
           .filter(Boolean),
-        restricted_countries: form.restricted_countries
+        restricted_countries: form.audience_restricted_countries
+          .split(",")
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean),
+        creator_allowed_countries: form.creator_allowed_countries
+          .split(",")
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean),
+        creator_restricted_countries: form.creator_restricted_countries
+          .split(",")
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean),
+        audience_allowed_countries: form.audience_allowed_countries
+          .split(",")
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean),
+        audience_restricted_countries: form.audience_restricted_countries
           .split(",")
           .map((s) => s.trim().toUpperCase())
           .filter(Boolean),
@@ -220,6 +242,18 @@ export function CampaignsPage({ campaigns, userCountry, onRefresh }: CampaignsPa
               </select>
             </div>
             <div className="field">
+              <label>Content Specialty</label>
+              <select value={form.content_category} onChange={(e) => setForm({ ...form, content_category: e.target.value })}>
+                <option value="podcast">Long-Form Podcast</option>
+                <option value="streamer_vod">Streamer VOD</option>
+                <option value="interview">Interview</option>
+                <option value="gaming">Gaming Livestream</option>
+                <option value="youtube_longform">Long-Form YouTube</option>
+                <option value="storytelling">Emotional / Cinematic Storytelling</option>
+                <option value="general">General</option>
+              </select>
+            </div>
+            <div className="field">
               <label>CPM (USD per 1k eligible views)</label>
               <input type="number" step="0.01" value={form.cpm_usd} onChange={(e) => setForm({ ...form, cpm_usd: e.target.value })} />
             </div>
@@ -240,12 +274,20 @@ export function CampaignsPage({ campaigns, userCountry, onRefresh }: CampaignsPa
               <input type="number" step="0.5" value={form.platform_fee_pct} onChange={(e) => setForm({ ...form, platform_fee_pct: e.target.value })} />
             </div>
             <div className="field">
-              <label>Allowed Countries (comma ISO)</label>
-              <input value={form.allowed_countries} onChange={(e) => setForm({ ...form, allowed_countries: e.target.value })} />
+              <label>Creator Allowed Countries (ISO)</label>
+              <input value={form.creator_allowed_countries} onChange={(e) => setForm({ ...form, creator_allowed_countries: e.target.value })} placeholder="GLOBAL or IN,US" />
             </div>
             <div className="field">
-              <label>Restricted Countries (comma ISO)</label>
-              <input value={form.restricted_countries} onChange={(e) => setForm({ ...form, restricted_countries: e.target.value })} />
+              <label>Creator Restricted Countries</label>
+              <input value={form.creator_restricted_countries} onChange={(e) => setForm({ ...form, creator_restricted_countries: e.target.value })} />
+            </div>
+            <div className="field">
+              <label>Audience Allowed Countries (ISO)</label>
+              <input value={form.audience_allowed_countries} onChange={(e) => setForm({ ...form, audience_allowed_countries: e.target.value })} placeholder="GLOBAL or US,GB,CA" />
+            </div>
+            <div className="field">
+              <label>Audience Restricted Countries</label>
+              <input value={form.audience_restricted_countries} onChange={(e) => setForm({ ...form, audience_restricted_countries: e.target.value })} />
             </div>
             <div className="field">
               <label>Min / Max Duration (s)</label>
@@ -326,6 +368,13 @@ export function CampaignsPage({ campaigns, userCountry, onRefresh }: CampaignsPa
                       <div style={{ fontSize: 12, color: "var(--muted)" }}>
                         {c.brand_name || "—"} • {c.platform}
                       </div>
+                      {c.data_attribution && (
+                        <div style={{ fontSize: 11, color: "var(--muted)" }}>
+                          <a href={c.data_attribution_url || "https://clippingalpha.com/data"} target="_blank" rel="noreferrer">
+                            {c.data_attribution}
+                          </a>
+                        </div>
+                      )}
                     </td>
                     <td>
                       <div>${c.cpm_usd.toFixed(2)} CPM</div>
@@ -338,7 +387,8 @@ export function CampaignsPage({ campaigns, userCountry, onRefresh }: CampaignsPa
                         {c.min_clip_duration_sec}-{c.max_clip_duration_sec}s • {c.aspect_ratio}
                       </div>
                       <div style={{ color: "var(--muted)" }}>
-                        Geo: {c.allowed_countries.join(", ")}
+                        Creator: {(c.creator_allowed_countries || ["GLOBAL"]).join(",")} • Aud:{" "}
+                        {(c.audience_allowed_countries || c.allowed_countries).join(",")}
                       </div>
                     </td>
                     <td>${c.expected_net_per_clip_usd.toFixed(2)}</td>

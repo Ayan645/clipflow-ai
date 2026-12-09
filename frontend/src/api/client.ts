@@ -1,10 +1,10 @@
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
+    ...init,
     headers: {
       ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
       ...(init?.headers || {}),
     },
-    ...init,
   });
   if (res.status === 204) {
     return undefined as T;
@@ -43,6 +43,43 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  getDailyOpportunities: (params?: {
+    eligible_only?: boolean;
+    min_rev_per_hour?: number;
+    platform?: string;
+    marketplace?: string;
+    max_difficulty?: string;
+    content_category?: string;
+    hide_unverified?: boolean;
+    search?: string;
+  }) => {
+    const q = new URLSearchParams();
+    if (params?.eligible_only !== undefined) q.set("eligible_only", String(params.eligible_only));
+    if (params?.min_rev_per_hour !== undefined) q.set("min_rev_per_hour", String(params.min_rev_per_hour));
+    if (params?.platform) q.set("platform", params.platform);
+    if (params?.marketplace) q.set("marketplace", params.marketplace);
+    if (params?.max_difficulty) q.set("max_difficulty", params.max_difficulty);
+    if (params?.content_category) q.set("content_category", params.content_category);
+    if (params?.hide_unverified !== undefined) q.set("hide_unverified", String(params.hide_unverified));
+    if (params?.search) q.set("search", params.search);
+    return apiFetch<any[]>(`/api/campaigns/opportunities?${q.toString()}`);
+  },
+  importCampaignAssisted: (body: {
+    marketplace_name: string;
+    campaign_url?: string;
+    brief_text: string;
+    title?: string;
+    brand_name?: string;
+  }) =>
+    apiFetch<any>("/api/campaigns/import-assisted", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  syncOpenMarketIndex: (body: { index_url?: string; marketplace_filter?: string; items?: any[] }) =>
+    apiFetch<any>("/api/campaigns/sync-open-index", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 
   // Sources & Moments
   listSources: () => apiFetch<any[]>("/api/sources"),
@@ -58,10 +95,10 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(body),
     }),
-  transcribeSource: (sourceId: number, force = false) =>
+  transcribeSource: (sourceId: number, force = false, language_hint?: string) =>
     apiFetch<any>(`/api/sources/${sourceId}/transcribe`, {
       method: "POST",
-      body: JSON.stringify({ force, async_job: true }),
+      body: JSON.stringify({ force, language_hint: language_hint || null, async_job: true }),
     }),
   detectMoments: (sourceId: number, body: any) =>
     apiFetch<any>(`/api/sources/${sourceId}/detect-moments`, {
@@ -85,11 +122,46 @@ export const api = {
     apiFetch<any>("/api/clips", { method: "POST", body: JSON.stringify(body) }),
   updateClip: (clipId: number, body: any) =>
     apiFetch<any>(`/api/clips/${clipId}`, { method: "PATCH", body: JSON.stringify(body) }),
-  renderClip: (clipId: number) =>
-    apiFetch<any>(`/api/clips/${clipId}/render?async_job=true`, { method: "POST" }),
+  renderClip: (clipId: number, quality: "draft" | "final" = "final") =>
+    apiFetch<any>(`/api/clips/${clipId}/render?async_job=true&quality=${quality}`, { method: "POST" }),
+  batchClipAction: (body: {
+    clip_ids: number[];
+    action: "render_final" | "validate" | "approve" | "reject" | "prepare_submissions" | "apply_template";
+    template_id?: number;
+    approved_by?: string;
+    review_notes?: string;
+    rejection_reason?: string;
+    attestations?: Record<string, boolean>;
+  }) => apiFetch<any>("/api/clips/batch", { method: "POST", body: JSON.stringify(body) }),
+  previewClipFrame: async (clipId: number, body: Record<string, any>): Promise<string> => {
+    const res = await fetch(`/api/clips/${clipId}/preview-frame`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      throw new Error(await res.text());
+    }
+    const blob = await res.blob();
+    return URL.createObjectURL(blob);
+  },
+  runAutopilotProduction: (body: {
+    campaign_id?: number | null;
+    source_id?: number;
+    file_path?: string;
+    source_url?: string;
+    permission_verified?: boolean;
+    language_hint?: string;
+    template_id?: number | null;
+    top_n?: number;
+    preview_quality?: "draft" | "final";
+    use_gemini?: boolean;
+    social_account_label?: string;
+    async_job?: boolean;
+  }) => apiFetch<any>("/api/autopilot/produce", { method: "POST", body: JSON.stringify(body) }),
   validateClip: (clipId: number) =>
     apiFetch<any>(`/api/clips/${clipId}/validate`, { method: "POST" }),
-  approveClip: (clipId: number, body: { approved_by: string; review_notes: string }) =>
+  approveClip: (clipId: number, body: { approved_by: string; review_notes: string; attestations?: Record<string, boolean> }) =>
     apiFetch<any>(`/api/clips/${clipId}/approve`, { method: "POST", body: JSON.stringify(body) }),
   rejectClip: (clipId: number, review_notes: string) =>
     apiFetch<any>(`/api/clips/${clipId}/reject`, {
@@ -133,6 +205,8 @@ export const api = {
     }),
   syncYoutubeStats: (clipId: number) =>
     apiFetch<any>(`/api/analytics/clips/${clipId}/sync-youtube`, { method: "POST" }),
+  applyObservedFeedback: () =>
+    apiFetch<any>("/api/analytics/apply-feedback", { method: "POST" }),
 
   // System & Jobs
   getSystemStatus: () => apiFetch<any>("/api/system/status"),
@@ -147,6 +221,7 @@ export const api = {
       `/api/system/cache/cleanup?clear_audio=${opts.clear_audio}&clear_scenes=${opts.clear_scenes}&clear_exports=${opts.clear_exports}`,
       { method: "POST" }
     ),
+  enforceCacheQuota: () => apiFetch<any>("/api/system/cache/enforce-quota", { method: "POST" }),
   getLogs: () => apiFetch<{ entries: any[] }>("/api/system/logs"),
   listJobs: () => apiFetch<any[]>("/api/jobs"),
   retryJob: (id: number) => apiFetch<any>(`/api/jobs/${id}/retry`, { method: "POST" }),
