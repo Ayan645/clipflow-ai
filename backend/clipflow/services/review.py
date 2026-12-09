@@ -119,6 +119,10 @@ class ReviewService:
             "broll_path",
             "broll_start_sec",
             "broll_end_sec",
+            "hook_text",
+            "hook_style",
+            "hook_duration_sec",
+            "style_overrides",
         }
         changed_structural = False
         changed_metadata = False
@@ -145,7 +149,15 @@ class ReviewService:
                     "broll_path",
                     "broll_start_sec",
                     "broll_end_sec",
+                    "hook_text",
+                    "style_overrides",
                 ):
+                    continue
+                if key == "style_overrides":
+                    new_json = json.dumps(val, sort_keys=True) if val else None
+                    if new_json != getattr(clip, "style_overrides_json", None):
+                        clip.style_overrides_json = new_json
+                        changed_structural = True
                     continue
                 if key == "hashtags":
                     tags = [str(h).strip() for h in val if str(h).strip()]
@@ -443,6 +455,17 @@ class ReviewService:
                 ):
                     text_val = (getattr(campaign, field_name, "") or "").strip()
                     if text_val:
+                        # Automatic guardrail check: disallow configured B-roll when footage rules forbid outside footage
+                        if (
+                            field_name == "footage_rules"
+                            and getattr(clip, "broll_path", None)
+                            and any(p in text_val.lower() for p in ("no outside footage", "no external footage", "no b-roll", "no broll", "no stock"))
+                        ):
+                            checks.append({
+                                "rule_id": "broll_prohibited_by_campaign",
+                                "severity": "error",
+                                "message": "B-roll asset attached, but campaign footage rules forbid external/stock footage.",
+                            })
                         if attestations.get(field_name):
                             checks.append({
                                 "rule_id": field_name,

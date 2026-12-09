@@ -21,7 +21,14 @@ from PIL import Image, ImageDraw, ImageFont
 from sqlalchemy import select
 
 from clipflow.config import Settings
+from clipflow.core.effects import EffectsConfig, EffectsProcessor, build_default_effects_for_style
 from clipflow.core.hardware import build_ffmpeg_encoder_args, detect_hardware
+from clipflow.core.typography import (
+    group_semantic_phrases,
+    render_editorial_subtitle_strip,
+    render_hook_overlay,
+    sample_region_luminance,
+)
 from clipflow.db.database import DatabaseManager
 from clipflow.db.models import (
     Campaign,
@@ -58,8 +65,8 @@ class KeepSegment:
 
 DEFAULT_TEMPLATES = [
     {
-        "name": "Clean Podcast Vertical",
-        "description": "Smooth active-speaker & dual-layout reframing with karaoke pill captions and subtle disclosure badge.",
+        "name": "Modern Podcast",
+        "description": "Clean sans-serif editorial hierarchy with selective highlight emphasis, soft shadow, and zero distracting boxes.",
         "preset_category": "podcast",
         "framing_mode": "auto_layout",
         "smoothing_alpha": 0.14,
@@ -70,16 +77,332 @@ DEFAULT_TEMPLATES = [
         "silence_threshold_db": -38.0,
         "silence_pad_ms": 160,
         "subtitle_enabled": True,
-        "subtitle_style": "karaoke_pill",
-        "subtitle_font_size": 58,
-        "subtitle_primary_color": "#FFFFFF",
-        "subtitle_highlight_color": "#FACC15",
+        "subtitle_style": "modern_podcast",
+        "subtitle_font_size": 56,
+        "subtitle_primary_color": "#F8FAFC",
+        "subtitle_highlight_color": "#D4F44B",
         "subtitle_position_y_pct": 0.74,
-        "max_words_per_line": 3,
+        "max_words_per_line": 4,
+        "font_family": "Inter",
+        "secondary_font_family": "Playfair Display",
+        "font_weight": 600,
+        "letter_spacing": 0.0,
+        "line_spacing": 1.20,
+        "subtitle_animation": "fade_rise",
+        "caption_auto_contrast": True,
+        "effects_json": json.dumps(build_default_effects_for_style("modern_podcast").to_dict()),
+        "hook_style_default": "animated_headline",
+        "hook_duration_default_sec": 2.5,
         "show_disclosure_overlay": True,
         "disclosure_position": "top_left",
         "loudnorm_enabled": True,
         "is_default": True,
+    },
+    {
+        "name": "Cinematic Editorial",
+        "description": "Mixed sans lead-in + italic Cormorant serif centerpiece + tracked payoff, paired with subtle 35mm film grain & warm highlights.",
+        "preset_category": "storytelling",
+        "framing_mode": "active_speaker",
+        "smoothing_alpha": 0.11,
+        "punch_in_zoom": True,
+        "split_screen_enabled": False,
+        "remove_silence": True,
+        "min_silence_ms": 820,
+        "silence_threshold_db": -39.0,
+        "silence_pad_ms": 180,
+        "subtitle_enabled": True,
+        "subtitle_style": "cinematic_editorial",
+        "subtitle_font_size": 56,
+        "subtitle_primary_color": "#F8FAFC",
+        "subtitle_highlight_color": "#EAB308",
+        "subtitle_position_y_pct": 0.73,
+        "max_words_per_line": 5,
+        "font_family": "Inter",
+        "secondary_font_family": "Cormorant Garamond",
+        "font_weight": 500,
+        "letter_spacing": 0.4,
+        "line_spacing": 1.24,
+        "subtitle_animation": "fade_rise",
+        "caption_auto_contrast": True,
+        "effects_json": json.dumps(build_default_effects_for_style("cinematic_editorial").to_dict()),
+        "hook_style_default": "title_card",
+        "hook_duration_default_sec": 2.8,
+        "show_disclosure_overlay": True,
+        "disclosure_position": "top_left",
+        "loudnorm_enabled": True,
+        "is_default": False,
+    },
+    {
+        "name": "Documentary",
+        "description": "Restrained DM Sans off-white typography with subtle 35mm texture, moody contrast, and natural pacing.",
+        "preset_category": "storytelling",
+        "framing_mode": "active_speaker",
+        "smoothing_alpha": 0.10,
+        "punch_in_zoom": False,
+        "split_screen_enabled": False,
+        "remove_silence": False,
+        "min_silence_ms": 950,
+        "silence_threshold_db": -40.0,
+        "silence_pad_ms": 200,
+        "subtitle_enabled": True,
+        "subtitle_style": "documentary",
+        "subtitle_font_size": 50,
+        "subtitle_primary_color": "#F1F5F9",
+        "subtitle_highlight_color": "#E2E8F0",
+        "subtitle_position_y_pct": 0.76,
+        "max_words_per_line": 6,
+        "font_family": "DM Sans",
+        "secondary_font_family": "Cormorant Garamond",
+        "font_weight": 500,
+        "letter_spacing": 0.2,
+        "line_spacing": 1.22,
+        "subtitle_animation": "fade_rise",
+        "caption_auto_contrast": True,
+        "effects_json": json.dumps(build_default_effects_for_style("documentary").to_dict()),
+        "hook_style_default": "animated_headline",
+        "hook_duration_default_sec": 2.4,
+        "show_disclosure_overlay": True,
+        "disclosure_position": "top_left",
+        "loudnorm_enabled": True,
+        "is_default": False,
+    },
+    {
+        "name": "Minimalist",
+        "description": "Feather-light typography preserving source composition cleanly with zero visual clutter.",
+        "preset_category": "business",
+        "framing_mode": "active_speaker",
+        "smoothing_alpha": 0.10,
+        "punch_in_zoom": False,
+        "split_screen_enabled": False,
+        "remove_silence": False,
+        "min_silence_ms": 900,
+        "silence_threshold_db": -40.0,
+        "silence_pad_ms": 200,
+        "subtitle_enabled": True,
+        "subtitle_style": "minimalist",
+        "subtitle_font_size": 48,
+        "subtitle_primary_color": "#F8FAFC",
+        "subtitle_highlight_color": "#FFFFFF",
+        "subtitle_position_y_pct": 0.78,
+        "max_words_per_line": 5,
+        "font_family": "Inter",
+        "secondary_font_family": "Playfair Display",
+        "font_weight": 500,
+        "letter_spacing": 0.0,
+        "line_spacing": 1.20,
+        "subtitle_animation": "fade_rise",
+        "caption_auto_contrast": True,
+        "effects_json": json.dumps(build_default_effects_for_style("minimalist").to_dict()),
+        "hook_style_default": "none",
+        "hook_duration_default_sec": 0.0,
+        "show_disclosure_overlay": True,
+        "disclosure_position": "top_left",
+        "loudnorm_enabled": True,
+        "is_default": False,
+    },
+    {
+        "name": "Luxury Editorial",
+        "description": "Wide-tracked eyebrow typography paired with italic Playfair serif headlines and tapered editorial underline.",
+        "preset_category": "storytelling",
+        "framing_mode": "active_speaker",
+        "smoothing_alpha": 0.10,
+        "punch_in_zoom": False,
+        "split_screen_enabled": False,
+        "remove_silence": False,
+        "min_silence_ms": 900,
+        "silence_threshold_db": -40.0,
+        "silence_pad_ms": 180,
+        "subtitle_enabled": True,
+        "subtitle_style": "luxury_editorial",
+        "subtitle_font_size": 56,
+        "subtitle_primary_color": "#F7F4ED",
+        "subtitle_highlight_color": "#C24136",
+        "subtitle_position_y_pct": 0.72,
+        "max_words_per_line": 4,
+        "font_family": "Montserrat",
+        "secondary_font_family": "Playfair Display",
+        "font_weight": 500,
+        "letter_spacing": 1.5,
+        "line_spacing": 1.24,
+        "subtitle_animation": "underline_swipe",
+        "caption_auto_contrast": True,
+        "effects_json": json.dumps(build_default_effects_for_style("luxury_editorial").to_dict()),
+        "hook_style_default": "title_card",
+        "hook_duration_default_sec": 2.6,
+        "show_disclosure_overlay": True,
+        "disclosure_position": "top_left",
+        "loudnorm_enabled": True,
+        "is_default": False,
+    },
+    {
+        "name": "Vintage Film",
+        "description": "Warm parchment celluloid captions with authentic 16mm grain, optical halation, edge light leaks, and beat film burns.",
+        "preset_category": "storytelling",
+        "framing_mode": "active_speaker",
+        "smoothing_alpha": 0.12,
+        "punch_in_zoom": True,
+        "split_screen_enabled": False,
+        "remove_silence": True,
+        "min_silence_ms": 800,
+        "silence_threshold_db": -38.0,
+        "silence_pad_ms": 170,
+        "subtitle_enabled": True,
+        "subtitle_style": "vintage_film",
+        "subtitle_font_size": 54,
+        "subtitle_primary_color": "#D6C6A5",
+        "subtitle_highlight_color": "#FAF3E3",
+        "subtitle_position_y_pct": 0.74,
+        "max_words_per_line": 4,
+        "font_family": "DM Sans",
+        "secondary_font_family": "Cormorant Garamond",
+        "font_weight": 500,
+        "letter_spacing": 1.0,
+        "line_spacing": 1.24,
+        "subtitle_animation": "fade_rise",
+        "caption_auto_contrast": True,
+        "effects_json": json.dumps(build_default_effects_for_style("vintage_film").to_dict()),
+        "hook_style_default": "title_card",
+        "hook_duration_default_sec": 2.8,
+        "show_disclosure_overlay": True,
+        "disclosure_position": "top_left",
+        "loudnorm_enabled": True,
+        "is_default": False,
+    },
+    {
+        "name": "Streamer Reaction",
+        "description": "High-impact coral-orange reaction captions with punchy scale easing and controlled onset motion blur.",
+        "preset_category": "streamer_vod",
+        "framing_mode": "active_speaker",
+        "smoothing_alpha": 0.22,
+        "punch_in_zoom": True,
+        "split_screen_enabled": True,
+        "remove_silence": True,
+        "min_silence_ms": 580,
+        "silence_threshold_db": -35.0,
+        "silence_pad_ms": 120,
+        "subtitle_enabled": True,
+        "subtitle_style": "streamer_reaction",
+        "subtitle_font_size": 62,
+        "subtitle_primary_color": "#FFFFFF",
+        "subtitle_highlight_color": "#FF6B4A",
+        "subtitle_position_y_pct": 0.72,
+        "max_words_per_line": 3,
+        "font_family": "Montserrat",
+        "secondary_font_family": "Bebas Neue",
+        "font_weight": 800,
+        "letter_spacing": 0.4,
+        "line_spacing": 1.15,
+        "subtitle_animation": "pop_in",
+        "caption_auto_contrast": False,
+        "effects_json": json.dumps(build_default_effects_for_style("streamer_reaction").to_dict()),
+        "hook_style_default": "animated_headline",
+        "hook_duration_default_sec": 2.2,
+        "show_disclosure_overlay": True,
+        "disclosure_position": "top_left",
+        "loudnorm_enabled": True,
+        "is_default": False,
+    },
+    {
+        "name": "Gaming VOD Split",
+        "description": "Corner-facecam top + 16:9 gameplay bottom 9:16 split layout with HUD-safe frosted micro-scrim captions.",
+        "preset_category": "gaming",
+        "framing_mode": "gaming_facecam_top",
+        "smoothing_alpha": 0.18,
+        "punch_in_zoom": False,
+        "split_screen_enabled": True,
+        "remove_silence": True,
+        "min_silence_ms": 620,
+        "silence_threshold_db": -36.0,
+        "silence_pad_ms": 130,
+        "subtitle_enabled": True,
+        "subtitle_style": "gaming",
+        "subtitle_font_size": 54,
+        "subtitle_primary_color": "#F8FAFC",
+        "subtitle_highlight_color": "#22D3EE",
+        "subtitle_position_y_pct": 0.76,
+        "max_words_per_line": 3,
+        "font_family": "Manrope",
+        "secondary_font_family": "Bebas Neue",
+        "font_weight": 700,
+        "letter_spacing": 0.2,
+        "line_spacing": 1.16,
+        "subtitle_animation": "pop_in",
+        "caption_auto_contrast": True,
+        "effects_json": json.dumps(build_default_effects_for_style("gaming").to_dict()),
+        "hook_style_default": "animated_headline",
+        "hook_duration_default_sec": 2.3,
+        "show_disclosure_overlay": True,
+        "disclosure_position": "top_left",
+        "loudnorm_enabled": True,
+        "is_default": False,
+    },
+    {
+        "name": "Kinetic Typography",
+        "description": "Bebas Neue & Inter kinetic word-slide pacing for fast-talking breakdowns, debates, and hooks.",
+        "preset_category": "entertainment",
+        "framing_mode": "active_speaker",
+        "smoothing_alpha": 0.20,
+        "punch_in_zoom": True,
+        "split_screen_enabled": False,
+        "remove_silence": True,
+        "min_silence_ms": 600,
+        "silence_threshold_db": -36.0,
+        "silence_pad_ms": 130,
+        "subtitle_enabled": True,
+        "subtitle_style": "kinetic_typography",
+        "subtitle_font_size": 64,
+        "subtitle_primary_color": "#FFFFFF",
+        "subtitle_highlight_color": "#EAB308",
+        "subtitle_position_y_pct": 0.73,
+        "max_words_per_line": 3,
+        "font_family": "Bebas Neue",
+        "secondary_font_family": "Inter",
+        "font_weight": 700,
+        "letter_spacing": 0.8,
+        "line_spacing": 1.16,
+        "subtitle_animation": "kinetic_slide",
+        "caption_auto_contrast": False,
+        "effects_json": json.dumps(build_default_effects_for_style("kinetic_typography").to_dict()),
+        "hook_style_default": "animated_headline",
+        "hook_duration_default_sec": 2.4,
+        "show_disclosure_overlay": True,
+        "disclosure_position": "top_left",
+        "loudnorm_enabled": True,
+        "is_default": False,
+    },
+    {
+        "name": "Emotional Storytelling",
+        "description": "Cormorant Garamond italic storytelling captions with gentle dissolve, warm Kodak glow, and tasteful beat film burns.",
+        "preset_category": "storytelling",
+        "framing_mode": "active_speaker",
+        "smoothing_alpha": 0.10,
+        "punch_in_zoom": False,
+        "split_screen_enabled": False,
+        "remove_silence": False,
+        "min_silence_ms": 900,
+        "silence_threshold_db": -40.0,
+        "silence_pad_ms": 200,
+        "subtitle_enabled": True,
+        "subtitle_style": "emotional_storytelling",
+        "subtitle_font_size": 56,
+        "subtitle_primary_color": "#F8FAFC",
+        "subtitle_highlight_color": "#FDE68A",
+        "subtitle_position_y_pct": 0.74,
+        "max_words_per_line": 5,
+        "font_family": "Cormorant Garamond",
+        "secondary_font_family": "Inter",
+        "font_weight": 500,
+        "letter_spacing": 0.3,
+        "line_spacing": 1.24,
+        "subtitle_animation": "fade_rise",
+        "caption_auto_contrast": True,
+        "effects_json": json.dumps(build_default_effects_for_style("emotional_storytelling").to_dict()),
+        "hook_style_default": "title_card",
+        "hook_duration_default_sec": 3.0,
+        "show_disclosure_overlay": True,
+        "disclosure_position": "top_left",
+        "loudnorm_enabled": True,
+        "is_default": False,
     },
     {
         "name": "Dual-Speaker Podcast Split",
@@ -100,6 +423,9 @@ DEFAULT_TEMPLATES = [
         "subtitle_highlight_color": "#FACC15",
         "subtitle_position_y_pct": 0.50,
         "max_words_per_line": 3,
+        "font_family": "Inter",
+        "secondary_font_family": "Playfair Display",
+        "font_weight": 600,
         "show_disclosure_overlay": True,
         "disclosure_position": "top_left",
         "loudnorm_enabled": True,
@@ -124,6 +450,9 @@ DEFAULT_TEMPLATES = [
         "subtitle_highlight_color": "#38BDF8",
         "subtitle_position_y_pct": 0.76,
         "max_words_per_line": 4,
+        "font_family": "Inter",
+        "secondary_font_family": "Playfair Display",
+        "font_weight": 600,
         "show_disclosure_overlay": True,
         "disclosure_position": "top_left",
         "loudnorm_enabled": True,
@@ -131,7 +460,7 @@ DEFAULT_TEMPLATES = [
     },
     {
         "name": "Tech & B-Roll Deep Dive",
-        "description": "Sharp active-speaker studio pill captions tailored for product breakdowns and B-roll cutaways.",
+        "description": "Sharp active-speaker typography tailored for product breakdowns and B-roll cutaways.",
         "preset_category": "tech",
         "framing_mode": "active_speaker",
         "smoothing_alpha": 0.16,
@@ -148,6 +477,9 @@ DEFAULT_TEMPLATES = [
         "subtitle_highlight_color": "#22D3EE",
         "subtitle_position_y_pct": 0.74,
         "max_words_per_line": 3,
+        "font_family": "Manrope",
+        "secondary_font_family": "Inter",
+        "font_weight": 700,
         "show_disclosure_overlay": True,
         "disclosure_position": "top_left",
         "loudnorm_enabled": True,
@@ -155,7 +487,7 @@ DEFAULT_TEMPLATES = [
     },
     {
         "name": "High-Retention Debate",
-        "description": "Responsive interview switching on cuts, bold pop captions, conservative pause tightening.",
+        "description": "Responsive interview switching on cuts, expressive reaction typography, conservative pause tightening.",
         "preset_category": "interview",
         "framing_mode": "active_speaker",
         "smoothing_alpha": 0.22,
@@ -172,81 +504,11 @@ DEFAULT_TEMPLATES = [
         "subtitle_highlight_color": "#38BDF8",
         "subtitle_position_y_pct": 0.71,
         "max_words_per_line": 2,
+        "font_family": "Montserrat",
+        "secondary_font_family": "Bebas Neue",
+        "font_weight": 800,
         "show_disclosure_overlay": True,
         "disclosure_position": "top_center",
-        "loudnorm_enabled": True,
-        "is_default": False,
-    },
-    {
-        "name": "Entertainment & Story Hook",
-        "description": "Dynamic hook-forward framing with restrained jump-cut punch-ins and expressive highlight words.",
-        "preset_category": "entertainment",
-        "framing_mode": "active_speaker",
-        "smoothing_alpha": 0.20,
-        "punch_in_zoom": True,
-        "split_screen_enabled": False,
-        "remove_silence": True,
-        "min_silence_ms": 600,
-        "silence_threshold_db": -36.0,
-        "silence_pad_ms": 130,
-        "subtitle_enabled": True,
-        "subtitle_style": "bold_pop",
-        "subtitle_font_size": 60,
-        "subtitle_primary_color": "#FFFFFF",
-        "subtitle_highlight_color": "#FB7185",
-        "subtitle_position_y_pct": 0.73,
-        "max_words_per_line": 3,
-        "show_disclosure_overlay": True,
-        "disclosure_position": "top_left",
-        "loudnorm_enabled": True,
-        "is_default": False,
-    },
-    {
-        "name": "Minimal Creator Safe",
-        "description": "Gentle camera tracking, minimal lower-third subtitle bar, untouched natural pacing.",
-        "preset_category": "business",
-        "framing_mode": "active_speaker",
-        "smoothing_alpha": 0.10,
-        "punch_in_zoom": False,
-        "split_screen_enabled": False,
-        "remove_silence": False,
-        "min_silence_ms": 900,
-        "silence_threshold_db": -40.0,
-        "silence_pad_ms": 200,
-        "subtitle_enabled": True,
-        "subtitle_style": "minimal_bar",
-        "subtitle_font_size": 50,
-        "subtitle_primary_color": "#F8FAFC",
-        "subtitle_highlight_color": "#A3E635",
-        "subtitle_position_y_pct": 0.78,
-        "max_words_per_line": 4,
-        "show_disclosure_overlay": True,
-        "disclosure_position": "top_left",
-        "loudnorm_enabled": True,
-        "is_default": False,
-    },
-    {
-        "name": "Campaign Branded Promo",
-        "description": "Centered framing with prominent brand badge and compliant disclosure banner.",
-        "preset_category": "entertainment",
-        "framing_mode": "center",
-        "smoothing_alpha": 0.12,
-        "punch_in_zoom": False,
-        "split_screen_enabled": False,
-        "remove_silence": True,
-        "min_silence_ms": 750,
-        "silence_threshold_db": -38.0,
-        "silence_pad_ms": 160,
-        "subtitle_enabled": True,
-        "subtitle_style": "karaoke_pill",
-        "subtitle_font_size": 56,
-        "subtitle_primary_color": "#FFFFFF",
-        "subtitle_highlight_color": "#FB7185",
-        "subtitle_position_y_pct": 0.75,
-        "max_words_per_line": 3,
-        "show_disclosure_overlay": True,
-        "disclosure_position": "top_center",
-        "brand_badge_text": "FEATURED CLIP",
         "loudnorm_enabled": True,
         "is_default": False,
     },
@@ -591,6 +853,46 @@ def _compose_dual_split_frame(
     return canvas
 
 
+def _compose_gaming_split_frame(
+    frame: np.ndarray,
+    facecam_box: tuple[float, float, float, float] | None,
+    gameplay_cx: float,
+    target_w: int,
+    target_h: int,
+) -> np.ndarray:
+    """Render 9:16 stacked streamer/gaming layout: corner facecam top (~34%), 16:9 gameplay bottom (~66%)."""
+    src_h, src_w = frame.shape[:2]
+    div_h = max(2, min(5, target_h // 400))
+    top_h = int(round((target_h - div_h) * 0.34))
+    bot_h = target_h - div_h - top_h
+
+    # Top pane: zoomed corner facecam (fallback top-left overlay region if corner box undetected)
+    fcx, fcy, fw_n, fh_n = facecam_box if facecam_box is not None else (0.14, 0.22, 0.22, 0.28)
+    cam_aspect = target_w / max(1, top_h)
+    box_w_px = max(int(src_w * max(0.18, min(0.45, fw_n * 2.1))), int(src_h * 0.24 * cam_aspect))
+    box_w_px = min(src_w, max(64, (box_w_px // 2) * 2))
+    box_h_px = min(src_h, max(48, (int(round(box_w_px / cam_aspect)) // 2) * 2))
+    fx0 = max(0, min(src_w - box_w_px, int(round(fcx * src_w)) - box_w_px // 2))
+    fy0 = max(0, min(src_h - box_h_px, int(round(fcy * src_h)) - box_h_px // 2))
+    top_crop = frame[fy0 : fy0 + box_h_px, fx0 : fx0 + box_w_px]
+    top_pane = cv2.resize(top_crop, (target_w, top_h), interpolation=cv2.INTER_LINEAR)
+
+    # Bottom pane: preserve central/active gameplay field cleanly without extreme cropping
+    g_aspect = target_w / max(1, bot_h)
+    gw = min(src_w, max(2, int(round((src_h * g_aspect) / 2.0)) * 2))
+    gh = min(src_h, max(2, int(round((gw / g_aspect) / 2.0)) * 2))
+    gx0 = max(0, min(src_w - gw, int(round(max(0.15, min(0.85, gameplay_cx)) * src_w)) - gw // 2))
+    gy0 = max(0, min(src_h - gh, (src_h - gh) // 2))
+    bot_crop = frame[gy0 : gy0 + gh, gx0 : gx0 + gw]
+    bot_pane = cv2.resize(bot_crop, (target_w, bot_h), interpolation=cv2.INTER_LINEAR)
+
+    canvas = np.zeros((target_h, target_w, 3), dtype=np.uint8)
+    canvas[:top_h] = top_pane
+    canvas[top_h : top_h + div_h] = (24, 24, 28)
+    canvas[top_h + div_h :] = bot_pane
+    return canvas
+
+
 def analyze_framing_timeline(
     video_path: Path,
     keep_segments: list[KeepSegment],
@@ -668,6 +970,7 @@ def analyze_framing_timeline(
 
     cap = cv2.VideoCapture(str(video_path))
     raw_targets: list[tuple[float, float | None, tuple[float, float] | None]] = []
+    corner_face_boxes: list[tuple[float, float, float, float]] = []
     # Tracked face identities: list of (track_id, last_cx, last_lip_gap)
     prev_tracks: list[tuple[int, float, float]] = []
     next_track_id = 1
@@ -717,8 +1020,12 @@ def analyze_framing_timeline(
                     if not xs or not ys:
                         continue
                     face_cx = float((min(xs) + max(xs)) * 0.5)
+                    face_cy = float((min(ys) + max(ys)) * 0.5)
+                    face_w = max(0.04, float(max(xs) - min(xs)))
                     face_h = max(0.05, float(max(ys) - min(ys)))
-                    face_area = float((max(xs) - min(xs)) * face_h)
+                    face_area = float(face_w * face_h)
+                    if face_area <= 0.09 and (face_cx < 0.34 or face_cx > 0.66) and (face_cy < 0.38 or face_cy > 0.62):
+                        corner_face_boxes.append((face_cx, face_cy, face_w, face_h))
                     lip_gap = abs(lms[13].y - lms[14].y) / face_h if len(lms) > 14 else 0.0
 
                     # Nearest-neighbor spatial identity matching
@@ -801,8 +1108,13 @@ def analyze_framing_timeline(
                 for det in res.detections or []:
                     bb = det.bounding_box
                     cx = (bb.origin_x + bb.width * 0.5) / max(1, sw)
+                    cy = (bb.origin_y + bb.height * 0.5) / max(1, sh)
+                    fw_n = bb.width / max(1, sw)
+                    fh_n = bb.height / max(1, sh)
                     det_xs.append(float(cx))
-                    area = (bb.width * bb.height) / max(1, sw * sh)
+                    area = fw_n * fh_n
+                    if area <= 0.09 and (cx < 0.34 or cx > 0.66) and (cy < 0.38 or cy > 0.62):
+                        corner_face_boxes.append((float(cx), float(cy), float(fw_n), float(fh_n)))
                     if area > best_area:
                         best_area = area
                         detected_cx = float(cx)
@@ -820,8 +1132,13 @@ def analyze_framing_timeline(
                 haar_xs: list[float] = []
                 for (fx, fy, fbw, fbh) in faces:
                     cx = (fx + fbw * 0.5) / max(1, sw)
+                    cy = (fy + fbh * 0.5) / max(1, sh)
+                    fw_n = fbw / max(1, sw)
+                    fh_n = fbh / max(1, sh)
                     haar_xs.append(float(cx))
-                    area = (fbw * fbh) / max(1, sw * sh)
+                    area = fw_n * fh_n
+                    if area <= 0.09 and (cx < 0.34 or cx > 0.66) and (cy < 0.38 or cy > 0.62):
+                        corner_face_boxes.append((float(cx), float(cy), float(fw_n), float(fh_n)))
                     motion = 0.0
                     if prev_gray_small is not None and prev_gray_small.shape == gray.shape:
                         my0 = fy + int(fbh * 0.55)
@@ -890,11 +1207,21 @@ def analyze_framing_timeline(
         right_samples.append(round(max(0.05, min(0.95, cur_right)), 4))
         prev_src_t = src_t
 
+    facecam_box: tuple[float, float, float, float] | None = None
+    if len(corner_face_boxes) >= max(2, len(raw_targets) // 5):
+        facecam_box = (
+            float(np.median([b[0] for b in corner_face_boxes])),
+            float(np.median([b[1] for b in corner_face_boxes])),
+            float(np.median([b[2] for b in corner_face_boxes])),
+            float(np.median([b[3] for b in corner_face_boxes])),
+        )
+
     return {
         "cx_samples": smoothed,
         "left_samples": left_samples,
         "right_samples": right_samples,
         "dual_speaker_ratio": round(dual_frames / max(1, len(raw_targets)), 3),
+        "facecam_box": facecam_box,
         "dt": dt,
     }
 
@@ -930,25 +1257,12 @@ def analyze_active_speaker_centers(
     return res["cx_samples"], res["dt"]
 
 
-def _group_word_chunks(words: list[dict[str, Any]], max_words: int = 3) -> list[dict[str, Any]]:
-    chunks: list[dict[str, Any]] = []
-    buf: list[dict[str, Any]] = []
-    for w in words:
-        buf.append(w)
-        char_len = sum(len(item["word"]) for item in buf) + len(buf)
-        ends_sentence = str(w["word"]).endswith((".", "!", "?", ","))
-        if len(buf) >= max_words or char_len >= 20 or ends_sentence:
-            chunks.append(
-                {
-                    "start": buf[0]["start"],
-                    "end": buf[-1]["end"],
-                    "words": list(buf),
-                }
-            )
-            buf = []
-    if buf:
-        chunks.append({"start": buf[0]["start"], "end": buf[-1]["end"], "words": list(buf)})
-    return chunks
+def _group_word_chunks(
+    words: list[dict[str, Any]],
+    max_words: int = 3,
+    style: str = "modern_podcast",
+) -> list[dict[str, Any]]:
+    return group_semantic_phrases(words, style=style, max_words=max_words)
 
 
 Overlay = tuple[int, int, np.ndarray, np.ndarray]
@@ -1060,114 +1374,40 @@ def _render_subtitle_strip(
     safe_zone: PlatformSafeZone | None = None,
     scale_factor: float = 1.0,
     emphasis_terms: set[str] | None = None,
+    font_family: str = "Inter",
+    secondary_font_family: str = "Playfair Display",
+    font_weight: int = 600,
+    letter_spacing: float = 0.0,
+    line_spacing: float = 1.22,
+    subtitle_animation: str = "fade_rise",
+    anim_progress: float = 1.0,
+    bg_luminance: float = 60.0,
+    auto_contrast: bool = True,
 ) -> Overlay:
     sz = _scale_safe_zone(safe_zone or PLATFORM_SAFE_ZONES["universal_vertical"], scale_factor)
-    img = Image.new("RGBA", (width, strip_h), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-    full_chunk_text = " ".join(str(w.get("word", "")) for w in chunk_words)
-    has_dev = _contains_devanagari(full_chunk_text)
-    scaled_font_px = max(14, int(round(font_size * scale_factor)))
-    base_font = _load_font(scaled_font_px, devanagari=has_dev)
-    pop_font = _load_font(int(scaled_font_px * 1.11), devanagari=has_dev) if style in {"bold_pop", "karaoke_pill"} else base_font
-
-    primary_rgba = _hex_to_rgba(primary_color, 255)
-    highlight_rgba = _hex_to_rgba(highlight_color, 255)
-    # Soft complementary keyword-emphasis color derived by mixing primary and highlight
-    emph_rgba = (
-        int(primary_rgba[0] * 0.35 + highlight_rgba[0] * 0.65),
-        int(primary_rgba[1] * 0.35 + highlight_rgba[1] * 0.65),
-        int(primary_rgba[2] * 0.35 + highlight_rgba[2] * 0.65),
-        255,
+    img, _ = render_editorial_subtitle_strip(
+        width,
+        strip_h,
+        chunk_words,
+        active_word_idx,
+        style,
+        font_size,
+        primary_color,
+        highlight_color,
+        safe_left=sz.left_px,
+        safe_right=max(sz.left_px + int(round(240 * scale_factor)), width - sz.right_px),
+        scale_factor=scale_factor,
+        emphasis_terms=emphasis_terms,
+        font_family=font_family,
+        secondary_font_family=secondary_font_family,
+        font_weight=font_weight,
+        letter_spacing=letter_spacing,
+        line_spacing=line_spacing,
+        subtitle_animation=subtitle_animation,
+        anim_progress=anim_progress,
+        bg_luminance=bg_luminance,
+        auto_contrast=auto_contrast,
     )
-
-    safe_left = sz.left_px
-    safe_right = width - sz.right_px
-    max_line_w = max(int(round(320 * scale_factor)), safe_right - safe_left)
-    gap_px = max(6, int(round(16 * scale_factor)))
-    stroke_w = max(2, int(round((3 if style == "clean_caption" else 5) * scale_factor)))
-
-    # Wrap tokens into 1-2 lines strictly inside platform safe-zone width
-    lines: list[list[tuple[str, Any, tuple[int, int, int, int], bool, bool, int, int]]] = []
-    cur_line: list[tuple[str, Any, tuple[int, int, int, int], bool, bool, int, int]] = []
-    cur_w = 0
-    for idx, w in enumerate(chunk_words):
-        raw_txt = str(w["word"])
-        txt = raw_txt.upper() if (style in ("karaoke_pill", "bold_pop") and not has_dev) else raw_txt
-        is_active = idx == active_word_idx
-        is_emph = (not is_active) and _is_emphasis_token(raw_txt, emphasis_terms)
-        fnt = pop_font if (is_active or (is_emph and style == "bold_pop")) else base_font
-        col = highlight_rgba if is_active else (emph_rgba if is_emph else primary_rgba)
-        bb = draw.textbbox((0, 0), txt, font=fnt, stroke_width=stroke_w)
-        tw = bb[2] - bb[0]
-        th = bb[3] - bb[1]
-        add_w = tw + (gap_px if cur_line else 0)
-        if cur_line and cur_w + add_w > max_line_w:
-            lines.append(cur_line)
-            cur_line = [(txt, fnt, col, is_active, is_emph, tw, th)]
-            cur_w = tw
-        else:
-            cur_line.append((txt, fnt, col, is_active, is_emph, tw, th))
-            cur_w += add_w
-    if cur_line:
-        lines.append(cur_line)
-
-    line_heights = [max((tok[6] for tok in ln), default=scaled_font_px) for ln in lines]
-    line_gap = max(6, int(round(18 * scale_factor)))
-    total_block_h = sum(line_heights) + line_gap * max(0, len(lines) - 1)
-    max_line_actual_w = max(
-        (sum(tok[5] for tok in ln) + gap_px * max(0, len(ln) - 1) for ln in lines),
-        default=max(40, int(round(100 * scale_factor))),
-    )
-
-    if style == "minimal_bar":
-        pad_bar = max(12, int(round(36 * scale_factor)))
-        bar_w = min(max_line_w + pad_bar, max_line_actual_w + int(round(48 * scale_factor)))
-        bx0 = safe_left + max(0, (max_line_w - bar_w) // 2)
-        by0 = max(2, (strip_h - total_block_h) // 2 - int(round(16 * scale_factor)))
-        draw.rounded_rectangle(
-            [bx0, by0, bx0 + bar_w, min(strip_h - 2, by0 + total_block_h + int(round(32 * scale_factor)))],
-            radius=max(6, int(round(20 * scale_factor))),
-            fill=(10, 12, 18, 200),
-        )
-
-    y_cursor = max(4, (strip_h - total_block_h) // 2)
-    shadow_off = max(1, int(round(3 * scale_factor)))
-    for ln_idx, ln in enumerate(lines):
-        ln_w = sum(tok[5] for tok in ln) + gap_px * max(0, len(ln) - 1)
-        ln_h = line_heights[ln_idx]
-        cursor_x = safe_left + max(0, (max_line_w - ln_w) // 2)
-        for txt, fnt, col, is_active, is_emph, tw, th in ln:
-            y_pos = y_cursor - (int(round(4 * scale_factor)) if (is_active and style == "bold_pop") else 0)
-            if is_active and style == "karaoke_pill":
-                px = max(4, int(round(10 * scale_factor)))
-                py = max(3, int(round(6 * scale_factor)))
-                draw.rounded_rectangle(
-                    [cursor_x - px, y_pos - py, cursor_x + tw + px, y_pos + th + px],
-                    radius=max(5, int(round(14 * scale_factor))),
-                    fill=(15, 23, 42, 228),
-                    outline=highlight_rgba,
-                    width=max(1, int(round(2 * scale_factor))),
-                )
-            # Soft drop shadow improves legibility on high-contrast footage, especially for clean_caption
-            draw.text(
-                (cursor_x + shadow_off, y_pos + shadow_off),
-                txt,
-                font=fnt,
-                fill=(4, 6, 12, 165),
-                stroke_width=stroke_w,
-                stroke_fill=(4, 6, 12, 165),
-            )
-            draw.text(
-                (cursor_x, y_pos),
-                txt,
-                font=fnt,
-                fill=col,
-                stroke_width=stroke_w,
-                stroke_fill=(8, 10, 14, 245),
-            )
-            cursor_x += tw + gap_px
-        y_cursor += ln_h + line_gap
-
     return _prepare_cached_overlay(img)
 
 
@@ -1189,6 +1429,23 @@ class EditorService:
 
     def seed_default_templates(self) -> None:
         with self.db.session() as session:
+            # Upgrade legacy default yellow-karaoke template seamlessly if user DB already has it
+            legacy_def = session.scalar(
+                select(EditingTemplate).where(
+                    EditingTemplate.name == "Clean Podcast Vertical",
+                    EditingTemplate.subtitle_style == "karaoke_pill",
+                )
+            )
+            modern_exists = session.scalar(
+                select(EditingTemplate.id).where(EditingTemplate.name == "Modern Podcast").limit(1)
+            )
+            if legacy_def is not None and modern_exists is None:
+                modern_spec = DEFAULT_TEMPLATES[0]
+                for k, v in modern_spec.items():
+                    if hasattr(legacy_def, k):
+                        setattr(legacy_def, k, v)
+                session.flush()
+
             existing_names = set(session.scalars(select(EditingTemplate.name)).all())
             has_any_default = session.scalar(
                 select(EditingTemplate.id).where(EditingTemplate.is_default.is_(True)).limit(1)
@@ -1208,6 +1465,11 @@ class EditorService:
 
     @staticmethod
     def serialize_template(t: EditingTemplate) -> dict[str, Any]:
+        try:
+            effects_raw = json.loads(getattr(t, "effects_json", "{}") or "{}")
+        except Exception:
+            effects_raw = {}
+        effects_cfg = EffectsConfig.from_dict(effects_raw)
         return {
             "id": t.id,
             "name": t.name,
@@ -1231,6 +1493,16 @@ class EditorService:
             "subtitle_highlight_color": t.subtitle_highlight_color,
             "subtitle_position_y_pct": t.subtitle_position_y_pct,
             "max_words_per_line": t.max_words_per_line,
+            "font_family": getattr(t, "font_family", "Inter"),
+            "secondary_font_family": getattr(t, "secondary_font_family", "Playfair Display"),
+            "font_weight": int(getattr(t, "font_weight", 600) or 600),
+            "letter_spacing": float(getattr(t, "letter_spacing", 0.0) or 0.0),
+            "line_spacing": float(getattr(t, "line_spacing", 1.22) or 1.22),
+            "subtitle_animation": getattr(t, "subtitle_animation", "fade_rise"),
+            "caption_auto_contrast": bool(getattr(t, "caption_auto_contrast", True)),
+            "effects": effects_cfg.to_dict(),
+            "hook_style_default": getattr(t, "hook_style_default", "animated_headline"),
+            "hook_duration_default_sec": float(getattr(t, "hook_duration_default_sec", 2.5) or 2.5),
             "show_disclosure_overlay": t.show_disclosure_overlay,
             "disclosure_position": t.disclosure_position,
             "brand_badge_text": t.brand_badge_text,
@@ -1240,25 +1512,37 @@ class EditorService:
         }
 
     def create_template(self, data: dict[str, Any]) -> dict[str, Any]:
+        payload = dict(data)
+        if "effects" in payload and payload["effects"] is not None:
+            eff = payload.pop("effects")
+            payload["effects_json"] = json.dumps(EffectsConfig.from_dict(eff).to_dict())
+        elif "effects" in payload:
+            payload.pop("effects")
         with self.db.session() as session:
-            if data.get("is_default"):
+            if payload.get("is_default"):
                 for other in session.scalars(select(EditingTemplate)).all():
                     other.is_default = False
-            tpl = EditingTemplate(**{k: v for k, v in data.items() if hasattr(EditingTemplate, k)})
+            tpl = EditingTemplate(**{k: v for k, v in payload.items() if hasattr(EditingTemplate, k)})
             session.add(tpl)
             session.flush()
             session.refresh(tpl)
             return self.serialize_template(tpl)
 
     def update_template(self, template_id: int, updates: dict[str, Any]) -> dict[str, Any]:
+        payload = dict(updates)
+        if "effects" in payload and payload["effects"] is not None:
+            eff = payload.pop("effects")
+            payload["effects_json"] = json.dumps(EffectsConfig.from_dict(eff).to_dict())
+        elif "effects" in payload:
+            payload.pop("effects")
         with self.db.session() as session:
             tpl = session.get(EditingTemplate, template_id)
             if not tpl:
                 raise KeyError(f"Template {template_id} not found.")
-            if updates.get("is_default"):
+            if payload.get("is_default"):
                 for other in session.scalars(select(EditingTemplate)).all():
                     other.is_default = False
-            for k, v in updates.items():
+            for k, v in payload.items():
                 if v is not None and hasattr(tpl, k):
                     setattr(tpl, k, v)
             session.flush()
@@ -1288,6 +1572,10 @@ class EditorService:
         broll_start_sec: float | None = None,
         broll_end_sec: float | None = None,
         social_account_label: str = "primary_account",
+        hook_text: str | None = None,
+        hook_style: str | None = None,
+        hook_duration_sec: float | None = None,
+        style_overrides: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         with self.db.session() as session:
             src = session.get(SourceMedia, source_id)
@@ -1334,6 +1622,16 @@ class EditorService:
                 campaign.platform if (campaign and campaign.platform in PLATFORM_SAFE_ZONES) else "universal_vertical"
             )
             eff_quality = "draft" if render_quality == "draft" else "final"
+            eff_hook_style = hook_style or (getattr(tpl, "hook_style_default", "animated_headline") if tpl else "animated_headline")
+            eff_hook_dur = (
+                float(hook_duration_sec)
+                if hook_duration_sec is not None
+                else float(getattr(tpl, "hook_duration_default_sec", 2.5) if tpl else 2.5)
+            )
+            eff_hook_text = (hook_text if hook_text is not None else "").strip()
+            if not eff_hook_text and moment is not None and eff_hook_style != "none":
+                eff_hook_text = " ".join((moment.hook_line or "").strip().split()[:6])
+
             clip = Clip(
                 source_id=source_id,
                 campaign_id=eff_campaign_id,
@@ -1353,6 +1651,10 @@ class EditorService:
                 broll_end_sec=broll_end_sec,
                 social_account_label=social_account_label or "primary_account",
                 disclosure_text_override=(campaign.disclosure_text if (campaign and campaign.disclosure_required) else None),
+                hook_text=eff_hook_text or None,
+                hook_style=eff_hook_style,
+                hook_duration_sec=max(0.0, min(8.0, eff_hook_dur)),
+                style_overrides_json=json.dumps(style_overrides) if style_overrides else None,
             )
             if moment:
                 moment.status = "selected"
@@ -1363,6 +1665,10 @@ class EditorService:
 
     @staticmethod
     def serialize_clip(c: Clip) -> dict[str, Any]:
+        try:
+            style_ov = json.loads(getattr(c, "style_overrides_json", "") or "null")
+        except Exception:
+            style_ov = None
         return {
             "id": c.id,
             "source_id": c.source_id,
@@ -1379,6 +1685,10 @@ class EditorService:
             "remove_silence": c.remove_silence,
             "disclosure_text_override": c.disclosure_text_override,
             "captions_override": json.loads(c.captions_override_json) if c.captions_override_json else None,
+            "hook_text": getattr(c, "hook_text", None),
+            "hook_style": getattr(c, "hook_style", "animated_headline"),
+            "hook_duration_sec": float(getattr(c, "hook_duration_sec", 2.5) or 0.0),
+            "style_overrides": style_ov,
             "creator_minutes_spent": c.creator_minutes_spent,
             "platform_target": getattr(c, "platform_target", "universal_vertical"),
             "compliance_attestations": json.loads(getattr(c, "compliance_attestations_json", "{}") or "{}"),
@@ -1406,6 +1716,138 @@ class EditorService:
             "expected_payout_snapshot_usd": c.expected_payout_snapshot_usd,
             "created_at": c.created_at.isoformat(),
             "updated_at": c.updated_at.isoformat(),
+        }
+
+    def _resolve_clip_visual_config(
+        self,
+        tpl: EditingTemplate | None,
+        clip: Clip,
+        campaign: Campaign | None,
+        *,
+        override_dict: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Resolve effective typography, effects, hook, and campaign guardrails cleanly."""
+        from clipflow.services.director import EditingDirector
+
+        style_ov: dict[str, Any] = {}
+        raw_ov = getattr(clip, "style_overrides_json", None)
+        if raw_ov:
+            try:
+                parsed = json.loads(raw_ov)
+                if isinstance(parsed, dict):
+                    style_ov.update(parsed)
+            except Exception:
+                pass
+        if isinstance(override_dict, dict):
+            style_ov.update({k: v for k, v in override_dict.items() if v is not None})
+
+        sub_style = str(style_ov.get("subtitle_style") or (tpl.subtitle_style if tpl else "modern_podcast"))
+        font_family = str(style_ov.get("font_family") or (getattr(tpl, "font_family", "Inter") if tpl else "Inter"))
+        sec_font = str(
+            style_ov.get("secondary_font_family")
+            or (getattr(tpl, "secondary_font_family", "Playfair Display") if tpl else "Playfair Display")
+        )
+        font_weight = int(style_ov.get("font_weight") or (getattr(tpl, "font_weight", 600) if tpl else 600))
+        letter_spacing = float(
+            style_ov["letter_spacing"]
+            if "letter_spacing" in style_ov
+            else (getattr(tpl, "letter_spacing", 0.0) if tpl else 0.0)
+        )
+        line_spacing = float(
+            style_ov.get("line_spacing")
+            or (getattr(tpl, "line_spacing", 1.22) if tpl else 1.22)
+        )
+        sub_anim = str(
+            style_ov.get("subtitle_animation")
+            or (getattr(tpl, "subtitle_animation", "fade_rise") if tpl else "fade_rise")
+        )
+        auto_contrast = bool(
+            style_ov["caption_auto_contrast"]
+            if "caption_auto_contrast" in style_ov
+            else (getattr(tpl, "caption_auto_contrast", True) if tpl else True)
+        )
+        sub_font_size = int(
+            style_ov.get("subtitle_font_size")
+            or (tpl.subtitle_font_size if tpl else 56)
+        )
+        sub_primary = str(
+            style_ov.get("subtitle_primary_color")
+            or (tpl.subtitle_primary_color if tpl else "#F8FAFC")
+        )
+        sub_highlight = str(
+            style_ov.get("subtitle_highlight_color")
+            or (tpl.subtitle_highlight_color if tpl else "#EAB308")
+        )
+        sub_y_pct = float(
+            style_ov["subtitle_position_y_pct"]
+            if "subtitle_position_y_pct" in style_ov
+            else (tpl.subtitle_position_y_pct if tpl else 0.74)
+        )
+        max_words = int(
+            style_ov.get("max_words_per_line")
+            or (tpl.max_words_per_line if tpl else 4)
+        )
+
+        # Merge Effects: template effects_json -> clip effects_json / nested effects dict -> direct keys
+        tpl_eff_raw: dict[str, Any] = {}
+        if tpl and getattr(tpl, "effects_json", None):
+            try:
+                tpl_eff_raw = json.loads(tpl.effects_json or "{}")
+            except Exception:
+                tpl_eff_raw = {}
+        eff_cfg = EffectsConfig.from_dict(tpl_eff_raw)
+        if isinstance(style_ov.get("effects"), dict):
+            eff_cfg = eff_cfg.merged_with(style_ov["effects"])
+        eff_cfg = eff_cfg.merged_with(style_ov)
+
+        tpl_punch_zoom = bool(getattr(tpl, "punch_in_zoom", True)) if tpl else True
+        overlay_allowed = not bool(campaign and not campaign.overlay_logo_allowed)
+        has_broll = bool(getattr(clip, "broll_path", None))
+
+        director = EditingDirector()
+        eff_cfg, broll_ok, overlay_ok, punch_zoom_ok, comp_overrides = director.apply_campaign_guardrails(
+            campaign,
+            eff_cfg,
+            allow_broll=has_broll,
+            overlay_allowed=overlay_allowed,
+            punch_in_zoom=tpl_punch_zoom,
+        )
+
+        hook_text = (getattr(clip, "hook_text", None) or "").strip()
+        hook_style = str(
+            getattr(clip, "hook_style", None)
+            or (getattr(tpl, "hook_style_default", "animated_headline") if tpl else "animated_headline")
+        )
+        hook_dur = float(
+            getattr(clip, "hook_duration_sec", None)
+            if getattr(clip, "hook_duration_sec", None) is not None
+            else (getattr(tpl, "hook_duration_default_sec", 2.5) if tpl else 2.5)
+        )
+        if not overlay_ok:
+            hook_style = "none"
+
+        return {
+            "subtitle_style": sub_style,
+            "font_family": font_family,
+            "secondary_font_family": sec_font,
+            "font_weight": font_weight,
+            "letter_spacing": letter_spacing,
+            "line_spacing": line_spacing,
+            "subtitle_animation": sub_anim,
+            "caption_auto_contrast": auto_contrast,
+            "subtitle_font_size": sub_font_size,
+            "subtitle_primary_color": sub_primary,
+            "subtitle_highlight_color": sub_highlight,
+            "subtitle_position_y_pct": sub_y_pct,
+            "max_words_per_line": max_words,
+            "effects": eff_cfg,
+            "allow_broll": broll_ok,
+            "overlay_allowed": overlay_ok,
+            "punch_in_zoom": punch_zoom_ok,
+            "hook_text": hook_text,
+            "hook_style": hook_style,
+            "hook_duration_sec": max(0.0, hook_dur),
+            "campaign_overrides": comp_overrides,
         }
 
     def render_clip(
@@ -1485,22 +1927,28 @@ class EditorService:
             target_w = max(2, (int(round(base_w * scale_factor)) // 2) * 2)
             target_h = max(2, (int(round(base_h * scale_factor)) // 2) * 2)
             smoothing_alpha = tpl.smoothing_alpha if tpl else 0.14
-            tpl_punch_zoom = bool(getattr(tpl, "punch_in_zoom", True)) if tpl else True
             tpl_split_enabled = bool(getattr(tpl, "split_screen_enabled", True)) if tpl else True
             min_silence_ms = tpl.min_silence_ms if tpl else 750
             silence_thresh_db = tpl.silence_threshold_db if tpl else -38.0
             silence_pad_ms = tpl.silence_pad_ms if tpl else 160
             sub_enabled = tpl.subtitle_enabled if tpl else True
-            sub_style = tpl.subtitle_style if tpl else "karaoke_pill"
-            sub_font_size = tpl.subtitle_font_size if tpl else 58
-            sub_primary = tpl.subtitle_primary_color if tpl else "#FFFFFF"
-            sub_highlight = tpl.subtitle_highlight_color if tpl else "#FACC15"
-            sub_y_pct = tpl.subtitle_position_y_pct if tpl else 0.74
-            max_words_line = tpl.max_words_per_line if tpl else 3
             show_disclosure = tpl.show_disclosure_overlay if tpl else True
             disclosure_pos = tpl.disclosure_position if tpl else "top_left"
-            brand_badge = (tpl.brand_badge_text if (tpl and (not campaign or campaign.overlay_logo_allowed)) else None)
             loudnorm_enabled = (tpl.loudnorm_enabled if tpl else True) and (eff_quality == "final")
+
+            vis = self._resolve_clip_visual_config(tpl, clip, campaign)
+            sub_style = vis["subtitle_style"]
+            sub_font_size = vis["subtitle_font_size"]
+            sub_primary = vis["subtitle_primary_color"]
+            sub_highlight = vis["subtitle_highlight_color"]
+            sub_y_pct = vis["subtitle_position_y_pct"]
+            max_words_line = vis["max_words_per_line"]
+            tpl_punch_zoom = bool(vis["punch_in_zoom"])
+            effects_cfg: EffectsConfig = vis["effects"]
+            hook_text = vis["hook_text"]
+            hook_style = vis["hook_style"]
+            hook_duration_sec = vis["hook_duration_sec"]
+            brand_badge = tpl.brand_badge_text if (tpl and vis["overlay_allowed"]) else None
 
             emphasis_terms: set[str] = set()
             if campaign is not None:
@@ -1509,7 +1957,7 @@ class EditorService:
                 for tag in json.loads(campaign.required_hashtags_json or "[]"):
                     emphasis_terms.add(str(tag).lstrip("#").lower())
 
-            broll_path_str = getattr(clip, "broll_path", None)
+            broll_path_str = getattr(clip, "broll_path", None) if vis["allow_broll"] else None
             broll_start = float(getattr(clip, "broll_start_sec", None) or 0.0)
             broll_end = float(getattr(clip, "broll_end_sec", None) or 0.0)
             broll_file: Path | None = None
@@ -1664,21 +2112,61 @@ class EditorService:
         if dec_w <= 0:
             dec_w = 854 if eff_quality == "draft" else 1280
 
-        use_split_screen = (
+        use_gaming_split = (
+            crop_mode == "gaming_facecam_top"
+            or (crop_mode == "auto_layout" and framing.get("facecam_box") is not None and dec_w > dec_h)
+        )
+        use_split_screen = (not use_gaming_split) and (
             crop_mode == "split_screen"
             or (crop_mode == "auto_layout" and tpl_split_enabled and dec_w > dec_h and framing["dual_speaker_ratio"] >= 0.35)
         )
+        gaming_facecam_box = framing.get("facecam_box")
 
         out_fps = min(24.0 if eff_quality == "draft" else 30.0, max(15.0, src_fps))
         span_dur = trim_end - trim_start
 
+        # Compute meaningful transition/emotional beats for film burns (never random)
+        beat_times: list[float] = []
+        if effects_cfg.film_burn_intensity > 0.0:
+            if hook_text and hook_duration_sec > 0.4:
+                beat_times.append(round(hook_duration_sec, 3))
+            beat_times.extend(cut_out_times[:6])
+            if wav_path is not None and wav_path.exists():
+                from clipflow.services.moments import compute_wav_energy_bins
+                e_bins = compute_wav_energy_bins(wav_path, bin_sec=0.5)
+                if e_bins:
+                    b0 = max(0, int(trim_start / 0.5))
+                    b1 = min(len(e_bins), max(b0 + 1, int(trim_end / 0.5)))
+                    local_bins = e_bins[b0:b1]
+                    if local_bins:
+                        peak_i = int(np.argmax(local_bins))
+                        beat_times.append(round(min(out_duration - 0.3, peak_i * 0.5), 3))
+
+        effects_proc = EffectsProcessor(
+            target_w,
+            target_h,
+            out_fps,
+            out_duration,
+            effects_cfg,
+            beat_times=beat_times,
+        )
+
         # Prepare subtitle overlay cache strictly inside scaled platform safe zones
-        chunks = _group_word_chunks(words_for_captions, max_words=max_words_line) if sub_enabled else []
-        sub_strip_h = max(90, int(round(280 * scale_factor)))
+        chunks = (
+            _group_word_chunks(words_for_captions, max_words=max_words_line, style=sub_style)
+            if sub_enabled
+            else []
+        )
+        sub_strip_h = max(110, int(round(320 * scale_factor)))
         scaled_sz = _scale_safe_zone(safe_zone, scale_factor)
         min_sub_top = scaled_sz.top_px + int(round(120 * scale_factor))
         max_safe_sub_y0 = max(min_sub_top, target_h - scaled_sz.bottom_px - sub_strip_h)
-        sub_y0 = max(min_sub_top, min(max_safe_sub_y0, int(target_h * sub_y_pct) - sub_strip_h // 2))
+        if use_gaming_split:
+            # Keep captions clean over the gameplay lower split or near split seam without colliding HUD
+            sub_y0 = max(min_sub_top, min(max_safe_sub_y0, int(target_h * max(sub_y_pct, 0.72)) - sub_strip_h // 2))
+        else:
+            sub_y0 = max(min_sub_top, min(max_safe_sub_y0, int(target_h * sub_y_pct) - sub_strip_h // 2))
+
         top_overlay = _render_top_overlay_strip(
             target_w,
             disclosure_text,
@@ -1687,10 +2175,39 @@ class EditorService:
             safe_zone=safe_zone,
             scale_factor=scale_factor,
         )
-        sub_cache = {}
+        sub_cache: dict[tuple[Any, ...], Overlay] = {}
+        hook_cache: dict[int, Overlay | None] = {}
         caption_cursor = 0
+        last_bg_luma = 60.0
 
-        def _get_subtitle_overlay(t_out: float) -> Overlay | None:
+        def _get_hook_overlay(t_out: float) -> Overlay | None:
+            if not hook_text or hook_style == "none" or hook_duration_sec <= 0.1 or t_out > hook_duration_sec:
+                return None
+            step_key = int(round(t_out * 15.0))
+            if step_key not in hook_cache:
+                if len(hook_cache) > 8:
+                    hook_cache.clear()
+                rgba = render_hook_overlay(
+                    target_w,
+                    target_h,
+                    hook_text,
+                    hook_style,
+                    t_out=t_out,
+                    hook_duration_sec=hook_duration_sec,
+                    safe_left=scaled_sz.left_px,
+                    safe_right=max(scaled_sz.left_px + 200, target_w - scaled_sz.right_px),
+                    safe_top=scaled_sz.top_px + int(round(44 * scale_factor)),
+                    scale_factor=scale_factor,
+                    font_family=vis["font_family"],
+                    secondary_font_family=vis["secondary_font_family"],
+                    primary_color=sub_primary,
+                    accent_color=sub_highlight,
+                    y_anchor_pct=0.35 if use_gaming_split else None,
+                )
+                hook_cache[step_key] = _prepare_cached_overlay(rgba) if rgba is not None else None
+            return hook_cache[step_key]
+
+        def _get_subtitle_overlay(t_out: float, bg_luma: float) -> Overlay | None:
             nonlocal caption_cursor
             while caption_cursor < len(chunks) and t_out > chunks[caption_cursor]["end"] + 0.12:
                 caption_cursor += 1
@@ -1702,7 +2219,11 @@ class EditorService:
                     for wi, w in enumerate(ch["words"]):
                         if t_out >= w["start"] - 0.04:
                             w_idx = wi
-                    key = (c_idx, w_idx)
+                    raw_prog = max(0.0, min(1.0, (t_out - ch["start"]) / 0.20))
+                    # Quantize onset animation into 6 cached steps + dark/bright luma bucket
+                    prog_q = round(raw_prog * 5.0) / 5.0
+                    luma_bucket = 1 if bg_luma > 138.0 else 0
+                    key = (c_idx, w_idx, prog_q, luma_bucket)
                     if key not in sub_cache:
                         sub_cache.clear()
                         sub_cache[key] = _render_subtitle_strip(
@@ -1717,6 +2238,15 @@ class EditorService:
                             safe_zone=safe_zone,
                             scale_factor=scale_factor,
                             emphasis_terms=emphasis_terms,
+                            font_family=vis["font_family"],
+                            secondary_font_family=vis["secondary_font_family"],
+                            font_weight=vis["font_weight"],
+                            letter_spacing=vis["letter_spacing"],
+                            line_spacing=vis["line_spacing"],
+                            subtitle_animation=vis["subtitle_animation"],
+                            anim_progress=prog_q,
+                            bg_luminance=bg_luma,
+                            auto_contrast=vis["caption_auto_contrast"],
                         )
                     return sub_cache[key]
             return None
@@ -1845,7 +2375,10 @@ class EditorService:
                     continue
 
                 frame = np.frombuffer(raw, dtype=np.uint8).reshape((dec_h, dec_w, 3))
-                if use_split_screen:
+                if use_gaming_split:
+                    gx = interpolate_crop_center(cx_samples, cx_dt, t_out, cut_out_times)
+                    canvas = _compose_gaming_split_frame(frame, gaming_facecam_box, gx, target_w, target_h)
+                elif use_split_screen:
                     lx = interpolate_crop_center(left_samples, cx_dt, t_out, cut_out_times)
                     rx = interpolate_crop_center(right_samples, cx_dt, t_out, cut_out_times)
                     canvas = _compose_dual_split_frame(frame, lx, rx, target_w, target_h)
@@ -1857,27 +2390,7 @@ class EditorService:
                         segment_cut_times,
                         enabled=(tpl_punch_zoom and crop_mode not in {"center", "custom"} and dec_w >= dec_h),
                     )
-                    zw = min(dec_w, max(2, int(round((crop_w / zoom) / 2.0)) * 2))
-                    zh = min(dec_h, max(2, int(round((crop_h / zoom) / 2.0)) * 2))
-                    x_center = int(round(cx * dec_w))
-                    x0 = max(0, min(dec_w - zw, x_center - zw // 2))
-                    y0 = max(0, min(dec_h - zh, int(round((dec_h - zh) * 0.35))))
-                    cropped = frame[y0 : y0 + zh, x0 : x0 + zw]
-
-                    if cropped.shape[1] != target_w or cropped.shape[0] != target_h:
-                        if dec_w / max(1, dec_h) < (target_w / target_h) * 0.95:
-                            scale_fit = min(target_w / cropped.shape[1], target_h / cropped.shape[0])
-                            nw = max(2, int(cropped.shape[1] * scale_fit))
-                            nh = max(2, int(cropped.shape[0] * scale_fit))
-                            resized = cv2.resize(cropped, (nw, nh), interpolation=cv2.INTER_LINEAR)
-                            canvas = np.zeros((target_h, target_w, 3), dtype=np.uint8)
-                            px = (target_w - nw) // 2
-                            py = (target_h - nh) // 2
-                            canvas[py : py + nh, px : px + nw] = resized
-                        else:
-                            canvas = cv2.resize(cropped, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
-                    else:
-                        canvas = cropped.copy()
+                    canvas = self._crop_vertical_frame(frame, cx, target_w, target_h, dec_w, dec_h, crop_w, crop_h, zoom=zoom)
 
                 if has_broll and broll_proc is not None and broll_proc.stdout is not None and broll_start <= t_out <= broll_end:
                     braw = broll_proc.stdout.read(broll_frame_bytes)
@@ -1890,9 +2403,31 @@ class EditorService:
                         elif fade > 0.01:
                             cv2.addWeighted(bframe, fade, canvas, 1.0 - fade, 0.0, dst=canvas)
 
+                if effects_cfg.has_any_effect():
+                    is_burst = any(abs(t_out - ct) <= 0.14 for ct in cut_out_times)
+                    canvas = effects_proc.apply_to_frame(
+                        canvas,
+                        out_frame_idx,
+                        t_out,
+                        is_transition_burst=is_burst,
+                    )
+
+                hook_ov = _get_hook_overlay(t_out)
+                if hook_ov is not None:
+                    _blend(canvas, hook_ov, 0)
+
                 if top_overlay is not None:
                     _blend(canvas, top_overlay)
-                sub_ov = _get_subtitle_overlay(t_out)
+
+                if out_frame_idx % 6 == 0:
+                    last_bg_luma = sample_region_luminance(
+                        canvas,
+                        sub_y0,
+                        min(target_h, sub_y0 + sub_strip_h),
+                        scaled_sz.left_px,
+                        max(scaled_sz.left_px + 40, target_w - scaled_sz.right_px),
+                    )
+                sub_ov = _get_subtitle_overlay(t_out, last_bg_luma)
                 if sub_ov is not None:
                     _blend(canvas, sub_ov, sub_y0)
 
@@ -1976,6 +2511,257 @@ class EditorService:
             "width": out_probe.width,
             "height": out_probe.height,
             "encoder_used": caps.video_encoder,
-            "layout_used": "split_screen" if use_split_screen else "single_speaker",
+            "layout_used": (
+                "gaming_facecam_split"
+                if use_gaming_split
+                else ("split_screen" if use_split_screen else "single_speaker")
+            ),
             "frames_rendered": out_frame_idx,
         }
+
+    @staticmethod
+    def _crop_vertical_frame(
+        frame: np.ndarray,
+        cx: float,
+        target_w: int,
+        target_h: int,
+        dec_w: int,
+        dec_h: int,
+        crop_w: int,
+        crop_h: int,
+        zoom: float = 1.0,
+    ) -> np.ndarray:
+        zw = min(dec_w, max(2, int(round((crop_w / zoom) / 2.0)) * 2))
+        zh = min(dec_h, max(2, int(round((crop_h / zoom) / 2.0)) * 2))
+        x_center = int(round(cx * dec_w))
+        x0 = max(0, min(dec_w - zw, x_center - zw // 2))
+        y0 = max(0, min(dec_h - zh, int(round((dec_h - zh) * 0.35))))
+        cropped = frame[y0 : y0 + zh, x0 : x0 + zw]
+        if cropped.shape[1] != target_w or cropped.shape[0] != target_h:
+            if dec_w / max(1, dec_h) < (target_w / target_h) * 0.95:
+                scale_fit = min(target_w / cropped.shape[1], target_h / cropped.shape[0])
+                nw = max(2, int(cropped.shape[1] * scale_fit))
+                nh = max(2, int(cropped.shape[0] * scale_fit))
+                resized = cv2.resize(cropped, (nw, nh), interpolation=cv2.INTER_LINEAR)
+                canvas = np.zeros((target_h, target_w, 3), dtype=np.uint8)
+                px = (target_w - nw) // 2
+                py = (target_h - nh) // 2
+                canvas[py : py + nh, px : px + nw] = resized
+                return canvas
+            return cv2.resize(cropped, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+        return cropped.copy()
+
+    def render_preview_frame(
+        self,
+        clip_id: int,
+        *,
+        time_offset_sec: float | None = None,
+        template_id: int | None = None,
+        subtitle_style: str | None = None,
+        hook_text: str | None = None,
+        hook_style: str | None = None,
+        hook_duration_sec: float | None = None,
+        style_overrides: dict[str, Any] | None = None,
+        preview_text: str | None = None,
+        preview_width: int = 540,
+        preview_film_burn: bool = False,
+    ) -> bytes:
+        """Render a single live JPEG frame for Style Studio without full MP4 re-encoding."""
+        with self.db.session() as session:
+            clip = session.get(Clip, clip_id)
+            if not clip:
+                raise KeyError(f"Clip {clip_id} not found.")
+            src = session.get(SourceMedia, clip.source_id)
+            if not src:
+                raise KeyError(f"Source {clip.source_id} not found.")
+            campaign = session.get(Campaign, clip.campaign_id) if clip.campaign_id else None
+            eff_tpl_id = template_id if template_id is not None else clip.template_id
+            tpl = session.get(EditingTemplate, eff_tpl_id) if eff_tpl_id else None
+            if not tpl:
+                tpl = session.scalar(select(EditingTemplate).where(EditingTemplate.is_default.is_(True)))
+            segments = session.scalars(
+                select(TranscriptSegment)
+                .where(
+                    TranscriptSegment.source_id == src.id,
+                    TranscriptSegment.end_sec >= clip.trim_start_sec,
+                    TranscriptSegment.start_sec <= clip.trim_end_sec,
+                )
+                .order_by(TranscriptSegment.segment_index.asc())
+            ).all()
+            video_path = verify_source_file(src)
+            trim_start = max(0.0, float(clip.trim_start_sec))
+            trim_end = min(float(src.duration_sec or clip.trim_end_sec), float(clip.trim_end_sec))
+            dur = max(0.5, trim_end - trim_start)
+            t_off = float(time_offset_sec) if time_offset_sec is not None else min(1.4, dur * 0.25)
+            t_off = max(0.0, min(dur, t_off))
+            crop_mode = clip.crop_mode
+            crop_x_bias = float(clip.crop_x_bias or 0.0)
+            merged_ov = dict(style_overrides or {})
+            if subtitle_style:
+                merged_ov["subtitle_style"] = subtitle_style
+            vis = self._resolve_clip_visual_config(tpl, clip, campaign, override_dict=merged_ov)
+            eff_hook_text = (hook_text if hook_text is not None else vis["hook_text"] or "").strip()
+            eff_hook_style = hook_style or vis["hook_style"]
+            eff_hook_dur = float(hook_duration_sec) if hook_duration_sec is not None else vis["hook_duration_sec"]
+            disclosure_text = clip.disclosure_text_override
+            if disclosure_text is None and campaign and campaign.disclosure_required:
+                disclosure_text = campaign.disclosure_text
+            show_disclosure = tpl.show_disclosure_overlay if tpl else True
+            if not show_disclosure and not (campaign and campaign.disclosure_required):
+                disclosure_text = None
+            disclosure_pos = tpl.disclosure_position if tpl else "top_left"
+            brand_badge = tpl.brand_badge_text if (tpl and vis["overlay_allowed"]) else None
+            platform_target = (
+                campaign.platform
+                if (campaign and campaign.platform in PLATFORM_SAFE_ZONES)
+                else getattr(clip, "platform_target", "universal_vertical")
+            )
+            captions_override = json.loads(clip.captions_override_json) if clip.captions_override_json else None
+
+        scale_factor = max(0.35, min(1.0, float(preview_width) / 1080.0))
+        target_w = max(180, (int(round(1080 * scale_factor)) // 2) * 2)
+        target_h = max(320, (int(round(1920 * scale_factor)) // 2) * 2)
+
+        cap = cv2.VideoCapture(str(video_path))
+        try:
+            cap.set(cv2.CAP_PROP_POS_MSEC, (trim_start + t_off) * 1000.0)
+            ok, frame = cap.read()
+        finally:
+            cap.release()
+        if not ok or frame is None:
+            frame = np.zeros((target_h, target_w, 3), dtype=np.uint8)
+
+        dec_h, dec_w = frame.shape[:2]
+        if crop_mode == "gaming_facecam_top":
+            canvas = _compose_gaming_split_frame(frame, None, 0.5 + crop_x_bias * 0.25, target_w, target_h)
+        elif crop_mode == "split_screen":
+            canvas = _compose_dual_split_frame(frame, 0.28, 0.72, target_w, target_h)
+        else:
+            crop_h = dec_h
+            crop_w = min(dec_w, max(2, int(round((crop_h * target_w / target_h) / 2.0)) * 2))
+            cx = 0.28 if crop_mode == "left" else (0.72 if crop_mode == "right" else max(0.0, min(1.0, 0.5 + crop_x_bias * 0.35)))
+            canvas = self._crop_vertical_frame(frame, cx, target_w, target_h, dec_w, dec_h, crop_w, crop_h, zoom=1.0)
+
+        effects_cfg: EffectsConfig = vis["effects"]
+        if effects_cfg.has_any_effect():
+            proc = EffectsProcessor(target_w, target_h, 24.0, dur, effects_cfg, beat_times=[t_off] if preview_film_burn else [])
+            canvas = proc.apply_to_frame(canvas, 0, t_off, force_burn_preview=preview_film_burn)
+
+        safe_zone = get_platform_safe_zone(platform_target)
+        scaled_sz = _scale_safe_zone(safe_zone, scale_factor)
+
+        if eff_hook_text and eff_hook_style != "none" and eff_hook_dur > 0.0 and (t_off <= eff_hook_dur or hook_text is not None):
+            rgba_hook = render_hook_overlay(
+                target_w,
+                target_h,
+                eff_hook_text,
+                eff_hook_style,
+                t_out=min(0.65, t_off if t_off > 0.1 else 0.65),
+                hook_duration_sec=max(0.5, eff_hook_dur),
+                safe_left=scaled_sz.left_px,
+                safe_right=max(scaled_sz.left_px + 120, target_w - scaled_sz.right_px),
+                safe_top=scaled_sz.top_px + int(round(44 * scale_factor)),
+                scale_factor=scale_factor,
+                font_family=vis["font_family"],
+                secondary_font_family=vis["secondary_font_family"],
+                primary_color=vis["subtitle_primary_color"],
+                accent_color=vis["subtitle_highlight_color"],
+                y_anchor_pct=0.35 if crop_mode == "gaming_facecam_top" else None,
+            )
+            if rgba_hook is not None:
+                _blend(canvas, _prepare_cached_overlay(rgba_hook), 0)
+
+        top_overlay = _render_top_overlay_strip(
+            target_w,
+            disclosure_text,
+            brand_badge,
+            disclosure_pos,
+            safe_zone=safe_zone,
+            scale_factor=scale_factor,
+        )
+        if top_overlay is not None:
+            _blend(canvas, top_overlay)
+
+        # Resolve sample subtitle phrase near t_off (fallback sample phrase if no speech at timestamp)
+        if preview_text and preview_text.strip():
+            custom_words = [
+                {"word": w, "start": i * 0.35, "end": (i + 1) * 0.35}
+                for i, w in enumerate(preview_text.strip().split())
+            ]
+            chosen_chunk = {
+                "start": 0.0,
+                "end": max(1.0, len(custom_words) * 0.35),
+                "words": custom_words,
+            }
+        else:
+            words = captions_override
+            if words is None:
+                raw_words = [w for s in segments for w in json.loads(s.words_json or "[]")]
+                words = [
+                    {
+                        "word": str(w.get("word", "")),
+                        "start": round(float(w["start"]) - trim_start, 3),
+                        "end": round(float(w["end"]) - trim_start, 3),
+                    }
+                    for w in raw_words
+                    if float(w.get("end", 0.0)) >= trim_start and float(w.get("start", 0.0)) <= trim_end
+                ]
+            chunks = _group_word_chunks(words or [], max_words=vis["max_words_per_line"], style=vis["subtitle_style"])
+            chosen_chunk = next((c for c in chunks if c["start"] - 0.15 <= t_off <= c["end"] + 0.35), None)
+            if chosen_chunk is None and chunks:
+                chosen_chunk = chunks[0]
+            if chosen_chunk is None:
+                chosen_chunk = {
+                    "start": 0.0,
+                    "end": 2.0,
+                    "words": [
+                        {"word": "Nobody", "start": 0.0, "end": 0.4},
+                        {"word": "tells", "start": 0.4, "end": 0.8},
+                        {"word": "you", "start": 0.8, "end": 1.1},
+                        {"word": "THIS", "start": 1.1, "end": 1.5},
+                        {"word": "PART.", "start": 1.5, "end": 2.0},
+                    ],
+                }
+
+        sub_strip_h = max(90, int(round(300 * scale_factor)))
+        min_sub_top = scaled_sz.top_px + int(round(120 * scale_factor))
+        max_safe_sub_y0 = max(min_sub_top, target_h - scaled_sz.bottom_px - sub_strip_h)
+        sub_y0 = max(min_sub_top, min(max_safe_sub_y0, int(target_h * vis["subtitle_position_y_pct"]) - sub_strip_h // 2))
+        bg_luma = sample_region_luminance(
+            canvas,
+            sub_y0,
+            min(target_h, sub_y0 + sub_strip_h),
+            scaled_sz.left_px,
+            max(scaled_sz.left_px + 40, target_w - scaled_sz.right_px),
+        )
+        w_idx = 0
+        for wi, w in enumerate(chosen_chunk["words"]):
+            if t_off >= float(w.get("start", 0.0)):
+                w_idx = wi
+        sub_ov = _render_subtitle_strip(
+            target_w,
+            sub_strip_h,
+            chosen_chunk["words"],
+            w_idx,
+            vis["subtitle_style"],
+            vis["subtitle_font_size"],
+            vis["subtitle_primary_color"],
+            vis["subtitle_highlight_color"],
+            safe_zone=safe_zone,
+            scale_factor=scale_factor,
+            font_family=vis["font_family"],
+            secondary_font_family=vis["secondary_font_family"],
+            font_weight=vis["font_weight"],
+            letter_spacing=vis["letter_spacing"],
+            line_spacing=vis["line_spacing"],
+            subtitle_animation=vis["subtitle_animation"],
+            anim_progress=1.0,
+            bg_luminance=bg_luma,
+            auto_contrast=vis["caption_auto_contrast"],
+        )
+        _blend(canvas, sub_ov, sub_y0)
+
+        ok_enc, buf = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+        if not ok_enc:
+            raise RuntimeError("Failed to encode live preview frame.")
+        return bytes(buf)

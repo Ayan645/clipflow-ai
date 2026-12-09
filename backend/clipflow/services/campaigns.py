@@ -15,6 +15,7 @@ from sqlalchemy import select
 
 from clipflow.db.database import DatabaseManager
 from clipflow.db.models import Campaign
+from clipflow.services.director import HIGH_AUTOMATION_CATEGORIES, infer_content_category
 
 logger = logging.getLogger("clipflow.campaigns")
 
@@ -320,6 +321,23 @@ def serialize_campaign(
         "data_attribution": data_attribution,
         "data_attribution_url": data_attribution_url,
         "platform": campaign.platform,
+        "content_category": infer_content_category(
+            campaign.title,
+            campaign.brand_name,
+            f"{campaign.footage_rules} {campaign.editing_rules}",
+            getattr(campaign, "content_category", None),
+        ),
+        "automation_fit": (
+            "high"
+            if infer_content_category(
+                campaign.title,
+                campaign.brand_name,
+                f"{campaign.footage_rules} {campaign.editing_rules}",
+                getattr(campaign, "content_category", None),
+            )
+            in HIGH_AUTOMATION_CATEGORIES
+            else "standard"
+        ),
         "cpm_usd": campaign.cpm_usd,
         "total_budget_usd": campaign.total_budget_usd,
         "remaining_budget_usd": campaign.remaining_budget_usd,
@@ -890,6 +908,12 @@ class CampaignService:
                 marketplace_name=data.get("marketplace_name", "manual"),
                 campaign_url=data.get("campaign_url"),
                 platform=data.get("platform", "multi"),
+                content_category=infer_content_category(
+                    data.get("title", ""),
+                    data.get("brand_name", ""),
+                    f"{data.get('footage_rules', '')} {data.get('editing_rules', '')}",
+                    data.get("content_category"),
+                ),
                 advertised_cpm_usd=data.get("advertised_cpm_usd"),
                 cpm_usd=float(data.get("cpm_usd", 0.0)),
                 fixed_pay_usd=float(data.get("fixed_pay_usd", 0.0)),
@@ -1503,6 +1527,7 @@ class CampaignService:
         platform: str | None = None,
         marketplace: str | None = None,
         max_difficulty: str | None = None,
+        content_category: str | None = None,
         hide_unverified: bool = False,
         search: str | None = None,
     ) -> list[dict[str, Any]]:
@@ -1515,6 +1540,7 @@ class CampaignService:
         )
         out: list[dict[str, Any]] = []
         q = (search or "").strip().lower()
+        cat_filter = (content_category or "").strip().lower()
         max_diff_val = diff_rank.get((max_difficulty or "").lower(), 99)
 
         for c in campaigns:
@@ -1524,6 +1550,12 @@ class CampaignService:
                 continue
             if marketplace and marketplace != "all" and c.get("marketplace_name", "manual").lower() != marketplace.lower():
                 continue
+            if cat_filter and cat_filter != "all":
+                if cat_filter == "longform_priority":
+                    if c.get("content_category") not in HIGH_AUTOMATION_CATEGORIES:
+                        continue
+                elif c.get("content_category") != cat_filter:
+                    continue
             if diff_rank.get(c.get("production_difficulty", "medium"), 2) > max_diff_val:
                 continue
             if hide_unverified and c.get("unverified_fields"):

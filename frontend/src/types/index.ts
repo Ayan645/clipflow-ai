@@ -9,6 +9,8 @@ export interface Campaign {
   data_attribution?: string | null;
   data_attribution_url?: string | null;
   platform: string;
+  content_category?: string;
+  automation_fit?: string;
   advertised_cpm_usd?: number;
   cpm_usd: number;
   net_cpm_usd?: number;
@@ -140,6 +142,24 @@ export interface MomentCandidate {
   status: string;
 }
 
+export interface EffectsProfile {
+  film_grain_style: string;
+  film_grain_intensity: number;
+  halation_intensity: number;
+  bloom_intensity: number;
+  light_leak_intensity: number;
+  film_burn_intensity: number;
+  vignette_intensity: number;
+  gate_weave_intensity: number;
+  chromatic_aberration_intensity: number;
+  exposure_ramp_intensity: number;
+  motion_blur_intensity: number;
+  fade_transition_sec: number;
+  color_grade_preset: string;
+  color_lut_path?: string | null;
+  preserve_original_edit: boolean;
+}
+
 export interface EditingTemplate {
   id: number;
   name: string;
@@ -160,6 +180,16 @@ export interface EditingTemplate {
   subtitle_highlight_color: string;
   subtitle_position_y_pct: number;
   max_words_per_line: number;
+  font_family?: string;
+  secondary_font_family?: string;
+  font_weight?: number;
+  letter_spacing?: number;
+  line_spacing?: number;
+  subtitle_animation?: string;
+  caption_auto_contrast?: boolean;
+  effects?: EffectsProfile;
+  hook_style_default?: string;
+  hook_duration_default_sec?: number;
   show_disclosure_overlay: boolean;
   disclosure_position: string;
   brand_badge_text: string | null;
@@ -189,6 +219,10 @@ export interface ClipItem {
   remove_silence: boolean;
   disclosure_text_override: string | null;
   captions_override: WordToken[] | null;
+  hook_text?: string | null;
+  hook_style?: string;
+  hook_duration_sec?: number;
+  style_overrides?: Record<string, any> | null;
   creator_minutes_spent: number;
   platform_target?: string;
   compliance_attestations?: Record<string, boolean>;

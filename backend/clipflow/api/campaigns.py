@@ -46,6 +46,7 @@ def list_daily_opportunities(
     platform: str | None = None,
     marketplace: str | None = None,
     max_difficulty: str | None = None,
+    content_category: str | None = None,
     hide_unverified: bool = False,
     search: str | None = None,
     ctx: AppContainer = Depends(get_ctx),
@@ -58,6 +59,7 @@ def list_daily_opportunities(
         platform=platform,
         marketplace=marketplace,
         max_difficulty=max_difficulty,
+        content_category=content_category,
         hide_unverified=hide_unverified,
         search=search,
     )

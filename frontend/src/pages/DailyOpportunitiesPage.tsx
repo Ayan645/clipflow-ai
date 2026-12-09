@@ -20,6 +20,7 @@ export function DailyOpportunitiesPage({
   const [hideUnverified, setHideUnverified] = useState(false);
   const [platform, setPlatform] = useState("all");
   const [marketplace, setMarketplace] = useState("all");
+  const [contentCategory, setContentCategory] = useState("all");
   const [maxDifficulty, setMaxDifficulty] = useState("high");
   const [minRevHr, setMinRevHr] = useState("0");
   const [search, setSearch] = useState("");
@@ -42,6 +43,7 @@ export function DailyOpportunitiesPage({
         platform,
         marketplace,
         max_difficulty: maxDifficulty,
+        content_category: contentCategory,
         min_rev_per_hour: Number(minRevHr) || 0,
         search,
       });
@@ -49,7 +51,7 @@ export function DailyOpportunitiesPage({
     } catch (err: any) {
       setError(err.message);
     }
-  }, [eligibleOnly, hideUnverified, platform, marketplace, maxDifficulty, minRevHr, search]);
+  }, [eligibleOnly, hideUnverified, platform, marketplace, maxDifficulty, contentCategory, minRevHr, search]);
 
   useEffect(() => {
     load();
@@ -144,6 +146,19 @@ export function DailyOpportunitiesPage({
               <option value="clipgrow">ClipGrow</option>
               <option value="clippingalpha">ClippingAlpha</option>
               <option value="manual">Manual / Direct</option>
+            </select>
+          </div>
+          <div className="field">
+            <label>Content Focus (Long-Form)</label>
+            <select value={contentCategory} onChange={(e) => setContentCategory(e.target.value)}>
+              <option value="all">All Categories</option>
+              <option value="longform_priority">All Long-Form Specialty</option>
+              <option value="podcast">Long-Form Podcasts</option>
+              <option value="streamer_vod">Streamer VODs &amp; Reactions</option>
+              <option value="interview">Interviews &amp; Debates</option>
+              <option value="gaming">Gaming Livestreams</option>
+              <option value="youtube_longform">Long-Form YouTube</option>
+              <option value="storytelling">Emotional &amp; Cinematic Storytelling</option>
             </select>
           </div>
           <div className="field">
@@ -285,6 +300,16 @@ export function DailyOpportunitiesPage({
                       <strong>{c.title}</strong>
                       <div style={{ fontSize: 12, color: "var(--muted)" }}>
                         {c.marketplace_name || "manual"} • {c.brand_name || "—"} • {c.platform}
+                        {c.content_category && (
+                          <span className="badge badge-blue" style={{ marginLeft: 6 }}>
+                            {c.content_category.replace("_", " ")}
+                          </span>
+                        )}
+                        {c.automation_fit === "high" && (
+                          <span className="badge badge-green" style={{ marginLeft: 4 }}>
+                            high automation fit
+                          </span>
+                        )}
                       </div>
                       <div style={{ fontSize: 11, color: "var(--muted)" }}>
                         Creator: {(c.creator_allowed_countries || ["GLOBAL"]).join(", ")} • Audience:{" "}

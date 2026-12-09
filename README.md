@@ -25,10 +25,12 @@ It is engineered specifically to run fast and lean on an **8 GB Apple MacBook Ai
    - Enforces configurable **daily API spend caps** (`daily_api_spend_limit_usd`) and per-source Gemini call budgets (`max_gemini_calls_per_source`) with SQLite `ApiUsageLog` accounting.
    - Scores 20–60 second candidates as explicit estimates (`score_is_estimate = true`) and reconstructs verbatim grounded transcripts without fabricating quotes.
 
-4. **Automated Video Editor (`/api/clips`, `/api/templates`)**
-   - Converts horizontal/mixed source footage into **1080×1920** (9:16) vertical H.264 MP4 clips (or fast **540×960** draft previews for quick iteration).
-   - Supports **dual-speaker split-screen layouts**, restrained **jump-cut punch-in zooms**, optional licensed **B-roll cutaways**, smooth cosine crop easing aligned to scene cuts, and **8 reusable presets** (`podcast`, `business`, `tech`, `interview`, `entertainment`).
-   - Word-level animated captions (`karaoke_pill`, `bold_pop`, `minimal_bar`, `clean_caption`) with Devanagari glyph support, keyword highlighting, and **Instagram Reels / YouTube Shorts safe zones**.
+4. **Automated Video Editor, Style Studio & Optical Effects (`/api/clips`, `/api/templates`)**
+   - Specializes in long-form podcasts, streamer VODs, interviews, gaming livestreams, long-form YouTube, and storytelling with dedicated **Daily Opportunities** category filters.
+   - Replaces generic boxes with **10 premiere editorial typography presets** (`Modern Podcast`, `Cinematic Editorial`, `Documentary`, `Minimalist`, `Luxury Editorial`, `Vintage Film`, `Streamer Reaction`, `Gaming VOD Split`, `Kinetic Typography`, `Emotional Storytelling`) powered by SIL OFL fonts (`Inter`, `Manrope`, `Montserrat`, `DM Sans`, `Playfair Display`, `Cormorant Garamond`, `Bebas Neue` + macOS Devanagari fallback).
+   - **Procedural Film Effects Engine (`effects.py`)**: configurable `16mm`/`35mm` grain, optical red-orange halation, highlight bloom, analog light leaks, meaningful-beat film burns, gate weave, chromatic aberration, exposure ramps, directional motion blur, smooth fades, built-in color grades, and `.cube` 1D/3D LUT support — every effect has intensity `0.0–1.0` controls and an off switch.
+   - **Content-Aware Editing Director & Opening Hook Engine**: generates grounded 3–6 word animated on-screen headlines and feathered title cards (`[0..hook_duration]`), automatically switches into **Source Preservation Mode** on already-edited promotional videos, and strictly enforces campaign restrictions (disabling B-roll, filters, or overlays when campaign rules prohibit them).
+   - Converts horizontal/mixed source footage into **1080×1920** (9:16) vertical H.264 MP4 clips (plus fast `<120 ms` **Style Studio single-frame preview** `POST /api/clips/{id}/preview-frame` and batch preset application), dual-speaker split screen, and **gaming corner-facecam + gameplay** stacked layouts.
    - **HDR-to-SDR tone-mapping** (`tonemap=hable`, explicit `bt709` color tagging), 12 ms `afade` silence transitions, and hardware-verified H.264 encoding (`h264_videotoolbox` / `h264_nvenc` / `libx264` fallback).
 
 5. **Autopilot Production Pipeline & Human Review (`/api/autopilot/produce`, `/api/clips`)**

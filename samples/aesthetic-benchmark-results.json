@@ -1,0 +1,122 @@
+[
+  {
+    "file": "before_legacy_karaoke.mp4",
+    "title": "BEFORE: Generic Yellow Karaoke Box",
+    "resolution": "1080x1920",
+    "duration_sec": 4.0,
+    "render_time_sec": 2.753,
+    "preview_frame_ms": 30.5,
+    "encoder_used": "h264_videotoolbox",
+    "layout_used": "single_speaker",
+    "size_kb": 431.0,
+    "peak_rss_mb": 404.9
+  },
+  {
+    "file": "after_modern_podcast.mp4",
+    "title": "AFTER: Modern Podcast Clean Hierarchy",
+    "resolution": "1080x1920",
+    "duration_sec": 4.0,
+    "render_time_sec": 5.53,
+    "preview_frame_ms": 84.0,
+    "encoder_used": "h264_videotoolbox",
+    "layout_used": "single_speaker",
+    "size_kb": 511.6,
+    "peak_rss_mb": 511.2
+  },
+  {
+    "file": "after_cinematic_editorial.mp4",
+    "title": "AFTER: Cinematic Editorial + 35mm Grain",
+    "resolution": "1080x1920",
+    "duration_sec": 4.0,
+    "render_time_sec": 9.969,
+    "preview_frame_ms": 72.9,
+    "encoder_used": "h264_videotoolbox",
+    "layout_used": "single_speaker",
+    "size_kb": 2736.6,
+    "peak_rss_mb": 528.8
+  },
+  {
+    "file": "after_documentary.mp4",
+    "title": "AFTER: Documentary Restraint",
+    "resolution": "1080x1920",
+    "duration_sec": 4.0,
+    "render_time_sec": 5.723,
+    "preview_frame_ms": 48.1,
+    "encoder_used": "h264_videotoolbox",
+    "layout_used": "single_speaker",
+    "size_kb": 2042.0,
+    "peak_rss_mb": 528.8
+  },
+  {
+    "file": "after_luxury_editorial.mp4",
+    "title": "AFTER: Luxury Editorial Underline",
+    "resolution": "1080x1920",
+    "duration_sec": 4.0,
+    "render_time_sec": 8.769,
+    "preview_frame_ms": 60.0,
+    "encoder_used": "h264_videotoolbox",
+    "layout_used": "single_speaker",
+    "size_kb": 2735.2,
+    "peak_rss_mb": 528.8
+  },
+  {
+    "file": "after_vintage_film.mp4",
+    "title": "AFTER: Vintage 16mm Halation & Burn",
+    "resolution": "1080x1920",
+    "duration_sec": 4.0,
+    "render_time_sec": 10.783,
+    "preview_frame_ms": 80.9,
+    "encoder_used": "h264_videotoolbox",
+    "layout_used": "single_speaker",
+    "size_kb": 2734.9,
+    "peak_rss_mb": 571.4
+  },
+  {
+    "file": "after_streamer_reaction.mp4",
+    "title": "AFTER: Streamer Reaction Impact",
+    "resolution": "1080x1920",
+    "duration_sec": 4.0,
+    "render_time_sec": 4.844,
+    "preview_frame_ms": 42.6,
+    "encoder_used": "h264_videotoolbox",
+    "layout_used": "single_speaker",
+    "size_kb": 556.1,
+    "peak_rss_mb": 571.4
+  },
+  {
+    "file": "after_kinetic_typography.mp4",
+    "title": "AFTER: Kinetic Type + Film Burn Beat",
+    "resolution": "1080x1920",
+    "duration_sec": 4.0,
+    "render_time_sec": 4.59,
+    "preview_frame_ms": 38.3,
+    "encoder_used": "h264_videotoolbox",
+    "layout_used": "single_speaker",
+    "size_kb": 616.0,
+    "peak_rss_mb": 571.4
+  },
+  {
+    "file": "after_emotional_storytelling.mp4",
+    "title": "AFTER: Emotional Storytelling Serif",
+    "resolution": "1080x1920",
+    "duration_sec": 4.0,
+    "render_time_sec": 9.411,
+    "preview_frame_ms": 57.8,
+    "encoder_used": "h264_videotoolbox",
+    "layout_used": "single_speaker",
+    "size_kb": 2718.5,
+    "peak_rss_mb": 576.2
+  },
+  {
+    "file": "after_gaming_facecam_split.mp4",
+    "title": "AFTER: Gaming Facecam + Gameplay Split",
+    "resolution": "1080x1920",
+    "duration_sec": 4.0,
+    "render_time_sec": 1.67,
+    "preview_frame_ms": 23.5,
+    "encoder_used": "h264_videotoolbox",
+    "layout_used": "gaming_facecam_split",
+    "size_kb": 360.9,
+    "peak_rss_mb": 580.7
+  }
+]

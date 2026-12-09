@@ -94,3 +94,19 @@ Executed end-to-end against a clean isolated live server (`http://127.0.0.1:8742
 | Post-GC idle server RSS (`uvicorn`) | `41.0 MB` (`41,936 KB`) | Pipeline active peak `713.95 MB` (`bench_phase2f.py`) |
 | Final Phase 2A–2G test suite (`pytest -v`) | `58 passed in 66.99 s` | Zero skips; includes `test_phase2g_compliance_and_recovery.py` |
 | Final frontend production build (`npm run build`) | `1.33 s` | `245.33 kB` (`dist/assets/index-ClgoMxnf.js`) |
+
+## 8. Aesthetic & Style Studio Upgrade Benchmarks (M1 8 GB)
+
+Measured on Apple M1 (`arm64`, `8.0 GB` unified RAM) across 10 `1080x1920` `4.0 s` before/after renders (`compare_aesthetic_upgrade.py`, `h264_videotoolbox`, `bt709`):
+
+| Pipeline / Metric | Measured Outcome | Notes |
+|---|---|---|
+| Instant Style Studio preview (`POST /api/clips/{id}/preview-frame`, `540x960` JPEG) | `23.5 – 116.1 ms` per frame | Zero full MP4 encode needed while tweaking styles/hooks/grain |
+| `Modern Podcast` (`Inter` + `#D4F44B` payoff + opening hook, `1080x1920`) | `~5.5 s` (`447.0 KB`) | Replaces yellow box captions as default |
+| `Cinematic Editorial` (3-tier serif/sans + `35mm` grain + Kodak warm + title card) | `9.969 s` | Sustained `<581 MB` RSS |
+| `Vintage Film` (`16mm` grain + halation + bloom + light leaks + beat burn) | `10.046 s` (`2738.3 KB`) | Sparse optical burns keyed at cut/hook beats only |
+| `Luxury Editorial` (`Playfair` italic + crimson tapered brush underline) | `8.489 s` (`2577.8 KB`) | Descender-aware underline + feathered matte |
+| `Gaming VOD Split` (`34%` corner facecam + `66%` gameplay split + seam hook) | `1.670 s` (`361.2 KB`) | Auto-detected corner facecam layout |
+| Process Peak RSS (`RUSAGE_SELF` across full 10-render sequence) | `580.7 – 676.4 MB` | Bounded cleanly on 8 GB M1 |
+| Full Regression Suite (`.venv/bin/pytest -v`, Phases 1–2G + Aesthetic Upgrade) | `65 passed in 132.75 s` | Zero skips; includes `test_aesthetic_upgrade.py` |
+| Frontend Production Build (`tsc -b && vite build`) | `894 ms` | `269.64 kB` (`dist/assets/index-C3LTxYjs.js`), SIL OFL fonts served at `/api/system/fonts/*` |

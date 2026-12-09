@@ -3,13 +3,14 @@ from __future__ import annotations
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 from clipflow.api.deps import get_ctx
 from clipflow.api.schemas import (
     ClipApproveRequest,
     ClipBatchRequest,
     ClipCreateRequest,
+    ClipPreviewFrameRequest,
     ClipRejectRequest,
     ClipUpdateRequest,
 )
@@ -45,6 +46,10 @@ def create_clip(req: ClipCreateRequest, ctx: AppContainer = Depends(get_ctx)):
             broll_start_sec=req.broll_start_sec,
             broll_end_sec=req.broll_end_sec,
             social_account_label=req.social_account_label,
+            hook_text=req.hook_text,
+            hook_style=req.hook_style,
+            hook_duration_sec=req.hook_duration_sec,
+            style_overrides=req.style_overrides,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
@@ -158,11 +163,53 @@ def batch_clip_action(req: ClipBatchRequest, ctx: AppContainer = Depends(get_ctx
         return ctx.autopilot.execute_batch_clip_action(
             clip_ids=req.clip_ids,
             action=req.action,
+            template_id=req.template_id,
             approved_by=req.approved_by,
             review_notes=req.review_notes,
             rejection_reason=req.rejection_reason,
             attestations=req.attestations,
         )
+
+
+@router.post("/{clip_id}/preview-frame")
+def preview_clip_frame(clip_id: int, req: ClipPreviewFrameRequest, ctx: AppContainer = Depends(get_ctx)):
+    try:
+        overrides = {
+            k: v
+            for k, v in {
+                "subtitle_style": req.subtitle_style,
+                "subtitle_font_size": req.subtitle_font_size,
+                "subtitle_primary_color": req.subtitle_primary_color,
+                "subtitle_highlight_color": req.subtitle_highlight_color,
+                "subtitle_position_y_pct": req.subtitle_position_y_pct,
+                "font_family": req.font_family,
+                "secondary_font_family": req.secondary_font_family,
+                "font_weight": req.font_weight,
+                "letter_spacing": req.letter_spacing,
+                "line_spacing": req.line_spacing,
+                "subtitle_animation": req.subtitle_animation,
+                "effects": req.effects,
+            }.items()
+            if v is not None
+        }
+        preview_film_burn = bool((req.effects or {}).get("film_burn_intensity", 0.0) > 0.0)
+        jpg_bytes = ctx.editor.render_preview_frame(
+            clip_id,
+            time_offset_sec=req.time_sec,
+            template_id=req.template_id,
+            subtitle_style=req.subtitle_style,
+            hook_text=req.hook_text,
+            hook_style=req.hook_style,
+            hook_duration_sec=req.hook_duration_sec,
+            style_overrides=overrides or None,
+            preview_text=req.preview_text,
+            preview_film_burn=preview_film_burn,
+        )
+        return Response(content=jpg_bytes, media_type="image/jpeg")
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.post("/{clip_id}/export")

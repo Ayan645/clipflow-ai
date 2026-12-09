@@ -49,6 +49,7 @@ export const api = {
     platform?: string;
     marketplace?: string;
     max_difficulty?: string;
+    content_category?: string;
     hide_unverified?: boolean;
     search?: string;
   }) => {
@@ -58,6 +59,7 @@ export const api = {
     if (params?.platform) q.set("platform", params.platform);
     if (params?.marketplace) q.set("marketplace", params.marketplace);
     if (params?.max_difficulty) q.set("max_difficulty", params.max_difficulty);
+    if (params?.content_category) q.set("content_category", params.content_category);
     if (params?.hide_unverified !== undefined) q.set("hide_unverified", String(params.hide_unverified));
     if (params?.search) q.set("search", params.search);
     return apiFetch<any[]>(`/api/campaigns/opportunities?${q.toString()}`);
@@ -124,12 +126,25 @@ export const api = {
     apiFetch<any>(`/api/clips/${clipId}/render?async_job=true&quality=${quality}`, { method: "POST" }),
   batchClipAction: (body: {
     clip_ids: number[];
-    action: "render_final" | "validate" | "approve" | "reject" | "prepare_submissions";
+    action: "render_final" | "validate" | "approve" | "reject" | "prepare_submissions" | "apply_template";
+    template_id?: number;
     approved_by?: string;
     review_notes?: string;
     rejection_reason?: string;
     attestations?: Record<string, boolean>;
   }) => apiFetch<any>("/api/clips/batch", { method: "POST", body: JSON.stringify(body) }),
+  previewClipFrame: async (clipId: number, body: Record<string, any>): Promise<string> => {
+    const res = await fetch(`/api/clips/${clipId}/preview-frame`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      throw new Error(await res.text());
+    }
+    const blob = await res.blob();
+    return URL.createObjectURL(blob);
+  },
   runAutopilotProduction: (body: {
     campaign_id?: number | null;
     source_id?: number;

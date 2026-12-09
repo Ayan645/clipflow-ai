@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
+import { EMPTY_EFFECTS, StyleDraftState, StyleStudioPanel } from "../components/StyleStudioPanel";
 import { Campaign, ClipItem, EditingTemplate, SourceMedia, WordToken } from "../types";
 
 interface EditorReviewPageProps {
@@ -59,7 +60,33 @@ export function EditorReviewPage({
   const [approvedBy, setApprovedBy] = useState("creator");
   const [socialAccountLabel, setSocialAccountLabel] = useState("primary_account");
   const [checkedClipIds, setCheckedClipIds] = useState<number[]>([]);
+  const [batchPresetId, setBatchPresetId] = useState<string>("");
   const [exportRes, setExportRes] = useState<any>(null);
+  const [liveFrameUrl, setLiveFrameUrl] = useState<string | null>(null);
+  const [previewMode, setPreviewMode] = useState<"video" | "live_frame">("live_frame");
+  const [styleDraft, setStyleDraft] = useState<StyleDraftState>({
+    templateId: "",
+    subtitleStyle: "modern_podcast",
+    fontFamily: "Inter",
+    secondaryFontFamily: "Playfair Display",
+    fontWeight: 600,
+    letterSpacing: 0,
+    lineSpacing: 1.22,
+    subtitleAnimation: "fade_rise",
+    primaryColor: "#F8FAFC",
+    highlightColor: "#D4F44B",
+    positionYPct: 0.74,
+    hookText: "",
+    hookStyle: "animated_headline",
+    hookDurationSec: 2.5,
+    effects: { ...EMPTY_EFFECTS },
+  });
+
+  useEffect(() => {
+    if (!batchPresetId && templates[0]) {
+      setBatchPresetId(String(templates[0].id));
+    }
+  }, [templates, batchPresetId]);
 
   useEffect(() => {
     if (!selectedClipId && clips[0]) {
@@ -100,10 +127,34 @@ export function EditorReviewPage({
         setSocialAccountLabel(c.social_account_label || "primary_account");
         setWords(c.captions_override || []);
         setReviewNotes(c.review_notes || "");
+        const matchedTpl = templates.find((t) => t.id === c.template_id) || templates.find((t) => t.is_default) || templates[0];
+        const ov = (c.style_overrides || {}) as Record<string, any>;
+        setStyleDraft({
+          templateId: c.template_id ? String(c.template_id) : (matchedTpl ? String(matchedTpl.id) : ""),
+          subtitleStyle: String(ov.subtitle_style || matchedTpl?.subtitle_style || "modern_podcast"),
+          fontFamily: String(ov.font_family || matchedTpl?.font_family || "Inter"),
+          secondaryFontFamily: String(ov.secondary_font_family || matchedTpl?.secondary_font_family || "Playfair Display"),
+          fontWeight: Number(ov.font_weight || matchedTpl?.font_weight || 600),
+          letterSpacing: Number(ov.letter_spacing ?? matchedTpl?.letter_spacing ?? 0),
+          lineSpacing: Number(ov.line_spacing ?? matchedTpl?.line_spacing ?? 1.22),
+          subtitleAnimation: String(ov.subtitle_animation || matchedTpl?.subtitle_animation || "fade_rise"),
+          primaryColor: String(ov.subtitle_primary_color || matchedTpl?.subtitle_primary_color || "#F8FAFC"),
+          highlightColor: String(ov.subtitle_highlight_color || matchedTpl?.subtitle_highlight_color || "#D4F44B"),
+          positionYPct: Number(ov.subtitle_position_y_pct ?? matchedTpl?.subtitle_position_y_pct ?? 0.74),
+          hookText: c.hook_text || "",
+          hookStyle: c.hook_style || matchedTpl?.hook_style_default || "animated_headline",
+          hookDurationSec: c.hook_duration_sec ?? matchedTpl?.hook_duration_default_sec ?? 2.5,
+          effects: {
+            ...EMPTY_EFFECTS,
+            ...(matchedTpl?.effects || {}),
+            ...(ov.effects || {}),
+          },
+        });
+        setPreviewMode(c.render_status === "rendered" ? "video" : "live_frame");
       })
       .catch((err) => setError(err.message));
     return () => { current = false; };
-  }, [selectedClipId, selectedVersion]);
+  }, [selectedClipId, selectedVersion, templates]);
 
   async function handleQuickCreate(e: React.FormEvent) {
     e.preventDefault();
@@ -144,8 +195,24 @@ export function EditorReviewPage({
           .map((s) => s.trim())
           .filter(Boolean),
         campaign_id: campaignId ? Number(campaignId) : null,
-        template_id: templateId ? Number(templateId) : null,
+        template_id: styleDraft.templateId ? Number(styleDraft.templateId) : (templateId ? Number(templateId) : null),
         platform_target: platformTarget,
+        hook_text: styleDraft.hookText.trim() || null,
+        hook_style: styleDraft.hookStyle,
+        hook_duration_sec: styleDraft.hookDurationSec,
+        style_overrides: {
+          subtitle_style: styleDraft.subtitleStyle,
+          font_family: styleDraft.fontFamily,
+          secondary_font_family: styleDraft.secondaryFontFamily,
+          font_weight: styleDraft.fontWeight,
+          letter_spacing: styleDraft.letterSpacing,
+          line_spacing: styleDraft.lineSpacing,
+          subtitle_animation: styleDraft.subtitleAnimation,
+          subtitle_primary_color: styleDraft.primaryColor,
+          subtitle_highlight_color: styleDraft.highlightColor,
+          subtitle_position_y_pct: styleDraft.positionYPct,
+          effects: styleDraft.effects,
+        },
         broll_path: brollPath.trim() || null,
         broll_start_sec: brollPath.trim() ? Number(brollStart) : null,
         broll_end_sec: brollPath.trim() ? Number(brollEnd) : null,
@@ -218,7 +285,9 @@ export function EditorReviewPage({
     }
   }
 
-  async function handleBatchAction(action: "render_final" | "validate" | "approve" | "reject" | "prepare_submissions") {
+  async function handleBatchAction(
+    action: "render_final" | "validate" | "approve" | "reject" | "prepare_submissions" | "apply_template"
+  ) {
     if (checkedClipIds.length === 0) return;
     setError(null);
     setInfo(null);
@@ -227,6 +296,7 @@ export function EditorReviewPage({
       const res = await api.batchClipAction({
         clip_ids: checkedClipIds,
         action,
+        template_id: action === "apply_template" && batchPresetId ? Number(batchPresetId) : undefined,
         approved_by: approvedBy,
         review_notes: reviewNotes,
         attestations,
@@ -383,19 +453,49 @@ export function EditorReviewPage({
               Shortcuts: J/K navigate • Space play/pause • V validate • R render 1080p • A approve • X reject
             </div>
             {checkedClipIds.length > 0 && (
-              <div className="row-flex" style={{ marginBottom: 10, gap: 6, flexWrap: "wrap" }}>
-                <button className="btn btn-sm" disabled={busy} onClick={() => handleBatchAction("render_final")}>
-                  Render Final ({checkedClipIds.length})
-                </button>
-                <button className="btn btn-sm" disabled={busy} onClick={() => handleBatchAction("validate")}>
-                  Validate
-                </button>
-                <button className="btn btn-sm btn-success" disabled={busy} onClick={() => handleBatchAction("approve")}>
-                  Approve
-                </button>
-                <button className="btn btn-sm btn-primary" disabled={busy} onClick={() => handleBatchAction("prepare_submissions")}>
-                  Prepare ZIP/Submit
-                </button>
+              <div style={{ marginBottom: 10, display: "flex", flexDirection: "column", gap: 6 }}>
+                <div className="row-flex" style={{ gap: 6, flexWrap: "wrap" }}>
+                  <button className="btn btn-sm" disabled={busy} onClick={() => handleBatchAction("render_final")}>
+                    Render Final ({checkedClipIds.length})
+                  </button>
+                  <button className="btn btn-sm" disabled={busy} onClick={() => handleBatchAction("validate")}>
+                    Validate
+                  </button>
+                  <button className="btn btn-sm btn-success" disabled={busy} onClick={() => handleBatchAction("approve")}>
+                    Approve
+                  </button>
+                  <button className="btn btn-sm btn-primary" disabled={busy} onClick={() => handleBatchAction("prepare_submissions")}>
+                    Prepare ZIP/Submit
+                  </button>
+                </div>
+                <div className="row-flex" style={{ gap: 6 }}>
+                  <select
+                    value={batchPresetId}
+                    onChange={(e) => setBatchPresetId(e.target.value)}
+                    style={{
+                      flex: 1,
+                      background: "#0d131f",
+                      border: "1px solid var(--border)",
+                      color: "var(--text)",
+                      padding: "4px 6px",
+                      borderRadius: 6,
+                      fontSize: 12,
+                    }}
+                  >
+                    {templates.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        Preset: {t.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    className="btn btn-sm"
+                    disabled={busy || !batchPresetId}
+                    onClick={() => handleBatchAction("apply_template")}
+                  >
+                    Apply to Selected
+                  </button>
+                </div>
               </div>
             )}
             {clips.length === 0 ? (
@@ -507,7 +607,24 @@ export function EditorReviewPage({
 
                 <div className="grid-2" style={{ alignItems: "start" }}>
                   <div>
-                    {detail.render_status === "rendered" ? (
+                    <div className="row-flex" style={{ marginBottom: 8 }}>
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${previewMode === "live_frame" ? "btn-primary" : ""}`}
+                        onClick={() => setPreviewMode("live_frame")}
+                      >
+                        Instant Studio Frame
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${previewMode === "video" ? "btn-primary" : ""}`}
+                        disabled={detail.render_status !== "rendered"}
+                        onClick={() => setPreviewMode("video")}
+                      >
+                        Rendered MP4
+                      </button>
+                    </div>
+                    {previewMode === "video" && detail.render_status === "rendered" ? (
                       <div className="video-vertical-frame">
                         <video
                           ref={videoRef}
@@ -516,6 +633,10 @@ export function EditorReviewPage({
                           src={`/api/clips/${detail.id}/video?t=${encodeURIComponent(detail.updated_at)}`}
                           onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
                         />
+                      </div>
+                    ) : liveFrameUrl ? (
+                      <div className="video-vertical-frame">
+                        <img src={liveFrameUrl} alt={`Live studio preview for Clip #${detail.id}`} />
                       </div>
                     ) : (
                       <div
@@ -529,7 +650,7 @@ export function EditorReviewPage({
                           textAlign: "center",
                         }}
                       >
-                        Render status: {detail.render_status}. Click "Save &amp; Re-render" to build 1080×1920 MP4.
+                        Render status: {detail.render_status}. Click "Refresh Instant Frame" or render MP4.
                       </div>
                     )}
                   </div>
@@ -559,8 +680,9 @@ export function EditorReviewPage({
                       <div className="field">
                         <label>Crop Tracking Mode</label>
                         <select value={cropMode} onChange={(e) => setCropMode(e.target.value)}>
-                          <option value="auto_layout">Auto Layout (Active / Split)</option>
+                          <option value="auto_layout">Auto Layout (Active / Split / Gaming)</option>
                           <option value="auto_active_speaker">Auto Active Speaker (MediaPipe)</option>
+                          <option value="gaming_facecam_top">Gaming Facecam Top + Gameplay</option>
                           <option value="split_screen">Dual-Speaker Split Screen</option>
                           <option value="center">Center</option>
                           <option value="left">Left Speaker</option>
@@ -647,6 +769,23 @@ export function EditorReviewPage({
                   </div>
                 </div>
               </div>
+
+              <StyleStudioPanel
+                clip={detail}
+                templates={templates}
+                state={styleDraft}
+                onChange={(next) => {
+                  setStyleDraft(next);
+                  setTemplateId(next.templateId);
+                }}
+                onPreviewReady={(url) => {
+                  setLiveFrameUrl((prev) => {
+                    if (prev) URL.revokeObjectURL(prev);
+                    return url;
+                  });
+                }}
+                onPresetSaved={onRefresh}
+              />
 
               <div className="card">
                 <div className="card-title">

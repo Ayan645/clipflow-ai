@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import FileResponse
 
 from clipflow.api.deps import get_ctx
 from clipflow.api.schemas import RuntimeSettingsUpdateRequest, SecretSetRequest
@@ -168,3 +169,12 @@ def run_cache_quota_enforcement(ctx: AppContainer = Depends(get_ctx)):
 def get_logs(limit: int = 120, level: str | None = None, ctx: AppContainer = Depends(get_ctx)) -> dict[str, Any]:
     entries = ctx.log_ring.tail(limit=limit, level=level) if ctx.log_ring else []
     return {"entries": entries}
+
+
+@router.get("/fonts/{filename}")
+def get_editorial_font(filename: str, ctx: AppContainer = Depends(get_ctx)):
+    fonts_dir = (ctx.settings.base_dir / "assets" / "fonts").resolve()
+    target = (fonts_dir / Path(filename).name).resolve()
+    if fonts_dir not in target.parents or not target.exists() or target.suffix.lower() not in {".ttf", ".otf"}:
+        raise HTTPException(status_code=404, detail="Font file not found")
+    return FileResponse(path=str(target), media_type="font/ttf")

@@ -114,6 +114,29 @@ def compute_wav_energy_bins(wav_path: Path | None, bin_sec: float = 0.5) -> list
     return [round(min(1.0, b / peak), 4) for b in bins]
 
 
+def analyze_audio_dynamics(
+    energy_bins: list[float],
+    start_sec: float,
+    end_sec: float,
+    bin_sec: float = 0.5,
+) -> dict[str, float | int]:
+    """Detect transient excitement bursts (laughter, shouting, reaction spikes) in an audio window."""
+    if not energy_bins:
+        return {"energy_score": 50.0, "crest_ratio": 1.0, "burst_count": 0}
+    b0 = max(0, int(start_sec / bin_sec))
+    b1 = min(len(energy_bins), max(b0 + 1, int(end_sec / bin_sec)))
+    slice_bins = energy_bins[b0:b1]
+    if not slice_bins:
+        return {"energy_score": 50.0, "crest_ratio": 1.0, "burst_count": 0}
+    med = float(np.median(slice_bins))
+    peak = max(slice_bins)
+    crest = peak / max(0.06, med)
+    thresh = max(0.35, med * 2.15)
+    bursts = sum(1 for val in slice_bins if val >= thresh)
+    energy_score = min(98.0, 40.0 + (peak * 35.0) + (float(np.std(slice_bins)) * 45.0))
+    return {"energy_score": energy_score, "crest_ratio": round(crest, 2), "burst_count": bursts}
+
+
 def chunk_transcript_windows(
     segments: list[TranscriptSegment],
     *,
@@ -504,9 +527,12 @@ TIMESTAMPED TRANSCRIPT WINDOW:
         debate_cues = ("disagree", "wrong", "problem", "versus", "argue", "myth", "debate", "but ", "lekin", "galat")
         story_cues = ("remember", "happened", "story", "years ago", "when i", "started", "finally", "kahani", "jab")
         emotion_cues = ("crazy", "insane", "heartbreaking", "proud", "terrified", "love", "hate", "honestly", "dil", "emotional")
+        reaction_cues = ("bro", "what", "no way", "oh my god", "wait", "chat", "haha", "lmao", "what the", "arre", "bhai", "kya")
+        gaming_cues = ("clutch", "headshot", "ace", "squad", "respawn", "boss", "win", "match", "lobby", "level", "damage", "rank")
 
         campaign_keywords: set[str] = set()
         forbidden_words: set[str] = set()
+        campaign_cat = getattr(campaign, "content_category", "general") if campaign is not None else "general"
         if campaign is not None:
             text_blob = f"{campaign.title} {campaign.brand_name} {campaign.eligibility_requirements} {campaign.footage_rules}".lower()
             campaign_keywords = {w for w in re.findall(r"[a-z0-9]{4,}", text_blob)}
@@ -540,6 +566,8 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                 debate_hits = sum(1 for cue in debate_cues if cue in lower_text)
                 story_hits = sum(1 for cue in story_cues if cue in lower_text)
                 emotion_hits = sum(1 for cue in emotion_cues if cue in lower_text)
+                reaction_hits = sum(1 for cue in reaction_cues if cue in lower_text)
+                gaming_hits = sum(1 for cue in gaming_cues if cue in lower_text)
 
                 # Evaluate opening 3s hook punchiness and payoff resolution at closing sentence
                 payoff_cues = (
@@ -557,8 +585,21 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                 wps = word_count / max(1.0, dur)
                 delivery_bonus = 5.0 if 1.9 <= wps <= 4.3 else (-4.0 if wps < 1.1 else 0.0)
 
+                dynamics = analyze_audio_dynamics(energy_bins, w_start, w_end, bin_sec=0.5)
+                energy_score = float(dynamics["energy_score"])
+                crest_ratio = float(dynamics["crest_ratio"])
+                burst_count = int(dynamics["burst_count"])
+                reaction_bonus = min(10.0, (max(0.0, crest_ratio - 1.5) * 4.0) + burst_count * 2.0)
+
+                cuts_inside = sum(1 for c in scene_cuts if w_start < c < w_end)
+                visual_pacing_bonus = min(7.0, cuts_inside * 1.5)
+
                 category = "hook"
-                if debate_hits >= max(story_hits, emotion_hits, 1):
+                if gaming_hits >= 1 or (campaign_cat == "gaming" and (crest_ratio >= 1.8 or cuts_inside >= 2)):
+                    category = "gaming"
+                elif reaction_hits >= 1 or crest_ratio >= 2.2 or (burst_count >= 2 and emotion_hits >= 1):
+                    category = "streamer_reaction"
+                elif debate_hits >= max(story_hits, emotion_hits, 1):
                     category = "debate"
                 elif story_hits >= max(emotion_hits, 1):
                     category = "story"
@@ -567,23 +608,19 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                 elif num_hits >= 2:
                     category = "surprising_fact"
 
-                energy_score = 50.0
-                if energy_bins:
-                    b0 = max(0, int(w_start / 0.5))
-                    b1 = min(len(energy_bins), max(b0 + 1, int(w_end / 0.5)))
-                    slice_bins = energy_bins[b0:b1]
-                    if slice_bins:
-                        energy_score = min(98.0, 40.0 + (max(slice_bins) * 35.0) + (float(np.std(slice_bins)) * 45.0))
-
-                cuts_inside = sum(1 for c in scene_cuts if w_start < c < w_end)
-                visual_pacing_bonus = min(6.0, cuts_inside * 1.5)
-
                 standalone = 60.0 + (14.0 if last_char in ".!?।" else 0.0) + (8.0 if 25 <= dur <= 50 else 0.0) + payoff_bonus
                 if first_text.startswith(("and ", "so ", "but ", "aur ", "toh ", "because ")):
                     standalone -= 12.0
                 retention = min(
                     96.0,
-                    48.0 + hook_hits * 8.0 + opening_hook_bonus + delivery_bonus + num_hits * 3.5 + (energy_score - 50.0) * 0.4 + visual_pacing_bonus,
+                    48.0
+                    + hook_hits * 8.0
+                    + opening_hook_bonus
+                    + delivery_bonus
+                    + num_hits * 3.5
+                    + (energy_score - 50.0) * 0.35
+                    + reaction_bonus * 0.65
+                    + visual_pacing_bonus,
                 )
 
                 relevance = 72.0
@@ -593,6 +630,7 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                     relevance = min(98.0, 55.0 + overlap * 7.5)
 
                 opening_words = " ".join(collected[0].text.strip().split()[:10])
+                concise_hook = " ".join(collected[0].text.strip().split()[:6]).strip(" ,;:-")
                 closing_words = " ".join(collected[-1].text.strip().split()[-12:])
                 desc = f"{opening_words} ... {closing_words}".strip(" .")
                 windows.append(
@@ -600,12 +638,13 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                         "start_sec": w_start,
                         "end_sec": w_end,
                         "category": category,
-                        "hook_line": opening_words,
+                        "hook_line": concise_hook or opening_words,
                         "suggested_title": f"{category.replace('_', ' ').title()}: {opening_words[:55]}",
                         "suggested_description": desc[:320],
                         "why_it_works": (
                             f"Local score estimate ({category}, wps={wps:.1f}, hook_cues={hook_hits}, "
-                            f"energy={energy_score:.0f}/100, cuts={cuts_inside}, clean_ending={last_char in '.!?।'})."
+                            f"energy={energy_score:.0f}/100, crest={crest_ratio:.1f}x, bursts={burst_count}, "
+                            f"cuts={cuts_inside}, clean_ending={last_char in '.!?।'})."
                         ),
                         "verbatim_opening_quote": opening_words,
                         "standalone_score": round(min(100.0, max(0.0, standalone)), 1),

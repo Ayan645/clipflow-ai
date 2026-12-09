@@ -21,6 +21,7 @@ export function CampaignsPage({ campaigns, userCountry, onRefresh }: CampaignsPa
     title: "",
     brand_name: "",
     platform: "youtube_shorts",
+    content_category: "podcast",
     campaign_url: "",
     cpm_usd: "2.0",
     total_budget_usd: "2500",
@@ -92,6 +93,7 @@ export function CampaignsPage({ campaigns, userCountry, onRefresh }: CampaignsPa
         title: form.title,
         brand_name: form.brand_name,
         platform: form.platform,
+        content_category: form.content_category,
         campaign_url: form.campaign_url || null,
         cpm_usd: Number(form.cpm_usd),
         total_budget_usd: Number(form.total_budget_usd),
@@ -237,6 +239,18 @@ export function CampaignsPage({ campaigns, userCountry, onRefresh }: CampaignsPa
                 <option value="tiktok">TikTok</option>
                 <option value="instagram_reels">Instagram Reels</option>
                 <option value="multi">Multi-Platform</option>
+              </select>
+            </div>
+            <div className="field">
+              <label>Content Specialty</label>
+              <select value={form.content_category} onChange={(e) => setForm({ ...form, content_category: e.target.value })}>
+                <option value="podcast">Long-Form Podcast</option>
+                <option value="streamer_vod">Streamer VOD</option>
+                <option value="interview">Interview</option>
+                <option value="gaming">Gaming Livestream</option>
+                <option value="youtube_longform">Long-Form YouTube</option>
+                <option value="storytelling">Emotional / Cinematic Storytelling</option>
+                <option value="general">General</option>
               </select>
             </div>
             <div className="field">

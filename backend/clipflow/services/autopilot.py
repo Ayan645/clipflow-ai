@@ -9,12 +9,13 @@ from sqlalchemy import select
 
 from clipflow.config import Settings
 from clipflow.db.database import DatabaseManager
-from clipflow.db.models import BackgroundJob, Campaign, Clip, MomentCandidate, SourceMedia
+from clipflow.db.models import BackgroundJob, Campaign, Clip, EditingTemplate, MomentCandidate, SourceMedia
 from clipflow.services.campaigns import evaluate_campaign_metrics
+from clipflow.services.director import EditingDirector
 from clipflow.services.distribution import DistributionService
 from clipflow.services.editor import EditorService
 from clipflow.services.ingestion import IngestionService
-from clipflow.services.moments import MomentDetectionService
+from clipflow.services.moments import MomentDetectionService, compute_wav_energy_bins
 from clipflow.services.review import ReviewService
 from clipflow.services.transcription import TranscriptionService
 
@@ -47,6 +48,7 @@ class AutopilotService:
         self.editor = editor
         self.review = review
         self.distribution = distribution
+        self.director = EditingDirector()
 
     def _load_job_manifest(self, job_id: int | None) -> dict[str, Any]:
         if not job_id:
@@ -206,6 +208,16 @@ class AutopilotService:
         produced: list[dict[str, Any]] = []
         total = len(selected_moments)
 
+        # Preload WAV energy bins + source path once for intelligent Editing Director styling
+        energy_bins: list[float] = []
+        src_path: Path | None = None
+        with self.db.session() as session:
+            s_obj = session.get(SourceMedia, source_id)
+            if s_obj:
+                src_path = Path(s_obj.managed_path) if s_obj.managed_path else None
+                if s_obj.audio_wav_path:
+                    energy_bins = compute_wav_energy_bins(Path(s_obj.audio_wav_path), bin_sec=0.5)
+
         for idx, moment in enumerate(selected_moments):
             mid = int(moment["id"])
             base_pct = 50.0 + (45.0 * (idx / max(1, total)))
@@ -235,13 +247,44 @@ class AutopilotService:
                             }
 
             if target_clip_id is None:
+                eff_tpl_id = template_id
+                dir_kwargs: dict[str, Any] = {}
+                with self.db.session() as session:
+                    camp_row = session.get(Campaign, campaign_id) if campaign_id else None
+                    m_row = session.get(MomentCandidate, mid)
+                    explicit_tpl = session.get(EditingTemplate, template_id) if template_id else None
+                    decision = self.director.direct_clip(
+                        campaign=camp_row,
+                        moment=m_row,
+                        template=explicit_tpl,
+                        source_path=src_path,
+                        energy_bins=energy_bins,
+                        fallback_title=moment.get("suggested_title", ""),
+                    )
+                    if eff_tpl_id is None:
+                        matched_tpl = session.scalar(
+                            select(EditingTemplate).where(EditingTemplate.subtitle_style == decision.subtitle_style).limit(1)
+                        )
+                        if matched_tpl is not None:
+                            eff_tpl_id = matched_tpl.id
+                    dir_kwargs = {
+                        "hook_text": decision.hook_text,
+                        "hook_style": decision.hook_style,
+                        "hook_duration_sec": decision.hook_duration_sec,
+                        "style_overrides": {
+                            "subtitle_style": decision.subtitle_style,
+                            "punch_in_zoom": decision.punch_in_zoom,
+                            "effects": decision.effects.to_dict(),
+                        },
+                    }
                 clip = self.editor.create_clip_from_moment(
                     source_id=source_id,
                     moment_id=mid,
                     campaign_id=campaign_id,
-                    template_id=template_id,
+                    template_id=eff_tpl_id,
                     render_quality=eff_quality,
                     social_account_label=social_account_label,
+                    **dir_kwargs,
                 )
                 target_clip_id = int(clip["id"])
                 completed_clips[str(mid)] = target_clip_id
@@ -293,6 +336,7 @@ class AutopilotService:
         *,
         clip_ids: list[int],
         action: str,
+        template_id: int | None = None,
         approved_by: str = "creator",
         review_notes: str = "",
         rejection_reason: str = "",
@@ -306,7 +350,12 @@ class AutopilotService:
 
         for cid in clip_ids:
             try:
-                if action == "render_final":
+                if action == "apply_template":
+                    if template_id is None:
+                        raise ValueError("template_id is required for apply_template batch action.")
+                    updated = self.review.update_clip(cid, {"template_id": int(template_id)})
+                    results.append({"clip_id": cid, "ok": True, "template_id": updated["template_id"], "render_status": updated["render_status"]})
+                elif action == "render_final":
                     res = self.editor.render_clip(cid, quality="final")
                     val = self.review.validate_compliance(
                         cid,
