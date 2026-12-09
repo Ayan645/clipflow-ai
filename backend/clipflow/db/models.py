@@ -34,7 +34,10 @@ class Campaign(Base):
     platform: Mapped[str] = mapped_column(String(32), default="multi", nullable=False)
 
     # Financial structure
+    marketplace_name: Mapped[str] = mapped_column(String(64), default="manual", nullable=False)
+    advertised_cpm_usd: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     cpm_usd: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    fixed_pay_usd: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     total_budget_usd: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     remaining_budget_usd: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     payout_cap_usd: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
@@ -42,8 +45,11 @@ class Campaign(Base):
     min_views_for_payout: Mapped[int] = mapped_column(Integer, default=1000, nullable=False)
     platform_fee_pct: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
 
-    # Eligibility & Geo
+    # Eligibility, requirements & Geo
     eligibility_requirements: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    social_account_requirements: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    approved_source_urls_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    payout_approval_requirements: Mapped[str] = mapped_column(Text, default="", nullable=False)
     allowed_countries_json: Mapped[str] = mapped_column(Text, default='["GLOBAL"]', nullable=False)
     restricted_countries_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     creator_allowed_countries_json: Mapped[str] = mapped_column(Text, default='["GLOBAL"]', nullable=False)
@@ -71,8 +77,12 @@ class Campaign(Base):
     # Ranking inputs & lifecycle
     estimated_avg_views_per_clip: Mapped[int] = mapped_column(Integer, default=5000, nullable=False)
     estimated_minutes_per_clip: Mapped[float] = mapped_column(Float, default=15.0, nullable=False)
+    approval_probability: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
+    production_difficulty: Mapped[str] = mapped_column(String(16), default="medium", nullable=False)
     starts_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    submission_deadline: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     status: Mapped[str] = mapped_column(String(32), default="active", nullable=False)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)

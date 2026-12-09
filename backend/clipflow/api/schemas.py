@@ -12,7 +12,10 @@ class CampaignCreateRequest(BaseModel):
     source_type: str = "manual"
     campaign_url: Optional[str] = None
     platform: str = "multi"
+    marketplace_name: str = "manual"
+    advertised_cpm_usd: Optional[float] = Field(default=None, ge=0.0)
     cpm_usd: float = Field(default=0.0, ge=0.0)
+    fixed_pay_usd: float = Field(default=0.0, ge=0.0)
     total_budget_usd: float = Field(default=0.0, ge=0.0)
     remaining_budget_usd: Optional[float] = Field(default=None, ge=0.0)
     payout_cap_usd: Optional[float] = Field(default=None, ge=0.0)
@@ -20,6 +23,9 @@ class CampaignCreateRequest(BaseModel):
     min_views_for_payout: int = Field(default=1000, ge=0)
     platform_fee_pct: float = Field(default=0.0, ge=0.0, le=95.0)
     eligibility_requirements: str = ""
+    social_account_requirements: str = ""
+    approved_source_urls: list[str] = Field(default_factory=list)
+    payout_approval_requirements: str = ""
     allowed_countries: list[str] = Field(default_factory=lambda: ["GLOBAL"])
     restricted_countries: list[str] = Field(default_factory=list)
     creator_allowed_countries: list[str] = Field(default_factory=lambda: ["GLOBAL"])
@@ -42,8 +48,12 @@ class CampaignCreateRequest(BaseModel):
     editing_rules: str = ""
     estimated_avg_views_per_clip: int = Field(default=5000, ge=0)
     estimated_minutes_per_clip: float = Field(default=15.0, ge=1.0)
+    approval_probability: float = Field(default=1.0, ge=0.05, le=1.0)
+    production_difficulty: Literal["low", "medium", "high"] = "medium"
     starts_at: Optional[datetime] = None
+    submission_deadline: Optional[datetime] = None
     expires_at: Optional[datetime] = None
+    last_verified_at: Optional[datetime] = None
     status: str = "active"
 
 
@@ -52,7 +62,10 @@ class CampaignUpdateRequest(BaseModel):
     brand_name: Optional[str] = None
     campaign_url: Optional[str] = None
     platform: Optional[str] = None
+    marketplace_name: Optional[str] = None
+    advertised_cpm_usd: Optional[float] = Field(default=None, ge=0)
     cpm_usd: Optional[float] = Field(default=None, ge=0)
+    fixed_pay_usd: Optional[float] = Field(default=None, ge=0)
     total_budget_usd: Optional[float] = Field(default=None, ge=0)
     remaining_budget_usd: Optional[float] = Field(default=None, ge=0)
     payout_cap_usd: Optional[float] = Field(default=None, ge=0)
@@ -60,6 +73,9 @@ class CampaignUpdateRequest(BaseModel):
     min_views_for_payout: Optional[int] = Field(default=None, ge=0)
     platform_fee_pct: Optional[float] = Field(default=None, ge=0, le=95)
     eligibility_requirements: Optional[str] = None
+    social_account_requirements: Optional[str] = None
+    approved_source_urls: Optional[list[str]] = None
+    payout_approval_requirements: Optional[str] = None
     allowed_countries: Optional[list[str]] = None
     restricted_countries: Optional[list[str]] = None
     creator_allowed_countries: Optional[list[str]] = None
@@ -81,13 +97,32 @@ class CampaignUpdateRequest(BaseModel):
     editing_rules: Optional[str] = None
     estimated_avg_views_per_clip: Optional[int] = Field(default=None, ge=0)
     estimated_minutes_per_clip: Optional[float] = Field(default=None, ge=1)
+    approval_probability: Optional[float] = Field(default=None, ge=0.05, le=1.0)
+    production_difficulty: Optional[Literal["low", "medium", "high"]] = None
+    submission_deadline: Optional[datetime] = None
     expires_at: Optional[datetime] = None
+    last_verified_at: Optional[datetime] = None
     status: Optional[str] = None
 
 
 class CampaignUrlImportRequest(BaseModel):
     url: str
     overrides: Optional[dict[str, Any]] = None
+
+
+class CampaignAssistedImportRequest(BaseModel):
+    marketplace_name: str = "manual"
+    campaign_url: Optional[str] = None
+    brief_text: str = Field(min_length=10)
+    title: Optional[str] = None
+    brand_name: Optional[str] = None
+    overrides: Optional[dict[str, Any]] = None
+
+
+class OpenMarketIndexSyncRequest(BaseModel):
+    index_url: Optional[str] = None
+    items: Optional[list[dict[str, Any]]] = None
+    marketplace_filter: Optional[str] = None
 
 
 class CampaignFeedSyncRequest(BaseModel):

@@ -4,10 +4,12 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from clipflow.api.deps import get_ctx
 from clipflow.api.schemas import (
+    CampaignAssistedImportRequest,
     CampaignCreateRequest,
     CampaignFeedSyncRequest,
     CampaignUpdateRequest,
     CampaignUrlImportRequest,
+    OpenMarketIndexSyncRequest,
 )
 from clipflow.container import AppContainer
 
@@ -34,6 +36,30 @@ def create_campaign(req: CampaignCreateRequest, ctx: AppContainer = Depends(get_
         user_country=ctx.settings.effective_creator_country(),
         creator_country=ctx.settings.effective_creator_country(),
         audience_country=ctx.settings.audience_country,
+    )
+
+
+@router.get("/opportunities")
+def list_daily_opportunities(
+    eligible_only: bool = True,
+    min_rev_per_hour: float = 0.0,
+    platform: str | None = None,
+    marketplace: str | None = None,
+    max_difficulty: str | None = None,
+    hide_unverified: bool = False,
+    search: str | None = None,
+    ctx: AppContainer = Depends(get_ctx),
+):
+    return ctx.campaigns.get_daily_opportunities(
+        creator_country=ctx.settings.effective_creator_country(),
+        audience_country=ctx.settings.audience_country,
+        eligible_only=eligible_only,
+        min_rev_per_hour=min_rev_per_hour,
+        platform=platform,
+        marketplace=marketplace,
+        max_difficulty=max_difficulty,
+        hide_unverified=hide_unverified,
+        search=search,
     )
 
 
@@ -84,6 +110,38 @@ def import_campaign_url(req: CampaignUrlImportRequest, ctx: AppContainer = Depen
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@router.post("/import-assisted", status_code=201)
+def import_campaign_assisted(req: CampaignAssistedImportRequest, ctx: AppContainer = Depends(get_ctx)):
+    return ctx.campaigns.import_assisted(
+        req.brief_text,
+        marketplace_name=req.marketplace_name,
+        campaign_url=req.campaign_url,
+        title=req.title,
+        brand_name=req.brand_name,
+        overrides=req.overrides,
+        user_country=ctx.settings.effective_creator_country(),
+        creator_country=ctx.settings.effective_creator_country(),
+        audience_country=ctx.settings.audience_country,
+    )
+
+
+@router.post("/sync-open-index")
+def sync_open_market_index(req: OpenMarketIndexSyncRequest, ctx: AppContainer = Depends(get_ctx)):
+    try:
+        return ctx.campaigns.sync_open_market_index(
+            items=req.items,
+            index_url=req.index_url,
+            marketplace_filter=req.marketplace_filter,
+            user_country=ctx.settings.effective_creator_country(),
+            creator_country=ctx.settings.effective_creator_country(),
+            audience_country=ctx.settings.audience_country,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:

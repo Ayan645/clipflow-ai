@@ -43,6 +43,41 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  getDailyOpportunities: (params?: {
+    eligible_only?: boolean;
+    min_rev_per_hour?: number;
+    platform?: string;
+    marketplace?: string;
+    max_difficulty?: string;
+    hide_unverified?: boolean;
+    search?: string;
+  }) => {
+    const q = new URLSearchParams();
+    if (params?.eligible_only !== undefined) q.set("eligible_only", String(params.eligible_only));
+    if (params?.min_rev_per_hour !== undefined) q.set("min_rev_per_hour", String(params.min_rev_per_hour));
+    if (params?.platform) q.set("platform", params.platform);
+    if (params?.marketplace) q.set("marketplace", params.marketplace);
+    if (params?.max_difficulty) q.set("max_difficulty", params.max_difficulty);
+    if (params?.hide_unverified !== undefined) q.set("hide_unverified", String(params.hide_unverified));
+    if (params?.search) q.set("search", params.search);
+    return apiFetch<any[]>(`/api/campaigns/opportunities?${q.toString()}`);
+  },
+  importCampaignAssisted: (body: {
+    marketplace_name: string;
+    campaign_url?: string;
+    brief_text: string;
+    title?: string;
+    brand_name?: string;
+  }) =>
+    apiFetch<any>("/api/campaigns/import-assisted", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  syncOpenMarketIndex: (body: { index_url?: string; marketplace_filter?: string; items?: any[] }) =>
+    apiFetch<any>("/api/campaigns/sync-open-index", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 
   // Sources & Moments
   listSources: () => apiFetch<any[]>("/api/sources"),

@@ -3,6 +3,7 @@ import { api } from "./api/client";
 import { Layout, NavTab } from "./components/Layout";
 import { AnalyticsPage } from "./pages/AnalyticsPage";
 import { CampaignsPage } from "./pages/CampaignsPage";
+import { DailyOpportunitiesPage } from "./pages/DailyOpportunitiesPage";
 import { DistributionPage } from "./pages/DistributionPage";
 import { EditorReviewPage } from "./pages/EditorReviewPage";
 import { IngestionMomentsPage } from "./pages/IngestionMomentsPage";
@@ -100,6 +101,14 @@ export function App() {
           analytics={analytics}
           system={system}
           onNavigate={setTab}
+        />
+      )}
+      {tab === "opportunities" && (
+        <DailyOpportunitiesPage
+          creatorCountry={system?.settings.creator_country || system?.settings.user_country || "IN"}
+          audienceCountry={system?.settings.audience_country || "GLOBAL"}
+          onRefresh={refreshAll}
+          onSelectForProduction={() => setTab("ingestion")}
         />
       )}
       {tab === "campaigns" && (

@@ -72,6 +72,16 @@ class DatabaseManager:
                     ("audience_allowed_countries_json", "TEXT DEFAULT '[\"GLOBAL\"]' NOT NULL"),
                     ("audience_restricted_countries_json", "TEXT DEFAULT '[]' NOT NULL"),
                     ("unverified_fields_json", "TEXT DEFAULT '[]' NOT NULL"),
+                    ("marketplace_name", "VARCHAR(64) DEFAULT 'manual' NOT NULL"),
+                    ("advertised_cpm_usd", "FLOAT"),
+                    ("fixed_pay_usd", "FLOAT DEFAULT 0.0 NOT NULL"),
+                    ("social_account_requirements", "TEXT DEFAULT '' NOT NULL"),
+                    ("approved_source_urls_json", "TEXT DEFAULT '[]' NOT NULL"),
+                    ("payout_approval_requirements", "TEXT DEFAULT '' NOT NULL"),
+                    ("approval_probability", "FLOAT DEFAULT 1.0 NOT NULL"),
+                    ("production_difficulty", "VARCHAR(16) DEFAULT 'medium' NOT NULL"),
+                    ("submission_deadline", "DATETIME"),
+                    ("last_verified_at", "DATETIME"),
                 ],
             )
             self._ensure_columns(

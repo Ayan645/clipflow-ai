@@ -7,11 +7,13 @@ import {
   LayoutDashboard,
   Send,
   Settings,
+  Sparkles,
   Target,
 } from "lucide-react";
 
 export type NavTab =
   | "overview"
+  | "opportunities"
   | "campaigns"
   | "ingestion"
   | "studio"
@@ -29,6 +31,7 @@ interface LayoutProps {
 
 const NAV_ITEMS: { id: NavTab; label: string; icon: React.ReactNode }[] = [
   { id: "overview", label: "Overview", icon: <LayoutDashboard size={16} /> },
+  { id: "opportunities", label: "Daily Opportunities", icon: <Sparkles size={16} /> },
   { id: "campaigns", label: "Campaigns", icon: <Target size={16} /> },
   { id: "ingestion", label: "Ingest & Moments", icon: <FolderInput size={16} /> },
   { id: "studio", label: "Editor & Review", icon: <Film size={16} /> },

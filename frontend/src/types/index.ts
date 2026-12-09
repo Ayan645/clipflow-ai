@@ -4,9 +4,13 @@ export interface Campaign {
   title: string;
   brand_name: string;
   source_type: string;
+  marketplace_name?: string;
   campaign_url: string | null;
   platform: string;
+  advertised_cpm_usd?: number;
   cpm_usd: number;
+  net_cpm_usd?: number;
+  fixed_pay_usd?: number;
   total_budget_usd: number;
   remaining_budget_usd: number;
   payout_cap_usd: number | null;
@@ -14,6 +18,9 @@ export interface Campaign {
   min_views_for_payout: number;
   platform_fee_pct: number;
   eligibility_requirements: string;
+  social_account_requirements?: string;
+  approved_source_urls?: string[];
+  payout_approval_requirements?: string;
   allowed_countries: string[];
   restricted_countries: string[];
   creator_allowed_countries?: string[];
@@ -36,7 +43,12 @@ export interface Campaign {
   editing_rules: string;
   estimated_avg_views_per_clip: number;
   estimated_minutes_per_clip: number;
+  approval_probability?: number;
+  production_difficulty?: string;
+  budget_health?: string;
+  submission_deadline?: string | null;
   expires_at: string | null;
+  last_verified_at?: string | null;
   status: string;
   effective_status: string;
   eligible_for_user: boolean;
@@ -48,6 +60,10 @@ export interface Campaign {
   flags: string[];
   expected_net_per_clip_usd: number;
   est_revenue_per_hour_usd: number;
+  risk_adjusted_net_per_clip_usd?: number;
+  risk_adjusted_rev_per_hour_usd?: number;
+  recommendation_reason?: string;
+  action_items?: string[];
 }
 
 export interface SourceMedia {

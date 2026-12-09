@@ -29,11 +29,11 @@ Base Commit: `4c36028` (`main`)
   - [x] Topic-tailored presets (`podcast`, `business`, `tech`, `interview`, `entertainment`) & intelligent hook/delivery/payoff moment scoring (`moments.py`, `EditorReviewPage.tsx`)
   - [x] Before/after rendered comparison samples (`samples/*.mp4`) & Phase 2B tests (`test_phase2b_quality.py`, 42 total passing tests)
 
-- [ ] **Phase 2C — Campaign Autopilot**
-  - [ ] Research & document official integration capabilities (`Content Rewards`, `Clipster`, `Vyro`, `Musubi`, `ClipGrow`, `ClippingAlpha`, etc.) in `CAMPAIGN_INTEGRATIONS.md`
-  - [ ] Extended campaign schema (fixed pay, net vs advertised CPM, creator vs audience geo, social account requirements, verified budget, deadlines, verification timestamp, unknown fields)
-  - [ ] Multi-factor revenue/active-hour scoring (approval probability, budget availability, production difficulty, eligible views)
-  - [ ] Assisted import workflow & `Daily Opportunities` page with India/eligibility filters
+- [x] **Phase 2C — Campaign Autopilot**
+  - [x] Research & document official integration capabilities (`Content Rewards`, `Clipster`, `Vyro`, `Musubi`, `ClipGrow`, `ClippingAlpha`) in `CAMPAIGN_INTEGRATIONS.md`
+  - [x] Extended campaign schema (fixed pay, net vs advertised CPM, creator vs audience geo, social account requirements, verified budget, deadlines, verification timestamp, unknown fields) (`models.py`, `database.py`, `campaigns.py`)
+  - [x] Multi-factor revenue/active-hour scoring (`risk_adjusted_rev_per_hour_usd`: approval probability, budget availability, production difficulty, eligible views) (`campaigns.py`)
+  - [x] Assisted brief import, CC BY 4.0 open index sync & `Daily Opportunities` page with India/eligibility filters (`DailyOpportunitiesPage.tsx`, `test_phase2c_autopilot.py`)
 
 - [ ] **Phase 2D — Automated Production Pipeline**
   - [ ] Unified 14-step end-to-end autopilot workflow using persistent SQLite job queue
