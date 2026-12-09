@@ -1,0 +1,263 @@
+export interface Campaign {
+  id: number;
+  external_id: string | null;
+  title: string;
+  brand_name: string;
+  source_type: string;
+  campaign_url: string | null;
+  platform: string;
+  cpm_usd: number;
+  total_budget_usd: number;
+  remaining_budget_usd: number;
+  payout_cap_usd: number | null;
+  max_payout_per_clip_usd: number | null;
+  min_views_for_payout: number;
+  platform_fee_pct: number;
+  eligibility_requirements: string;
+  allowed_countries: string[];
+  restricted_countries: string[];
+  min_clip_duration_sec: number;
+  max_clip_duration_sec: number;
+  aspect_ratio: string;
+  disclosure_required: boolean;
+  disclosure_text: string;
+  required_hashtags: string[];
+  required_mentions: string[];
+  watermark_allowed: boolean;
+  overlay_logo_allowed: boolean;
+  music_policy: string;
+  forbidden_words: string[];
+  footage_rules: string;
+  editing_rules: string;
+  estimated_avg_views_per_clip: number;
+  estimated_minutes_per_clip: number;
+  expires_at: string | null;
+  status: string;
+  effective_status: string;
+  eligible_for_user: boolean;
+  geo_restricted: boolean;
+  is_expired: boolean;
+  is_depleted: boolean;
+  flags: string[];
+  expected_net_per_clip_usd: number;
+  est_revenue_per_hour_usd: number;
+}
+
+export interface SourceMedia {
+  id: number;
+  title: string;
+  source_type: string;
+  original_path: string | null;
+  managed_path: string;
+  source_url: string | null;
+  file_sha256: string;
+  file_size_bytes: number;
+  duration_sec: number;
+  width: number;
+  height: number;
+  fps: number;
+  video_codec: string;
+  audio_codec: string;
+  has_audio: boolean;
+  ownership_type: string;
+  rights_holder: string;
+  license_reference: string;
+  permission_verified: boolean;
+  allowed_campaign_ids: number[];
+  permission_notes: string;
+  transcription_status: string;
+  whisper_model_used: string | null;
+  language: string | null;
+  segments_count: number;
+  created_at: string;
+}
+
+export interface WordToken {
+  word: string;
+  start: number;
+  end: number;
+  probability?: number;
+}
+
+export interface TranscriptSegment {
+  id: number;
+  segment_index: number;
+  start_sec: number;
+  end_sec: number;
+  text: string;
+  words: WordToken[];
+}
+
+export interface MomentCandidate {
+  id: number;
+  source_id: number;
+  campaign_id: number | null;
+  start_sec: number;
+  end_sec: number;
+  duration_sec: number;
+  category: string;
+  hook_line: string;
+  suggested_title: string;
+  why_it_works: string;
+  verbatim_transcript: string;
+  standalone_score: number;
+  retention_score: number;
+  campaign_relevance_score: number;
+  composite_score: number;
+  analysis_method: string;
+  grounding_verified: boolean;
+  scene_boundaries: number[];
+  status: string;
+}
+
+export interface EditingTemplate {
+  id: number;
+  name: string;
+  description: string;
+  framing_mode: string;
+  smoothing_alpha: number;
+  remove_silence: boolean;
+  min_silence_ms: number;
+  silence_threshold_db: number;
+  silence_pad_ms: number;
+  subtitle_enabled: boolean;
+  subtitle_style: string;
+  subtitle_font_size: number;
+  subtitle_primary_color: string;
+  subtitle_highlight_color: string;
+  subtitle_position_y_pct: number;
+  max_words_per_line: number;
+  show_disclosure_overlay: boolean;
+  disclosure_position: string;
+  brand_badge_text: string | null;
+  loudnorm_enabled: boolean;
+  is_default: boolean;
+}
+
+export interface ComplianceCheck {
+  rule_id: string;
+  severity: "pass" | "warning" | "error";
+  message: string;
+}
+
+export interface ClipItem {
+  id: number;
+  source_id: number;
+  campaign_id: number | null;
+  moment_id: number | null;
+  template_id: number | null;
+  title: string;
+  description: string;
+  hashtags: string[];
+  trim_start_sec: number;
+  trim_end_sec: number;
+  crop_mode: string;
+  crop_x_bias: number;
+  remove_silence: boolean;
+  disclosure_text_override: string | null;
+  captions_override: WordToken[] | null;
+  creator_minutes_spent: number;
+  render_status: string;
+  output_video_path: string | null;
+  thumbnail_path: string | null;
+  rendered_duration_sec: number | null;
+  rendered_width: number | null;
+  rendered_height: number | null;
+  encoder_used: string | null;
+  render_error: string | null;
+  compliance_status: string;
+  compliance_results: ComplianceCheck[];
+  review_status: string;
+  approved_by: string | null;
+  approved_at: string | null;
+  review_notes: string;
+  expected_payout_snapshot_usd: number;
+  source_title?: string;
+  source_duration_sec?: number;
+  source_words?: WordToken[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DistributionJob {
+  id: number;
+  clip_id: number;
+  campaign_id: number | null;
+  platform: string;
+  mode: string;
+  scheduled_for: string | null;
+  status: string;
+  published_url: string | null;
+  external_post_id: string | null;
+  export_bundle_path: string | null;
+  privacy_status: string;
+  error_message: string | null;
+  published_at: string | null;
+}
+
+export interface CampaignSubmission {
+  id: number;
+  clip_id: number;
+  campaign_id: number;
+  distribution_job_id: number | null;
+  published_url: string;
+  submission_portal_url: string | null;
+  checklist: { item: string; done: boolean }[];
+  status: string;
+  external_submission_id: string | null;
+  submission_notes: string;
+  submitted_at: string | null;
+}
+
+export interface BackgroundJob {
+  id: number;
+  job_type: string;
+  target_type: string;
+  target_id: number | null;
+  status: string;
+  attempts: number;
+  max_attempts: number;
+  retry_after: string | null;
+  progress_pct: number;
+  stage: string;
+  error_message: string | null;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export interface SystemStatus {
+  settings: {
+    user_country: string;
+    hardware_profile: string;
+    whisper_model: string;
+    fallback_whisper_model: string;
+    gemini_model: string;
+    max_concurrent_jobs: number;
+    cache_max_gb: number;
+  };
+  hardware: {
+    os_name: string;
+    arch: string;
+    cpu_count: number;
+    total_ram_gb: number;
+    has_videotoolbox: boolean;
+    has_nvenc: boolean;
+    has_mlx_whisper: boolean;
+    has_faster_whisper: boolean;
+    has_mediapipe: boolean;
+    has_scenedetect: boolean;
+    nvidia_gpu_name: string | null;
+    active_profile: string;
+    video_encoder: string;
+    whisper_backend: string;
+  };
+  queue: Record<string, number>;
+  disk_mb: Record<string, number>;
+  secrets: {
+    key: string;
+    description: string;
+    configured: boolean;
+    masked_preview: string | null;
+    storage_backend: string;
+  }[];
+}

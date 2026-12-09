@@ -1,0 +1,1 @@
+The 240-pixel astronaut portrait is a resized copy of scikit-image’s astronaut test image of Eileen Collins, supplied by NASA. The audit combines this still with generated speech and changes its screen position to test reframing. The audio is synthetic. [Image provenance and public-domain credit](https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.astronaut)

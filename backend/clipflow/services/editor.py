@@ -1,0 +1,1327 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from contextlib import ExitStack
+from tempfile import TemporaryFile
+from functools import lru_cache
+import gc
+import json
+import logging
+from pathlib import Path
+import shutil
+import subprocess
+from typing import Any, Callable
+import wave
+
+import cv2
+import httpx
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+from sqlalchemy import select
+
+from clipflow.config import Settings
+from clipflow.core.hardware import build_ffmpeg_encoder_args, detect_hardware
+from clipflow.db.database import DatabaseManager
+from clipflow.db.models import (
+    Campaign,
+    Clip,
+    EditingTemplate,
+    DistributionJob,
+    MomentCandidate,
+    SourceMedia,
+    TranscriptSegment,
+)
+from clipflow.services.ingestion import probe_media, staged_file, verify_source_file
+
+logger = logging.getLogger("clipflow.editor")
+
+FACE_LANDMARKER_URL = (
+    "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+)
+FACE_DETECTOR_URL = (
+    "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite"
+)
+
+
+@dataclass(frozen=True)
+class KeepSegment:
+    src_start: float
+    src_end: float
+    out_start: float
+    out_end: float
+
+    @property
+    def duration(self) -> float:
+        return max(0.0, self.src_end - self.src_start)
+
+
+DEFAULT_TEMPLATES = [
+    {
+        "name": "Clean Podcast Vertical",
+        "description": "Smooth active-speaker reframing with yellow/white karaoke pill captions and subtle disclosure badge.",
+        "framing_mode": "active_speaker",
+        "smoothing_alpha": 0.14,
+        "remove_silence": True,
+        "min_silence_ms": 750,
+        "silence_threshold_db": -38.0,
+        "silence_pad_ms": 160,
+        "subtitle_enabled": True,
+        "subtitle_style": "karaoke_pill",
+        "subtitle_font_size": 58,
+        "subtitle_primary_color": "#FFFFFF",
+        "subtitle_highlight_color": "#FACC15",
+        "subtitle_position_y_pct": 0.74,
+        "max_words_per_line": 3,
+        "show_disclosure_overlay": True,
+        "disclosure_position": "top_left",
+        "loudnorm_enabled": True,
+        "is_default": True,
+    },
+    {
+        "name": "High-Retention Debate",
+        "description": "Responsive speaker switching on cuts, bold pop captions, conservative pause tightening.",
+        "framing_mode": "active_speaker",
+        "smoothing_alpha": 0.22,
+        "remove_silence": True,
+        "min_silence_ms": 600,
+        "silence_threshold_db": -36.0,
+        "silence_pad_ms": 130,
+        "subtitle_enabled": True,
+        "subtitle_style": "bold_pop",
+        "subtitle_font_size": 64,
+        "subtitle_primary_color": "#FFFFFF",
+        "subtitle_highlight_color": "#38BDF8",
+        "subtitle_position_y_pct": 0.71,
+        "max_words_per_line": 2,
+        "show_disclosure_overlay": True,
+        "disclosure_position": "top_center",
+        "loudnorm_enabled": True,
+        "is_default": False,
+    },
+    {
+        "name": "Minimal Creator Safe",
+        "description": "Gentle camera tracking, minimal lower-third subtitle bar, untouched natural pacing.",
+        "framing_mode": "active_speaker",
+        "smoothing_alpha": 0.10,
+        "remove_silence": False,
+        "min_silence_ms": 900,
+        "silence_threshold_db": -40.0,
+        "silence_pad_ms": 200,
+        "subtitle_enabled": True,
+        "subtitle_style": "minimal_bar",
+        "subtitle_font_size": 50,
+        "subtitle_primary_color": "#F8FAFC",
+        "subtitle_highlight_color": "#A3E635",
+        "subtitle_position_y_pct": 0.78,
+        "max_words_per_line": 4,
+        "show_disclosure_overlay": True,
+        "disclosure_position": "top_left",
+        "loudnorm_enabled": True,
+        "is_default": False,
+    },
+    {
+        "name": "Campaign Branded Promo",
+        "description": "Centered framing with prominent brand badge and compliant disclosure banner.",
+        "framing_mode": "center",
+        "smoothing_alpha": 0.12,
+        "remove_silence": True,
+        "min_silence_ms": 750,
+        "silence_threshold_db": -38.0,
+        "silence_pad_ms": 160,
+        "subtitle_enabled": True,
+        "subtitle_style": "karaoke_pill",
+        "subtitle_font_size": 56,
+        "subtitle_primary_color": "#FFFFFF",
+        "subtitle_highlight_color": "#FB7185",
+        "subtitle_position_y_pct": 0.75,
+        "max_words_per_line": 3,
+        "show_disclosure_overlay": True,
+        "disclosure_position": "top_center",
+        "brand_badge_text": "FEATURED CLIP",
+        "loudnorm_enabled": True,
+        "is_default": False,
+    },
+]
+
+
+def _hex_to_rgba(hex_color: str, alpha: int = 255) -> tuple[int, int, int, int]:
+    h = hex_color.lstrip("#")
+    if len(h) == 6:
+        return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), alpha
+    return 255, 255, 255, alpha
+
+
+@lru_cache(maxsize=32)
+def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    candidates = [
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "C:\\Windows\\Fonts\\arialbd.ttf",
+        "C:\\Windows\\Fonts\\segoeui.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ]
+    for fp in candidates:
+        if Path(fp).exists():
+            try:
+                return ImageFont.truetype(fp, size=size)
+            except Exception:
+                continue
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _wav_rms_db(wav_path: Path | None, start_sec: float, end_sec: float) -> float:
+    if wav_path is None or not wav_path.exists() or end_sec <= start_sec:
+        return -20.0
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            rate = wf.getframerate()
+            channels = wf.getnchannels()
+            start_frame = max(0, int(start_sec * rate))
+            n_frames = max(1, int((end_sec - start_sec) * rate))
+            wf.setpos(min(start_frame, wf.getnframes()))
+            raw = wf.readframes(n_frames)
+        if not raw:
+            return -60.0
+        samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
+        if channels > 1:
+            samples = samples.reshape(-1, channels).mean(axis=1)
+        rms = float(np.sqrt(np.mean(np.square(samples))) / 32768.0)
+        if rms <= 1e-6:
+            return -80.0
+        return float(20.0 * np.log10(rms))
+    except Exception:
+        return -20.0
+
+
+def _find_true_silent_subinterval(
+    wav_path: Path | None,
+    start_sec: float,
+    end_sec: float,
+    silence_threshold_db: float,
+    min_cut_sec: float = 0.35,
+    bin_sec: float = 0.1,
+) -> tuple[float, float] | None:
+    """Find the longest contiguous silent core inside [start_sec, end_sec] so speech tails aren't averaged out."""
+    if end_sec - start_sec < min_cut_sec:
+        return None
+    if wav_path is None or not wav_path.exists():
+        # Never cut unverified audio when cached WAV is unavailable (conservative rule)
+        return None
+    quiet_bins: list[tuple[float, float, bool]] = []
+    t = start_sec
+    while t + 0.05 < end_sec:
+        t_next = min(end_sec, t + bin_sec)
+        db = _wav_rms_db(wav_path, t, t_next)
+        quiet_bins.append((t, t_next, db <= silence_threshold_db))
+        t = t_next
+
+    best_start = best_end = 0.0
+    cur_start: float | None = None
+    for b_start, b_end, is_quiet in quiet_bins:
+        if is_quiet:
+            if cur_start is None:
+                cur_start = b_start
+            if b_end - cur_start > best_end - best_start:
+                best_start, best_end = cur_start, b_end
+        else:
+            cur_start = None
+    if best_end - best_start >= min_cut_sec:
+        return (best_start, best_end)
+    return None
+
+
+def compute_keep_segments(
+    words: list[dict[str, Any]],
+    wav_path: Path | None,
+    trim_start: float,
+    trim_end: float,
+    *,
+    remove_silence: bool = True,
+    min_silence_ms: int = 750,
+    silence_threshold_db: float = -38.0,
+    pad_ms: int = 160,
+) -> tuple[list[KeepSegment], list[dict[str, Any]]]:
+    """Conservatively remove long dead-air gaps while preserving speech padding and A/V/caption sync."""
+    trim_start = max(0.0, float(trim_start))
+    trim_end = float(trim_end)
+    if trim_end <= trim_start:
+        raise ValueError("Trim end must follow trim start.")
+    clip_words = [
+        {
+            "word": str(w.get("word", "")).strip(),
+            "start": max(trim_start, float(w["start"])),
+            "end": min(trim_end, float(w["end"])),
+        }
+        for w in words
+        if str(w.get("word", "")).strip()
+        and float(w["end"]) > trim_start + 0.02
+        and float(w["start"]) < trim_end - 0.02
+    ]
+
+    if not remove_silence or not clip_words:
+        seg = KeepSegment(trim_start, trim_end, 0.0, round(trim_end - trim_start, 4))
+        remapped = [
+            {
+                "word": w["word"],
+                "start": round(w["start"] - trim_start, 3),
+                "end": round(w["end"] - trim_start, 3),
+            }
+            for w in clip_words
+        ]
+        return [seg], remapped
+
+    min_silence_sec = max(0.35, min_silence_ms / 1000.0)
+    pad_sec = max(0.08, pad_ms / 1000.0)
+
+    cuts: list[tuple[float, float]] = []
+    # Check inter-word gaps conservatively using 100ms silent-core scanning
+    for prev_w, next_w in zip(clip_words, clip_words[1:]):
+        gap = next_w["start"] - prev_w["end"]
+        if gap >= min_silence_sec + (2.0 * pad_sec):
+            cand_s = prev_w["end"] + pad_sec
+            cand_e = next_w["start"] - pad_sec
+            silent_core = _find_true_silent_subinterval(
+                wav_path, cand_s, cand_e, silence_threshold_db, min_cut_sec=0.35
+            )
+            if silent_core is not None:
+                cuts.append(silent_core)
+
+    keep_ranges: list[tuple[float, float]] = []
+    cursor = trim_start
+    for cs, ce in cuts:
+        if cs > cursor + 0.05:
+            keep_ranges.append((cursor, cs))
+        cursor = ce
+    if trim_end > cursor + 0.05:
+        keep_ranges.append((cursor, trim_end))
+
+    if not keep_ranges:
+        keep_ranges = [(trim_start, trim_end)]
+
+    keep_segments: list[KeepSegment] = []
+    out_cursor = 0.0
+    for ks, ke in keep_ranges:
+        dur = ke - ks
+        keep_segments.append(KeepSegment(round(ks, 4), round(ke, 4), round(out_cursor, 4), round(out_cursor + dur, 4)))
+        out_cursor += dur
+
+    def _map_time(src_t: float) -> float:
+        for ks in keep_segments:
+            if src_t <= ks.src_start:
+                return ks.out_start
+            if ks.src_start <= src_t <= ks.src_end:
+                return ks.out_start + (src_t - ks.src_start)
+        return keep_segments[-1].out_end
+
+    remapped_words: list[dict[str, Any]] = []
+    for w in clip_words:
+        s_out = round(_map_time(w["start"]), 3)
+        e_out = round(min(keep_segments[-1].out_end, max(s_out, _map_time(w["end"]))), 3)
+        remapped_words.append({"word": w["word"], "start": s_out, "end": e_out})
+
+    return keep_segments, remapped_words
+
+
+def _ensure_mediapipe_model(models_dir: Path, kind: str = "landmarker") -> Path | None:
+    models_dir.mkdir(parents=True, exist_ok=True)
+    if kind == "landmarker":
+        target = models_dir / "face_landmarker.task"
+        url = FACE_LANDMARKER_URL
+    else:
+        target = models_dir / "blaze_face_short_range.tflite"
+        url = FACE_DETECTOR_URL
+
+    if target.exists() and target.stat().st_size > 10000:
+        return target
+
+    try:
+        with httpx.Client(timeout=20.0, follow_redirects=True) as client:
+            resp = client.get(url)
+            resp.raise_for_status()
+            with staged_file(models_dir, ".tmp") as tmp:
+                tmp.write_bytes(resp.content)
+                tmp.replace(target)
+        return target
+    except Exception as exc:
+        logger.warning("Could not download MediaPipe %s model (%s); falling back to OpenCV detector.", kind, exc)
+        return None
+
+
+def analyze_active_speaker_centers(
+    video_path: Path,
+    keep_segments: list[KeepSegment],
+    scene_cuts: list[float],
+    models_dir: Path,
+    *,
+    crop_mode: str = "auto_active_speaker",
+    crop_x_bias: float = 0.0,
+    smoothing_alpha: float = 0.14,
+    sample_fps: float = 3.0,
+    analysis_width: int = 480,
+) -> tuple[list[float], float]:
+    """
+    Sample frames across keep_segments and return normalized horizontal crop center cx(t) in [0, 1]
+    along with the sample time step dt_sec.
+    Uses MediaPipe FaceLandmarker (lip aperture + face box) with OpenCV Haar fallback.
+    """
+    total_out_dur = keep_segments[-1].out_end if keep_segments else 1.0
+    dt = 1.0 / max(1.0, sample_fps)
+    n_samples = max(2, int(np.ceil(total_out_dur / dt)) + 1)
+
+    if crop_mode == "center":
+        return [max(0.0, min(1.0, 0.5 + crop_x_bias * 0.35))] * n_samples, dt
+    if crop_mode == "left":
+        return [0.28] * n_samples, dt
+    if crop_mode == "right":
+        return [0.72] * n_samples, dt
+    if crop_mode == "custom":
+        return [max(0.0, min(1.0, 0.5 + crop_x_bias * 0.45))] * n_samples, dt
+
+    def _out_to_src(t_out: float) -> float:
+        for ks in keep_segments:
+            if ks.out_start <= t_out <= ks.out_end:
+                return ks.src_start + (t_out - ks.out_start)
+        return keep_segments[-1].src_end
+
+    landmarker = None
+    detector = None
+    haar = None
+
+    try:
+        import mediapipe as mp
+        from mediapipe.tasks import python as mp_tasks
+        from mediapipe.tasks.python import vision
+
+        lm_path = _ensure_mediapipe_model(models_dir, kind="landmarker")
+        if lm_path is not None:
+            opts = vision.FaceLandmarkerOptions(
+                base_options=mp_tasks.BaseOptions(model_asset_path=str(lm_path)),
+                running_mode=vision.RunningMode.IMAGE,
+                num_faces=4,
+                min_face_detection_confidence=0.45,
+                min_face_presence_confidence=0.45,
+                output_face_blendshapes=True,
+            )
+            landmarker = vision.FaceLandmarker.create_from_options(opts)
+        else:
+            det_path = _ensure_mediapipe_model(models_dir, kind="detector")
+            if det_path is not None:
+                opts = vision.FaceDetectorOptions(
+                    base_options=mp_tasks.BaseOptions(model_asset_path=str(det_path)),
+                    running_mode=vision.RunningMode.IMAGE,
+                    min_detection_confidence=0.45,
+                )
+                detector = vision.FaceDetector.create_from_options(opts)
+    except Exception as exc:
+        logger.warning("MediaPipe initialization fallback to OpenCV: %s", exc)
+
+    haar_xml = Path(cv2.__file__).parent / "data" / "haarcascade_frontalface_default.xml"
+    if haar_xml.exists():
+        haar = cv2.CascadeClassifier(str(haar_xml))
+
+    cap = cv2.VideoCapture(str(video_path))
+    raw_targets: list[tuple[float, float | None]] = []  # (src_t, detected_cx)
+    prev_lip_apertures: dict[int, float] = {}
+    prev_gray_small: np.ndarray | None = None
+
+    try:
+        for i in range(n_samples):
+            t_out = min(total_out_dur, i * dt)
+            src_t = _out_to_src(t_out)
+            cap.set(cv2.CAP_PROP_POS_MSEC, src_t * 1000.0)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                raw_targets.append((src_t, None))
+                continue
+
+            fh, fw = frame.shape[:2]
+            scale = min(1.0, float(analysis_width) / max(1, fw))
+            if scale < 1.0:
+                small = cv2.resize(frame, (int(fw * scale), max(2, int(fh * scale))), interpolation=cv2.INTER_AREA)
+            else:
+                small = frame
+
+            detected_cx: float | None = None
+            sh, sw = small.shape[:2]
+
+            if landmarker is not None:
+                import mediapipe as mp
+                rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+                mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                res = landmarker.detect(mp_img)
+                best_score = -1.0
+                new_apertures: dict[int, float] = {}
+                for f_idx, lms in enumerate(res.face_landmarks or []):
+                    xs = [p.x for p in lms]
+                    ys = [p.y for p in lms]
+                    if not xs or not ys:
+                        continue
+                    face_cx = float((min(xs) + max(xs)) * 0.5)
+                    face_h = max(0.05, float(max(ys) - min(ys)))
+                    face_area = float((max(xs) - min(xs)) * face_h)
+                    # Upper inner lip (13) and lower inner lip (14)
+                    lip_gap = abs(lms[13].y - lms[14].y) / face_h if len(lms) > 14 else 0.0
+                    # Match closest previous face slot by bucket index
+                    bucket = int(round(face_cx * 4))
+                    lip_delta = abs(lip_gap - prev_lip_apertures.get(bucket, lip_gap))
+                    new_apertures[bucket] = lip_gap
+
+                    jaw_open = 0.0
+                    if res.face_blendshapes and f_idx < len(res.face_blendshapes):
+                        for cat in res.face_blendshapes[f_idx]:
+                            if cat.category_name == "jawOpen":
+                                jaw_open = float(cat.score)
+                                break
+                    speaker_score = (lip_delta * 4.0) + (jaw_open * 1.5) + (lip_gap * 1.2) + (face_area * 0.6)
+                    if speaker_score > best_score:
+                        best_score = speaker_score
+                        detected_cx = face_cx
+                prev_lip_apertures = new_apertures
+
+            elif detector is not None:
+                import mediapipe as mp
+                rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+                mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                res = detector.detect(mp_img)
+                best_area = -1.0
+                for det in res.detections or []:
+                    bb = det.bounding_box
+                    cx = (bb.origin_x + bb.width * 0.5) / max(1, sw)
+                    area = (bb.width * bb.height) / max(1, sw * sh)
+                    if area > best_area:
+                        best_area = area
+                        detected_cx = float(cx)
+
+            if detected_cx is None and haar is not None:
+                gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+                if sw < analysis_width:
+                    gray = cv2.resize(gray, (analysis_width, max(2, sh * analysis_width // sw)))
+                sh, sw = gray.shape
+                faces = haar.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(20, 20))
+                best_score = -1.0
+                for (fx, fy, fbw, fbh) in faces:
+                    cx = (fx + fbw * 0.5) / max(1, sw)
+                    area = (fbw * fbh) / max(1, sw * sh)
+                    motion = 0.0
+                    if prev_gray_small is not None and prev_gray_small.shape == gray.shape:
+                        my0 = fy + int(fbh * 0.55)
+                        my1 = min(sh, fy + fbh)
+                        mx0 = fx + int(fbw * 0.2)
+                        mx1 = min(sw, fx + int(fbw * 0.8))
+                        if my1 > my0 and mx1 > mx0:
+                            diff = np.abs(
+                                gray[my0:my1, mx0:mx1].astype(np.int16)
+                                - prev_gray_small[my0:my1, mx0:mx1].astype(np.int16)
+                            )
+                            motion = float(np.mean(diff)) / 255.0
+                    score = motion * 3.0 + area
+                    if score > best_score:
+                        best_score = score
+                        detected_cx = float(cx)
+                prev_gray_small = gray
+
+            if detected_cx is not None:
+                detected_cx = max(0.0, min(1.0, detected_cx + crop_x_bias * 0.25))
+            raw_targets.append((src_t, detected_cx))
+    finally:
+        cap.release()
+        if landmarker is not None:
+            landmarker.close()
+        if detector is not None:
+            detector.close()
+        gc.collect()
+
+    # Smooth trajectory with hysteresis and hard-cut resets at PySceneDetect boundaries
+    default_cx = max(0.0, min(1.0, 0.5 + crop_x_bias * 0.35))
+    smoothed: list[float] = []
+    current_cx = next((cx for _, cx in raw_targets if cx is not None), default_cx)
+    prev_src_t = raw_targets[0][0] if raw_targets else 0.0
+
+    for src_t, target_cx in raw_targets:
+        crossed_cut = any(prev_src_t < cut <= src_t for cut in scene_cuts)
+        if target_cx is not None:
+            if crossed_cut:
+                current_cx = target_cx
+            else:
+                # Dead-zone suppresses micro-jitter on stationary speakers
+                if abs(target_cx - current_cx) > 0.025:
+                    current_cx = current_cx + smoothing_alpha * (target_cx - current_cx)
+        else:
+            # Gently drift toward neutral center if no face seen for a while
+            current_cx = current_cx + (smoothing_alpha * 0.25) * (default_cx - current_cx)
+
+        smoothed.append(round(max(0.0, min(1.0, current_cx)), 4))
+        prev_src_t = src_t
+
+    return smoothed, dt
+
+
+def _group_word_chunks(words: list[dict[str, Any]], max_words: int = 3) -> list[dict[str, Any]]:
+    chunks: list[dict[str, Any]] = []
+    buf: list[dict[str, Any]] = []
+    for w in words:
+        buf.append(w)
+        char_len = sum(len(item["word"]) for item in buf) + len(buf)
+        ends_sentence = str(w["word"]).endswith((".", "!", "?", ","))
+        if len(buf) >= max_words or char_len >= 20 or ends_sentence:
+            chunks.append(
+                {
+                    "start": buf[0]["start"],
+                    "end": buf[-1]["end"],
+                    "words": list(buf),
+                }
+            )
+            buf = []
+    if buf:
+        chunks.append({"start": buf[0]["start"], "end": buf[-1]["end"], "words": list(buf)})
+    return chunks
+
+
+Overlay = tuple[int, int, np.ndarray, np.ndarray]
+
+
+def _prepare_cached_overlay(rgba: Image.Image) -> Overlay:
+    """Convert PIL RGBA image into pre-multiplied BGR uint16 + inverse alpha for fast NEON compositing."""
+    box = rgba.getbbox() or (0, 0, 1, 1)
+    arr = np.array(rgba.crop(box), dtype=np.uint8)
+    bgr = arr[:, :, [2, 1, 0]].astype(np.uint16)
+    alpha = arr[:, :, 3:4].astype(np.uint16)
+    fg_premul = bgr * alpha
+    inv_alpha = 255 - alpha
+    return box[0], box[1], fg_premul, inv_alpha
+
+
+def _blend(canvas: np.ndarray, overlay: Overlay, y_offset: int = 0) -> None:
+    x, y, fg, inv = overlay
+    y += y_offset
+    h, w = fg.shape[:2]
+    roi = canvas[y:y+h, x:x+w]
+    roi[:] = (roi.astype(np.uint16) * inv + fg) // 255
+
+
+def _render_top_overlay_strip(
+    width: int,
+    disclosure_text: str | None,
+    brand_badge_text: str | None,
+    position: str = "top_left",
+) -> Overlay | None:
+    if not disclosure_text and not brand_badge_text:
+        return None
+    strip_h = 130
+    img = Image.new("RGBA", (width, strip_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    font = _load_font(28)
+
+    label_parts = [p for p in (brand_badge_text, disclosure_text) if p]
+    text = "  •  ".join(label_parts)
+    bbox = draw.textbbox((0, 0), text, font=font)
+    tw = bbox[2] - bbox[0]
+    th = bbox[3] - bbox[1]
+    pad_x, pad_y = 22, 12
+    pill_w = min(width - 80, tw + pad_x * 2)
+    pill_h = th + pad_y * 2
+
+    x0 = (width - pill_w) // 2 if position == "top_center" else 48
+    y0 = 44
+    draw.rounded_rectangle(
+        [x0, y0, x0 + pill_w, y0 + pill_h],
+        radius=18,
+        fill=(12, 16, 24, 175),
+        outline=(255, 255, 255, 65),
+        width=2,
+    )
+    draw.text((x0 + pad_x, y0 + pad_y - 2), text, font=font, fill=(248, 250, 252, 240))
+    return _prepare_cached_overlay(img)
+
+
+def _render_subtitle_strip(
+    width: int,
+    strip_h: int,
+    chunk_words: list[dict[str, Any]],
+    active_word_idx: int,
+    style: str,
+    font_size: int,
+    primary_color: str,
+    highlight_color: str,
+) -> Overlay:
+    img = Image.new("RGBA", (width, strip_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    base_font = _load_font(font_size)
+    pop_font = _load_font(int(font_size * 1.12)) if style == "bold_pop" else base_font
+
+    primary_rgba = _hex_to_rgba(primary_color, 255)
+    highlight_rgba = _hex_to_rgba(highlight_color, 255)
+
+    # Measure total line width
+    rendered_tokens: list[tuple[str, Any, tuple[int, int, int, int], bool]] = []
+    gap_px = 18
+    total_w = 0
+    max_h = 0
+    for idx, w in enumerate(chunk_words):
+        txt = str(w["word"]).upper() if style in ("karaoke_pill", "bold_pop") else str(w["word"])
+        is_active = idx == active_word_idx
+        fnt = pop_font if is_active else base_font
+        col = highlight_rgba if is_active else primary_rgba
+        bb = draw.textbbox((0, 0), txt, font=fnt, stroke_width=5)
+        tw = bb[2] - bb[0]
+        th = bb[3] - bb[1]
+        rendered_tokens.append((txt, fnt, col, is_active))
+        total_w += tw + (gap_px if idx > 0 else 0)
+        max_h = max(max_h, th)
+
+    if style == "minimal_bar":
+        bar_w = min(width - 96, total_w + 64)
+        bx0 = (width - bar_w) // 2
+        by0 = (strip_h - max_h) // 2 - 18
+        draw.rounded_rectangle(
+            [bx0, by0, bx0 + bar_w, by0 + max_h + 36],
+            radius=20,
+            fill=(10, 12, 18, 190),
+        )
+
+    cursor_x = max(48, (width - total_w) // 2)
+    base_y = (strip_h - max_h) // 2
+
+    for txt, fnt, col, is_active in rendered_tokens:
+        bb = draw.textbbox((0, 0), txt, font=fnt, stroke_width=5)
+        tw = bb[2] - bb[0]
+        th = bb[3] - bb[1]
+        y_pos = base_y - (4 if (is_active and style == "bold_pop") else 0)
+
+        if is_active and style == "karaoke_pill":
+            draw.rounded_rectangle(
+                [cursor_x - 12, y_pos - 6, cursor_x + tw + 12, y_pos + th + 12],
+                radius=14,
+                fill=(15, 23, 42, 220),
+                outline=highlight_rgba,
+                width=2,
+            )
+
+        draw.text(
+            (cursor_x, y_pos),
+            txt,
+            font=fnt,
+            fill=col,
+            stroke_width=5,
+            stroke_fill=(8, 10, 14, 245),
+        )
+        cursor_x += tw + gap_px
+
+    return _prepare_cached_overlay(img)
+
+
+class EditorService:
+    """Module 4: Hardware-accelerated vertical reframing, active speaker tracking, captions, and templates."""
+
+    def __init__(self, db: DatabaseManager, settings: Settings) -> None:
+        self.db = db
+        self.settings = settings
+        self.seed_default_templates()
+
+    @staticmethod
+    def guard_distribution_edit(session, clip_id: int) -> None:
+        active = session.scalar(select(DistributionJob.id).where(
+            DistributionJob.clip_id == clip_id, DistributionJob.status == "publishing",
+        ).limit(1))
+        if active is not None:
+            raise ValueError("Wait for the active distribution job before changing this clip.")
+
+    def seed_default_templates(self) -> None:
+        with self.db.session() as session:
+            existing = session.scalars(select(EditingTemplate.id).limit(1)).first()
+            if existing is not None:
+                return
+            for tpl in DEFAULT_TEMPLATES:
+                session.add(EditingTemplate(**tpl))
+
+    def list_templates(self) -> list[dict[str, Any]]:
+        with self.db.session() as session:
+            rows = session.scalars(select(EditingTemplate).order_by(EditingTemplate.is_default.desc(), EditingTemplate.id.asc())).all()
+            return [self.serialize_template(t) for t in rows]
+
+    @staticmethod
+    def serialize_template(t: EditingTemplate) -> dict[str, Any]:
+        return {
+            "id": t.id,
+            "name": t.name,
+            "description": t.description,
+            "aspect_ratio": t.aspect_ratio,
+            "target_width": t.target_width,
+            "target_height": t.target_height,
+            "framing_mode": t.framing_mode,
+            "smoothing_alpha": t.smoothing_alpha,
+            "remove_silence": t.remove_silence,
+            "min_silence_ms": t.min_silence_ms,
+            "silence_threshold_db": t.silence_threshold_db,
+            "silence_pad_ms": t.silence_pad_ms,
+            "subtitle_enabled": t.subtitle_enabled,
+            "subtitle_style": t.subtitle_style,
+            "subtitle_font_size": t.subtitle_font_size,
+            "subtitle_primary_color": t.subtitle_primary_color,
+            "subtitle_highlight_color": t.subtitle_highlight_color,
+            "subtitle_position_y_pct": t.subtitle_position_y_pct,
+            "max_words_per_line": t.max_words_per_line,
+            "show_disclosure_overlay": t.show_disclosure_overlay,
+            "disclosure_position": t.disclosure_position,
+            "brand_badge_text": t.brand_badge_text,
+            "loudnorm_enabled": t.loudnorm_enabled,
+            "is_default": t.is_default,
+            "created_at": t.created_at.isoformat(),
+        }
+
+    def create_template(self, data: dict[str, Any]) -> dict[str, Any]:
+        with self.db.session() as session:
+            if data.get("is_default"):
+                for other in session.scalars(select(EditingTemplate)).all():
+                    other.is_default = False
+            tpl = EditingTemplate(**{k: v for k, v in data.items() if hasattr(EditingTemplate, k)})
+            session.add(tpl)
+            session.flush()
+            session.refresh(tpl)
+            return self.serialize_template(tpl)
+
+    def update_template(self, template_id: int, updates: dict[str, Any]) -> dict[str, Any]:
+        with self.db.session() as session:
+            tpl = session.get(EditingTemplate, template_id)
+            if not tpl:
+                raise KeyError(f"Template {template_id} not found.")
+            if updates.get("is_default"):
+                for other in session.scalars(select(EditingTemplate)).all():
+                    other.is_default = False
+            for k, v in updates.items():
+                if v is not None and hasattr(tpl, k):
+                    setattr(tpl, k, v)
+            session.flush()
+            session.refresh(tpl)
+            return self.serialize_template(tpl)
+
+    def delete_template(self, template_id: int) -> None:
+        with self.db.session() as session:
+            tpl = session.get(EditingTemplate, template_id)
+            if not tpl:
+                raise KeyError(f"Template {template_id} not found.")
+            session.delete(tpl)
+
+    def create_clip_from_moment(
+        self,
+        *,
+        source_id: int,
+        moment_id: int | None = None,
+        campaign_id: int | None = None,
+        template_id: int | None = None,
+        title: str | None = None,
+        trim_start_sec: float | None = None,
+        trim_end_sec: float | None = None,
+    ) -> dict[str, Any]:
+        with self.db.session() as session:
+            src = session.get(SourceMedia, source_id)
+            if not src:
+                raise KeyError(f"Source {source_id} not found.")
+            moment = session.get(MomentCandidate, moment_id) if moment_id else None
+            if moment_id is not None and moment is None:
+                raise KeyError(f"Moment {moment_id} not found.")
+            if moment and moment.source_id != source_id:
+                raise ValueError("Moment does not belong to specified source.")
+
+            if template_id:
+                tpl = session.get(EditingTemplate, template_id)
+                if tpl is None:
+                    raise KeyError(f"Template {template_id} not found.")
+            else:
+                tpl = session.scalar(select(EditingTemplate).where(EditingTemplate.is_default.is_(True)))
+                if not tpl:
+                    tpl = session.scalar(select(EditingTemplate).order_by(EditingTemplate.id.asc()))
+
+            eff_campaign_id = campaign_id or (moment.campaign_id if moment else None)
+            campaign = session.get(Campaign, eff_campaign_id) if eff_campaign_id else None
+
+            if eff_campaign_id and campaign is None:
+                raise KeyError(f"Campaign {eff_campaign_id} not found.")
+            start_sec = float(trim_start_sec if trim_start_sec is not None else (moment.start_sec if moment else 0.0))
+            end_sec = float(
+                trim_end_sec
+                if trim_end_sec is not None
+                else (moment.end_sec if moment else min(src.duration_sec or 30.0, 45.0))
+            )
+            if start_sec < 0 or end_sec > src.duration_sec + 0.001:
+                raise ValueError("Trim must lie inside the source duration.")
+            if end_sec <= start_sec:
+                raise ValueError("trim_end_sec must be greater than trim_start_sec.")
+
+            hashtags = json.loads(campaign.required_hashtags_json or "[]") if campaign else []
+            clip_title = (title or (moment.suggested_title if moment else f"Clip from {src.title}"))[:255]
+            desc_base = moment.hook_line if moment else src.title
+            if hashtags:
+                desc_base = f"{desc_base}\n\n{' '.join(hashtags)}"
+
+            clip = Clip(
+                source_id=source_id,
+                campaign_id=eff_campaign_id,
+                moment_id=moment_id,
+                template_id=tpl.id if tpl else None,
+                title=clip_title,
+                description=desc_base,
+                hashtags_json=json.dumps(hashtags),
+                trim_start_sec=round(start_sec, 3),
+                trim_end_sec=round(end_sec, 3),
+                crop_mode=tpl.framing_mode if tpl else "auto_active_speaker",
+                remove_silence=tpl.remove_silence if tpl else True,
+                disclosure_text_override=(campaign.disclosure_text if (campaign and campaign.disclosure_required) else None),
+            )
+            if moment:
+                moment.status = "selected"
+            session.add(clip)
+            session.flush()
+            session.refresh(clip)
+            return self.serialize_clip(clip)
+
+    @staticmethod
+    def serialize_clip(c: Clip) -> dict[str, Any]:
+        return {
+            "id": c.id,
+            "source_id": c.source_id,
+            "campaign_id": c.campaign_id,
+            "moment_id": c.moment_id,
+            "template_id": c.template_id,
+            "title": c.title,
+            "description": c.description,
+            "hashtags": json.loads(c.hashtags_json or "[]"),
+            "trim_start_sec": c.trim_start_sec,
+            "trim_end_sec": c.trim_end_sec,
+            "crop_mode": c.crop_mode,
+            "crop_x_bias": c.crop_x_bias,
+            "remove_silence": c.remove_silence,
+            "disclosure_text_override": c.disclosure_text_override,
+            "captions_override": json.loads(c.captions_override_json) if c.captions_override_json else None,
+            "creator_minutes_spent": c.creator_minutes_spent,
+            "render_status": c.render_status,
+            "output_video_path": c.output_video_path,
+            "thumbnail_path": c.thumbnail_path,
+            "rendered_duration_sec": c.rendered_duration_sec,
+            "rendered_width": c.rendered_width,
+            "rendered_height": c.rendered_height,
+            "encoder_used": c.encoder_used,
+            "render_error": c.render_error,
+            "compliance_status": c.compliance_status,
+            "compliance_results": json.loads(c.compliance_results_json or "[]"),
+            "review_status": c.review_status,
+            "approved_by": c.approved_by,
+            "approved_at": c.approved_at.isoformat() if c.approved_at else None,
+            "review_notes": c.review_notes,
+            "expected_payout_snapshot_usd": c.expected_payout_snapshot_usd,
+            "created_at": c.created_at.isoformat(),
+            "updated_at": c.updated_at.isoformat(),
+        }
+
+    def render_clip(
+        self,
+        clip_id: int,
+        progress_cb: Callable[[float, str], None] | None = None,
+    ) -> dict[str, Any]:
+        with self.db.session(immediate=True) as session:
+            clip = session.get(Clip, clip_id)
+            if clip is None:
+                raise KeyError(f"Clip {clip_id} not found.")
+            self.guard_distribution_edit(session, clip_id)
+            if clip.render_status == "rendering":
+                raise ValueError("A render is already in progress for this clip.")
+            clip.render_status = "rendering"
+            clip.render_error = None
+            clip.review_status = "pending_review"
+            clip.approved_at = clip.approved_by = None
+        try:
+            with ExitStack() as resources:
+                return self._render(clip_id, progress_cb, resources)
+        except Exception as exc:
+            with self.db.session() as session:
+                clip = session.get(Clip, clip_id)
+                if clip:
+                    clip.render_status = "failed"
+                    clip.render_error = str(exc)[:800]
+            raise
+
+    def _render(self, clip_id, progress_cb, resources):
+        with self.db.session() as session:
+            clip = session.get(Clip, clip_id)
+            if not clip:
+                raise KeyError(f"Clip {clip_id} not found.")
+            src = session.get(SourceMedia, clip.source_id)
+            if not src:
+                raise KeyError(f"Source {clip.source_id} not found.")
+            campaign = session.get(Campaign, clip.campaign_id) if clip.campaign_id else None
+            tpl = session.get(EditingTemplate, clip.template_id) if clip.template_id else None
+            if not tpl:
+                tpl = session.scalar(select(EditingTemplate).where(EditingTemplate.is_default.is_(True)))
+            segments = session.scalars(
+                select(TranscriptSegment)
+                .where(TranscriptSegment.source_id == src.id, TranscriptSegment.end_sec >= clip.trim_start_sec, TranscriptSegment.start_sec <= clip.trim_end_sec)
+                .order_by(TranscriptSegment.segment_index.asc())
+            ).all()
+
+
+            video_path = verify_source_file(src)
+            wav_path = Path(src.audio_wav_path) if src.audio_wav_path else None
+            scene_cache = Path(src.scene_cache_path) if src.scene_cache_path else None
+            has_audio = src.has_audio
+            src_fps = float(src.fps or 30.0)
+            src_dur = float(src.duration_sec or 0.0)
+
+            trim_start = max(0.0, float(clip.trim_start_sec))
+            trim_end = min(src_dur, float(clip.trim_end_sec)) if src_dur > 0 else float(clip.trim_end_sec)
+            if trim_end <= trim_start:
+                trim_end = trim_start + 1.0
+
+            crop_mode = clip.crop_mode
+            crop_x_bias = float(clip.crop_x_bias or 0.0)
+            remove_silence = bool(clip.remove_silence)
+            captions_override = json.loads(clip.captions_override_json) if clip.captions_override_json else None
+
+            # Effective template settings
+            target_w = tpl.target_width if tpl else 1080
+            target_h = tpl.target_height if tpl else 1920
+            smoothing_alpha = tpl.smoothing_alpha if tpl else 0.14
+            min_silence_ms = tpl.min_silence_ms if tpl else 750
+            silence_thresh_db = tpl.silence_threshold_db if tpl else -38.0
+            silence_pad_ms = tpl.silence_pad_ms if tpl else 160
+            sub_enabled = tpl.subtitle_enabled if tpl else True
+            sub_style = tpl.subtitle_style if tpl else "karaoke_pill"
+            sub_font_size = tpl.subtitle_font_size if tpl else 58
+            sub_primary = tpl.subtitle_primary_color if tpl else "#FFFFFF"
+            sub_highlight = tpl.subtitle_highlight_color if tpl else "#FACC15"
+            sub_y_pct = tpl.subtitle_position_y_pct if tpl else 0.74
+            max_words_line = tpl.max_words_per_line if tpl else 3
+            show_disclosure = tpl.show_disclosure_overlay if tpl else True
+            disclosure_pos = tpl.disclosure_position if tpl else "top_left"
+            brand_badge = (tpl.brand_badge_text if (tpl and (not campaign or campaign.overlay_logo_allowed)) else None)
+            loudnorm_enabled = tpl.loudnorm_enabled if tpl else True
+
+            disclosure_text = clip.disclosure_text_override
+            if disclosure_text is None and campaign and campaign.disclosure_required:
+                disclosure_text = campaign.disclosure_text
+            if not show_disclosure and not (campaign and campaign.disclosure_required):
+                disclosure_text = None
+
+        caps = detect_hardware(self.settings.hardware_profile)
+        ffmpeg = caps.ffmpeg_path
+        if not ffmpeg:
+            raise RuntimeError("ffmpeg binary is required for rendering clips.")
+
+        if progress_cb:
+            progress_cb(10.0, "computing_silence_and_captions")
+
+        raw_words: list[dict[str, Any]] = []
+        for s in segments:
+            raw_words.extend(json.loads(s.words_json or "[]"))
+
+        keep_segments, remapped_words = compute_keep_segments(
+            raw_words,
+            wav_path,
+            trim_start,
+            trim_end,
+            remove_silence=remove_silence,
+            min_silence_ms=min_silence_ms,
+            silence_threshold_db=silence_thresh_db,
+            pad_ms=silence_pad_ms,
+        )
+        words_for_captions = captions_override if captions_override is not None else remapped_words
+        out_duration = keep_segments[-1].out_end
+
+        scene_cuts: list[float] = []
+        if scene_cache and scene_cache.exists():
+            try:
+                scene_cuts = [float(x) for x in json.loads(scene_cache.read_text(encoding="utf-8"))]
+            except Exception:
+                scene_cuts = []
+
+        if progress_cb:
+            progress_cb(25.0, "tracking_active_speaker_mediapipe")
+
+        cx_samples, cx_dt = analyze_active_speaker_centers(
+            video_path,
+            keep_segments,
+            scene_cuts,
+            self.settings.models_dir,
+            crop_mode=crop_mode,
+            crop_x_bias=crop_x_bias,
+            smoothing_alpha=smoothing_alpha,
+            sample_fps=caps.cv_sample_fps,
+            analysis_width=caps.cv_analysis_width,
+        )
+
+        if progress_cb:
+            progress_cb(45.0, "preparing_audio_and_overlays")
+
+        self.settings.renders_dir.mkdir(parents=True, exist_ok=True)
+        self.settings.thumbnails_dir.mkdir(parents=True, exist_ok=True)
+        out_mp4 = self.settings.renders_dir / f"clip_{clip_id}.mp4"
+        tmp_mp4 = resources.enter_context(staged_file(self.settings.renders_dir, ".mp4"))
+        tmp_audio = resources.enter_context(staged_file(self.settings.renders_dir, ".wav"))
+        thumb_path = self.settings.thumbnails_dir / f"clip_{clip_id}.jpg"
+
+        if has_audio:
+            inputs = "".join(f"[in{i}]" for i in range(len(keep_segments)))
+            audio_filters = [
+                f"[0:a:0]aresample=48000:async=1:first_pts=0,apad,asplit={len(keep_segments)}{inputs}"
+            ]
+            concat_inputs: list[str] = []
+            for idx, ks in enumerate(keep_segments):
+                audio_filters.append(
+                    f"[in{idx}]atrim=start={ks.src_start-trim_start:.4f}:end={ks.src_end-trim_start:.4f},asetpts=PTS-STARTPTS[a{idx}]"
+                )
+                concat_inputs.append(f"[a{idx}]")
+            if len(concat_inputs) > 1:
+                audio_filters.append(f"{''.join(concat_inputs)}concat=n={len(concat_inputs)}:v=0:a=1[ac]")
+                last_label = "[ac]"
+            else:
+                last_label = "[a0]"
+            if loudnorm_enabled and out_duration >= 2.5:
+                audio_filters.append(f"{last_label}loudnorm=I=-14:TP=-1.5:LRA=11[aout]")
+                last_label = "[aout]"
+            else:
+                audio_filters.append(f"{last_label}anull[aout]")
+                last_label = "[aout]"
+
+            audio_cmd = [
+                ffmpeg, "-v", "error", "-y", "-ss", f"{trim_start:.4f}",
+                "-t", f"{trim_end-trim_start:.4f}", "-i", str(video_path),
+                "-filter_complex", ";".join(audio_filters),
+                "-map", "[aout]",
+                "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le",
+                str(tmp_audio),
+            ]
+            aproc = subprocess.run(audio_cmd, capture_output=True, text=True, timeout=300)
+            if aproc.returncode != 0:
+                raise RuntimeError(f"FFmpeg audio trim/norm failed: {aproc.stderr[-600:]}")
+
+        # Probe source dimensions and determine decode height (downscale >1920p to save 8GB M1 RAM)
+        probe = probe_media(video_path, caps.ffprobe_path)
+        dec_h = min(probe.height, target_h) if probe.height > target_h else probe.height
+        if dec_h <= 0:
+            dec_h = 720
+        dec_w = int(round((probe.width * (dec_h / max(1, probe.height))) / 2.0)) * 2
+        if dec_w <= 0:
+            dec_w = 1280
+
+        out_fps = min(30.0, max(15.0, src_fps))
+        span_dur = trim_end - trim_start
+
+        # Prepare subtitle overlay cache
+        chunks = _group_word_chunks(words_for_captions, max_words=max_words_line) if sub_enabled else []
+        sub_strip_h = 260
+        sub_y0 = max(140, min(target_h - sub_strip_h - 80, int(target_h * sub_y_pct) - sub_strip_h // 2))
+        top_overlay = _render_top_overlay_strip(target_w, disclosure_text, brand_badge, disclosure_pos)
+        sub_cache = {}
+        caption_cursor = 0
+
+        def _get_subtitle_overlay(t_out: float) -> Overlay | None:
+            nonlocal caption_cursor
+            while caption_cursor < len(chunks) and t_out > chunks[caption_cursor]["end"] + 0.12:
+                caption_cursor += 1
+            if caption_cursor < len(chunks):
+                c_idx = caption_cursor
+                ch = chunks[c_idx]
+                if ch["start"] - 0.08 <= t_out <= ch["end"] + 0.12:
+                    w_idx = 0
+                    for wi, w in enumerate(ch["words"]):
+                        if t_out >= w["start"] - 0.04:
+                            w_idx = wi
+                    key = (c_idx, w_idx)
+                    if key not in sub_cache:
+                        sub_cache.clear()
+                        sub_cache[key] = _render_subtitle_strip(
+                            target_w,
+                            sub_strip_h,
+                            ch["words"],
+                            w_idx,
+                            sub_style,
+                            sub_font_size,
+                            sub_primary,
+                            sub_highlight,
+                        )
+                    return sub_cache[key]
+            return None
+
+        if progress_cb:
+            progress_cb(60.0, f"rendering_video_{caps.video_encoder}")
+
+        decode_cmd = [
+            ffmpeg,
+            "-ss", f"{trim_start:.4f}",
+            "-i", str(video_path),
+            "-t", f"{span_dur:.4f}",
+            "-vf", f"fps={out_fps:.3f},scale={dec_w}:{dec_h}",
+            "-f", "rawvideo",
+            "-pix_fmt", "bgr24",
+            "pipe:1",
+        ]
+
+        enc_args = build_ffmpeg_encoder_args(caps.video_encoder)
+        encode_cmd = [
+            ffmpeg, "-y",
+            "-f", "rawvideo",
+            "-pix_fmt", "bgr24",
+            "-s", f"{target_w}x{target_h}",
+            "-r", f"{out_fps:.3f}",
+            "-i", "pipe:0",
+        ]
+        if has_audio and tmp_audio.exists():
+            encode_cmd.extend(["-i", str(tmp_audio), "-c:a", "aac", "-b:a", "192k", "-shortest"])
+        else:
+            encode_cmd.append("-an")
+
+        encode_cmd.extend(enc_args)
+        encode_cmd.extend(["-movflags", "+faststart", str(tmp_mp4)])
+
+        def start_process(cmd, **pipes):
+            diagnostics = resources.enter_context(TemporaryFile())
+            proc = subprocess.Popen([cmd[0], "-v", "error", "-nostats", *cmd[1:]], stderr=diagnostics, **pipes)
+
+            def close_process():
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+                for stream in (proc.stdout, proc.stdin):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except BrokenPipeError:
+                            pass
+            resources.callback(close_process)
+            return proc, diagnostics
+
+        dec_proc, dec_log = start_process(decode_cmd, stdout=subprocess.PIPE)
+        enc_proc, enc_log = start_process(encode_cmd, stdin=subprocess.PIPE)
+
+        frame_bytes = dec_w * dec_h * 3
+        crop_h = dec_h
+        crop_w = min(dec_w, max(2, int(round((crop_h * target_w / target_h) / 2.0)) * 2))
+
+        keep_index = 0
+        src_frame_idx = 0
+        out_frame_idx = 0
+        total_expected_out_frames = max(1, int(round(out_duration * out_fps)))
+
+        try:
+            assert dec_proc.stdout is not None
+            assert enc_proc.stdin is not None
+            while True:
+                raw = dec_proc.stdout.read(frame_bytes)
+                if len(raw) < frame_bytes:
+                    break
+                src_t = trim_start + (src_frame_idx / out_fps)
+                src_frame_idx += 1
+
+                # Select the nearest source frame for each output-clock tick.
+                t_out = out_frame_idx / out_fps
+                while keep_index < len(keep_segments) and t_out >= keep_segments[keep_index].out_end:
+                    keep_index += 1
+                if keep_index == len(keep_segments):
+                    continue
+                segment = keep_segments[keep_index]
+                wanted = segment.src_start + t_out - segment.out_start
+                if src_t + 0.5 / out_fps < wanted:
+                    continue
+                sample_pos = min(len(cx_samples) - 1, max(0, int(round(t_out / cx_dt))))
+                cx = cx_samples[sample_pos]
+
+                frame = np.frombuffer(raw, dtype=np.uint8).reshape((dec_h, dec_w, 3))
+                x_center = int(round(cx * dec_w))
+                x0 = max(0, min(dec_w - crop_w, x_center - crop_w // 2))
+                cropped = frame[:, x0 : x0 + crop_w]
+
+                if cropped.shape[1] != target_w or cropped.shape[0] != target_h:
+                    # Handle portrait or narrower-than-9:16 sources cleanly by scaling & padding if needed
+                    if dec_w / max(1, dec_h) < (target_w / target_h) * 0.95:
+                        scale_fit = min(target_w / cropped.shape[1], target_h / cropped.shape[0])
+                        nw = max(2, int(cropped.shape[1] * scale_fit))
+                        nh = max(2, int(cropped.shape[0] * scale_fit))
+                        resized = cv2.resize(cropped, (nw, nh), interpolation=cv2.INTER_LINEAR)
+                        canvas = np.zeros((target_h, target_w, 3), dtype=np.uint8)
+                        px = (target_w - nw) // 2
+                        py = (target_h - nh) // 2
+                        canvas[py : py + nh, px : px + nw] = resized
+                    else:
+                        canvas = cv2.resize(cropped, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+                else:
+                    canvas = cropped.copy()
+
+                if top_overlay is not None:
+                    _blend(canvas, top_overlay)
+                sub_ov = _get_subtitle_overlay(t_out)
+                if sub_ov is not None:
+                    _blend(canvas, sub_ov, sub_y0)
+
+                enc_proc.stdin.write(memoryview(canvas).cast("B"))
+                out_frame_idx += 1
+                if progress_cb and out_frame_idx % max(1, total_expected_out_frames // 6) == 0:
+                    pct = min(92.0, 60.0 + 30.0 * (out_frame_idx / total_expected_out_frames))
+                    progress_cb(pct, "encoding_frames")
+
+            enc_proc.stdin.close()
+            dec_proc.wait(timeout=30)
+            enc_proc.wait(timeout=120)
+        except BrokenPipeError as exc:
+            enc_log.seek(0)
+            raise RuntimeError(f"Encoder stopped ({caps.video_encoder}): {enc_log.read()[-600:].decode(errors='replace')}") from exc
+
+        for proc, log in ((dec_proc, dec_log), (enc_proc, enc_log)):
+            if proc.returncode:
+                log.seek(0)
+                raise RuntimeError(f"FFmpeg failed: {log.read()[-600:].decode(errors='replace')}")
+        if not out_frame_idx or abs(out_frame_idx - total_expected_out_frames) > 2:
+            raise ValueError("Incomplete video decode. Check source integrity and the trim range.")
+        out_probe = probe_media(tmp_mp4, caps.ffprobe_path)
+        tmp_mp4.replace(out_mp4)
+
+        # Generate thumbnail cleanly
+        thumb_t = min(max(0.1, out_probe.duration_sec * 0.2), max(0.1, out_probe.duration_sec - 0.1))
+        subprocess.run(
+            [
+                ffmpeg, "-y",
+                "-ss", f"{thumb_t:.2f}",
+                "-i", str(out_mp4),
+                "-frames:v", "1",
+                "-vf", "scale=360:-2",
+                str(thumb_path),
+            ],
+            capture_output=True,
+            timeout=20,
+        )
+
+        with self.db.session() as session:
+            clip = session.get(Clip, clip_id)
+            if not clip:
+                raise KeyError(f"Clip {clip_id} disappeared during render.")
+            clip.render_status = "rendered"
+            clip.output_video_path = str(out_mp4)
+            clip.thumbnail_path = str(thumb_path) if thumb_path.exists() else None
+            clip.rendered_duration_sec = round(out_probe.duration_sec, 3)
+            clip.rendered_width = out_probe.width
+            clip.rendered_height = out_probe.height
+            clip.encoder_used = caps.video_encoder
+            clip.render_error = None
+            # Store remapped words in captions_override_json on first render so Review UI can inspect/edit exact sync
+            if clip.captions_override_json is None:
+                clip.captions_override_json = json.dumps(remapped_words, ensure_ascii=False)
+            # Re-render invalidates prior approval so human review re-verifies compliance!
+            if clip.review_status == "approved":
+                clip.review_status = "pending_review"
+                clip.approved_by = None
+                clip.approved_at = None
+
+        if progress_cb:
+            progress_cb(100.0, "render_complete")
+
+        return {
+            "clip_id": clip_id,
+            "output_video_path": str(out_mp4),
+            "duration_sec": round(out_probe.duration_sec, 3),
+            "width": out_probe.width,
+            "height": out_probe.height,
+            "encoder_used": caps.video_encoder,
+            "frames_rendered": out_frame_idx,
+        }

@@ -1,0 +1,302 @@
+from __future__ import annotations
+
+import gc
+import json
+import logging
+from pathlib import Path
+import re
+import wave
+import numpy as np
+from typing import Any, Callable
+
+from sqlalchemy import delete
+
+from clipflow.config import Settings
+from clipflow.core.hardware import detect_hardware
+from clipflow.db.database import DatabaseManager
+from clipflow.db.models import SourceMedia, TranscriptSegment
+from clipflow.services.ingestion import extract_audio_wav, staged_file, verify_source_file
+
+logger = logging.getLogger("clipflow.transcription")
+
+
+def _safe_model_tag(model_name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", model_name)
+
+
+def _normalize_segments(raw_result: dict[str, Any]) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    for idx, seg in enumerate(raw_result.get("segments") or []):
+        start = float(seg.get("start", 0.0))
+        end = float(seg.get("end", start))
+        text = str(seg.get("text", "")).strip()
+        words_raw = seg.get("words") or []
+        words: list[dict[str, Any]] = []
+        for w in words_raw:
+            w_text = str(w.get("word", "")).strip()
+            if not w_text:
+                continue
+            words.append(
+                {
+                    "word": w_text,
+                    "start": round(float(w.get("start", start)), 3),
+                    "end": round(float(w.get("end", end)), 3),
+                    "probability": round(float(w.get("probability", 1.0)), 3),
+                }
+            )
+        # Synthesize evenly spaced word timestamps only if model returned segment-only output
+        if not words and text:
+            tokens = text.split()
+            span = max(0.1, end - start)
+            step = span / max(1, len(tokens))
+            for i, tok in enumerate(tokens):
+                words.append(
+                    {
+                        "word": tok,
+                        "start": round(start + i * step, 3),
+                        "end": round(start + (i + 1) * step, 3),
+                        "probability": None,
+                        "timing_source": "interpolated",
+                    }
+                )
+        normalized.append(
+            {
+                "segment_index": idx,
+                "start_sec": round(start, 3),
+                "end_sec": round(end, 3),
+                "text": text,
+                "words": words,
+            }
+        )
+    return normalized
+
+
+class TranscriptionService:
+    """Local transcription via MLX Whisper (Apple Silicon) or faster-whisper (Windows/NVIDIA/CPU) with disk caching."""
+
+    def __init__(self, db: DatabaseManager, settings: Settings) -> None:
+        self.db = db
+        self.settings = settings
+
+    def _run_mlx_whisper(self, wav_path: Path, model_name: str) -> dict[str, Any]:
+        import mlx_whisper
+
+        logger.info("Transcribing %s using mlx-whisper (%s)", wav_path.name, model_name)
+        try:
+            result = mlx_whisper.transcribe(
+                str(wav_path),
+                path_or_hf_repo=model_name,
+                word_timestamps=True,
+                verbose=False,
+            )
+            return {
+                "language": result.get("language", "en"),
+                "segments": _normalize_segments(result),
+            }
+        finally:
+            gc.collect()
+            try:
+                import mlx.core as mx
+                if hasattr(mx, "clear_cache"):
+                    mx.clear_cache()
+            except Exception:
+                pass
+
+    def _run_faster_whisper(self, wav_path: Path, model_name: str, device: str) -> dict[str, Any]:
+        from faster_whisper import WhisperModel
+
+        compute_type = "float16" if device == "cuda" else "int8"
+        logger.info("Transcribing %s using faster-whisper (%s on %s)", wav_path.name, model_name, device)
+        model = WhisperModel(model_name, device=device, compute_type=compute_type)
+        try:
+            segments_iter, info = model.transcribe(str(wav_path), word_timestamps=True)
+            raw_segments = []
+            for seg in segments_iter:
+                raw_segments.append(
+                    {
+                        "start": seg.start,
+                        "end": seg.end,
+                        "text": seg.text,
+                        "words": [
+                            {
+                                "word": w.word,
+                                "start": w.start,
+                                "end": w.end,
+                                "probability": w.probability,
+                            }
+                            for w in (seg.words or [])
+                        ],
+                    }
+                )
+            return {
+                "language": getattr(info, "language", "en"),
+                "segments": _normalize_segments({"segments": raw_segments}),
+            }
+        finally:
+            del model
+            gc.collect()
+
+    def _infer(self, path: Path, model: str, backend: str) -> dict[str, Any]:
+        if backend == "mlx_whisper":
+            return self._run_mlx_whisper(path, model)
+        if backend in {"faster_whisper_cuda", "faster_whisper_cpu"}:
+            return self._run_faster_whisper(path, model, "cuda" if backend.endswith("cuda") else "cpu")
+        raise RuntimeError("Install mlx-whisper on Apple Silicon or faster-whisper on CPU/NVIDIA, then retry transcription.")
+
+    def _transcribe_wav(self, path: Path, model: str, backend: str) -> dict[str, Any]:
+        # The extractor always supplies mono signed 16-bit PCM. Bound the model's
+        # feature window and choose a quiet boundary near the end of each chunk.
+        segments = []
+        language = None
+        with wave.open(str(path), "rb") as audio:
+            rate = audio.getframerate()
+            total = audio.getnframes()
+            limit = rate * 120
+            if total <= limit:
+                return self._infer(path, model, backend)
+            start = 0
+            while start < total:
+                audio.setpos(start)
+                samples = np.frombuffer(audio.readframes(min(limit, total - start)), dtype="<i2")
+                if not len(samples):
+                    raise ValueError("Audio cache is truncated. Clear the audio cache and retry.")
+                if start + len(samples) < total:
+                    block = rate // 20
+                    search = 5 * rate
+                    tail = samples[-search:].reshape(-1, block).astype(np.float32)
+                    quietest = int(np.argmin(np.mean(tail * tail, axis=1)))
+                    samples = samples[:len(samples) - search + quietest * block + block // 2]
+                # Preserve source time across digitally silent gaps without model calls.
+                active = np.flatnonzero(samples)
+                if active.size:
+                    first = max(0, int(active[0]) - rate // 4)
+                    last = min(len(samples), int(active[-1]) + 1 + rate // 4)
+                    offset = (start + first) / rate
+                    duration = (last - first) / rate
+                    with staged_file(path.parent, ".wav") as chunk:
+                        with wave.open(str(chunk), "wb") as part:
+                            part.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+                            part.writeframes(samples[first:last].tobytes())
+                        result = self._infer(chunk, model, backend)
+                    for segment in result["segments"]:
+                        for item, start_key, end_key in [
+                            (segment, "start_sec", "end_sec"),
+                            *((w, "start", "end") for w in segment["words"]),
+                        ]:
+                            lo = min(duration, max(0.0, item[start_key]))
+                            hi = min(duration, max(lo, item[end_key]))
+                            item[start_key], item[end_key] = round(offset + lo, 3), round(offset + hi, 3)
+                        segment["segment_index"] = len(segments)
+                        segments.append(segment)
+                    language = language or result.get("language")
+                start += len(samples)
+        return {"language": language or "none", "segments": segments}
+
+    def transcribe_source(
+        self,
+        source_id: int,
+        *,
+        force: bool = False,
+        progress_cb: Callable[[float, str], None] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            return self._transcribe_source(source_id, force, progress_cb)
+        except Exception:
+            with self.db.session() as session:
+                src = session.get(SourceMedia, source_id)
+                if src:
+                    src.transcription_status = "failed"
+            raise
+
+    def _transcribe_source(self, source_id, force, progress_cb):
+        with self.db.session() as session:
+            src = session.get(SourceMedia, source_id)
+            if not src:
+                raise KeyError(f"Source {source_id} not found.")
+            sha256 = src.file_sha256
+            managed_path = verify_source_file(src)
+            has_audio = src.has_audio
+            existing_wav = Path(src.audio_wav_path) if src.audio_wav_path else None
+
+        if not has_audio:
+            with self.db.session() as session:
+                src = session.get(SourceMedia, source_id)
+                if src:
+                    src.transcription_status = "completed"
+                    src.language = "none"
+            return {"source_id": source_id, "segments": 0, "cached": False, "has_audio": False}
+
+        if progress_cb:
+            progress_cb(10.0, "extracting_audio_wav")
+
+        wav_path = existing_wav or (self.settings.audio_cache_dir / f"{sha256}.wav")
+
+        caps = detect_hardware(self.settings.hardware_profile)
+        model_used = (
+            self.settings.whisper_model
+            if caps.whisper_backend == "mlx_whisper"
+            else self.settings.fallback_whisper_model
+        )
+        cache_path = self.settings.transcript_cache_dir / f"{sha256}_v2_{_safe_model_tag(model_used)}.json"
+
+        cached_payload: dict[str, Any] | None = None
+        if not force and cache_path.exists():
+            try:
+                cached_payload = json.loads(cache_path.read_text(encoding="utf-8"))
+                logger.info("Loaded cached transcript for source #%d from %s", source_id, cache_path.name)
+            except Exception:
+                cached_payload = None
+
+        extract_audio_wav(managed_path, wav_path)
+        cache_hit = cached_payload is not None
+        if cached_payload is None:
+            if progress_cb:
+                progress_cb(30.0, f"transcribing_{caps.whisper_backend}")
+
+            cached_payload = self._transcribe_wav(wav_path, model_used, caps.whisper_backend)
+
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            with staged_file(cache_path.parent, ".json") as stage:
+                stage.write_text(json.dumps(cached_payload, ensure_ascii=False), encoding="utf-8")
+                stage.replace(cache_path)
+
+        if progress_cb:
+            progress_cb(85.0, "saving_transcript_segments")
+
+        segments = cached_payload.get("segments", [])
+        language = str(cached_payload.get("language") or "en")
+
+        with self.db.session() as session:
+            src = session.get(SourceMedia, source_id)
+            if not src:
+                raise KeyError(f"Source {source_id} not found.")
+            src.audio_wav_path = str(wav_path)
+            src.transcript_cache_path = str(cache_path)
+            src.whisper_model_used = model_used
+            src.language = language
+            src.transcription_status = "completed"
+
+            session.execute(delete(TranscriptSegment).where(TranscriptSegment.source_id == source_id))
+            for seg in segments:
+                session.add(
+                    TranscriptSegment(
+                        source_id=source_id,
+                        segment_index=int(seg["segment_index"]),
+                        start_sec=float(seg["start_sec"]),
+                        end_sec=float(seg["end_sec"]),
+                        text=str(seg["text"]),
+                        words_json=json.dumps(seg.get("words") or [], ensure_ascii=False),
+                    )
+                )
+
+        if progress_cb:
+            progress_cb(100.0, "transcript_ready")
+
+        return {
+            "source_id": source_id,
+            "segments": len(segments),
+            "language": language,
+            "whisper_model_used": model_used,
+            "cache_path": str(cache_path),
+            "cached": cache_hit,
+        }

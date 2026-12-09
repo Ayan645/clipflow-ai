@@ -1,0 +1,154 @@
+async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    headers: {
+      ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
+      ...(init?.headers || {}),
+    },
+    ...init,
+  });
+  if (res.status === 204) {
+    return undefined as T;
+  }
+  const text = await res.text();
+  let data: any = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = text;
+  }
+  if (!res.ok) {
+    const detail = typeof data === "object" && data?.detail ? data.detail : res.statusText;
+    throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+  }
+  return data as T;
+}
+
+export const api = {
+  // Campaigns
+  listCampaigns: (includeInactive = true) =>
+    apiFetch<any[]>(`/api/campaigns?include_inactive=${includeInactive}`),
+  createCampaign: (body: any) =>
+    apiFetch<any>("/api/campaigns", { method: "POST", body: JSON.stringify(body) }),
+  updateCampaign: (id: number, body: any) =>
+    apiFetch<any>(`/api/campaigns/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  deleteCampaign: (id: number) =>
+    apiFetch<void>(`/api/campaigns/${id}`, { method: "DELETE" }),
+  importCampaignUrl: (url: string, overrides?: any) =>
+    apiFetch<any>("/api/campaigns/import-url", {
+      method: "POST",
+      body: JSON.stringify({ url, overrides }),
+    }),
+  syncCampaignFeed: (body: { feed_url?: string; items?: any[] }) =>
+    apiFetch<any>("/api/campaigns/sync-feed", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  // Sources & Moments
+  listSources: () => apiFetch<any[]>("/api/sources"),
+  getTranscript: (sourceId: number) => apiFetch<any>(`/api/sources/${sourceId}/transcript`),
+  ingestLocalSource: (body: any) =>
+    apiFetch<any>("/api/sources/ingest-local", { method: "POST", body: JSON.stringify(body) }),
+  ingestUrlSource: (body: any) =>
+    apiFetch<any>("/api/sources/ingest-url", { method: "POST", body: JSON.stringify(body) }),
+  uploadSource: (formData: FormData) =>
+    apiFetch<any>("/api/sources/upload", { method: "POST", body: formData }),
+  updateSourcePermissions: (sourceId: number, body: any) =>
+    apiFetch<any>(`/api/sources/${sourceId}/permissions`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  transcribeSource: (sourceId: number, force = false) =>
+    apiFetch<any>(`/api/sources/${sourceId}/transcribe`, {
+      method: "POST",
+      body: JSON.stringify({ force, async_job: true }),
+    }),
+  detectMoments: (sourceId: number, body: any) =>
+    apiFetch<any>(`/api/sources/${sourceId}/detect-moments`, {
+      method: "POST",
+      body: JSON.stringify({ ...body, async_job: true }),
+    }),
+  listMoments: (sourceId?: number, campaignId?: number) => {
+    const q = new URLSearchParams();
+    if (sourceId) q.set("source_id", String(sourceId));
+    if (campaignId) q.set("campaign_id", String(campaignId));
+    return apiFetch<any[]>(`/api/moments?${q.toString()}`);
+  },
+
+  // Templates & Clips
+  listTemplates: () => apiFetch<any[]>("/api/templates"),
+  createTemplate: (body: any) =>
+    apiFetch<any>("/api/templates", { method: "POST", body: JSON.stringify(body) }),
+  listClips: () => apiFetch<any[]>("/api/clips"),
+  getClip: (clipId: number) => apiFetch<any>(`/api/clips/${clipId}`),
+  createClip: (body: any) =>
+    apiFetch<any>("/api/clips", { method: "POST", body: JSON.stringify(body) }),
+  updateClip: (clipId: number, body: any) =>
+    apiFetch<any>(`/api/clips/${clipId}`, { method: "PATCH", body: JSON.stringify(body) }),
+  renderClip: (clipId: number) =>
+    apiFetch<any>(`/api/clips/${clipId}/render?async_job=true`, { method: "POST" }),
+  validateClip: (clipId: number) =>
+    apiFetch<any>(`/api/clips/${clipId}/validate`, { method: "POST" }),
+  approveClip: (clipId: number, body: { approved_by: string; review_notes: string }) =>
+    apiFetch<any>(`/api/clips/${clipId}/approve`, { method: "POST", body: JSON.stringify(body) }),
+  rejectClip: (clipId: number, review_notes: string) =>
+    apiFetch<any>(`/api/clips/${clipId}/reject`, {
+      method: "POST",
+      body: JSON.stringify({ review_notes }),
+    }),
+  exportClipBundle: (clipId: number) =>
+    apiFetch<any>(`/api/clips/${clipId}/export`, { method: "POST" }),
+
+  // Distribution & Submissions
+  listDistributionJobs: () => apiFetch<any[]>("/api/distribution/jobs"),
+  createDistributionJob: (body: any) =>
+    apiFetch<any>("/api/distribution/jobs", { method: "POST", body: JSON.stringify(body) }),
+  executeDistributionJob: (id: number, public_video_url?: string) =>
+    apiFetch<any>(
+      `/api/distribution/jobs/${id}/execute${public_video_url ? `?public_video_url=${encodeURIComponent(public_video_url)}` : ""}`,
+      { method: "POST" }
+    ),
+  recordPublishedUrl: (id: number, published_url: string) =>
+    apiFetch<any>(`/api/distribution/jobs/${id}/record-url`, {
+      method: "POST",
+      body: JSON.stringify({ published_url }),
+    }),
+  listSubmissions: () => apiFetch<any[]>("/api/distribution/submissions"),
+  createSubmission: (body: any) =>
+    apiFetch<any>("/api/distribution/submissions", { method: "POST", body: JSON.stringify(body) }),
+  updateSubmission: (id: number, body: any) =>
+    apiFetch<any>(`/api/distribution/submissions/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+
+  // Analytics
+  getAnalyticsSummary: () => apiFetch<any>("/api/analytics/summary"),
+  recordPerformance: (body: any) =>
+    apiFetch<any>("/api/analytics/performance", { method: "POST", body: JSON.stringify(body) }),
+  updateEarnings: (clipId: number, body: any) =>
+    apiFetch<any>(`/api/analytics/earnings/${clipId}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  syncYoutubeStats: (clipId: number) =>
+    apiFetch<any>(`/api/analytics/clips/${clipId}/sync-youtube`, { method: "POST" }),
+
+  // System & Jobs
+  getSystemStatus: () => apiFetch<any>("/api/system/status"),
+  updateRuntimeSettings: (body: any) =>
+    apiFetch<any>("/api/system/settings", { method: "PUT", body: JSON.stringify(body) }),
+  setSecret: (key: string, value: string) =>
+    apiFetch<any>(`/api/system/secrets/${key}`, { method: "PUT", body: JSON.stringify({ value }) }),
+  deleteSecret: (key: string) =>
+    apiFetch<void>(`/api/system/secrets/${key}`, { method: "DELETE" }),
+  cleanupCache: (opts: { clear_audio: boolean; clear_scenes: boolean; clear_exports: boolean }) =>
+    apiFetch<any>(
+      `/api/system/cache/cleanup?clear_audio=${opts.clear_audio}&clear_scenes=${opts.clear_scenes}&clear_exports=${opts.clear_exports}`,
+      { method: "POST" }
+    ),
+  getLogs: () => apiFetch<{ entries: any[] }>("/api/system/logs"),
+  listJobs: () => apiFetch<any[]>("/api/jobs"),
+  retryJob: (id: number) => apiFetch<any>(`/api/jobs/${id}/retry`, { method: "POST" }),
+  cancelJob: (id: number) => apiFetch<any>(`/api/jobs/${id}/cancel`, { method: "POST" }),
+};

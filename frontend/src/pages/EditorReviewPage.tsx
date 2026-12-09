@@ -1,0 +1,594 @@
+import React, { useEffect, useRef, useState } from "react";
+import { api } from "../api/client";
+import { Campaign, ClipItem, EditingTemplate, SourceMedia, WordToken } from "../types";
+
+interface EditorReviewPageProps {
+  clips: ClipItem[];
+  sources: SourceMedia[];
+  campaigns: Campaign[];
+  templates: EditingTemplate[];
+  selectedClipId: number | null;
+  onSelectClip: (id: number | null) => void;
+  onRefresh: () => Promise<void>;
+}
+
+export function EditorReviewPage({
+  clips,
+  sources,
+  campaigns,
+  templates,
+  selectedClipId,
+  onSelectClip,
+  onRefresh,
+}: EditorReviewPageProps) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [detail, setDetail] = useState<ClipItem | null>(null);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  const [info, setInfo] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  // Quick new clip creation form
+  const [newSourceId, setNewSourceId] = useState<string>(sources[0]?.id?.toString() || "");
+  const [newCampaignId, setNewCampaignId] = useState<string>("");
+  const [newTemplateId, setNewTemplateId] = useState<string>(templates[0]?.id?.toString() || "");
+  const [newStart, setNewStart] = useState("0");
+  const [newEnd, setNewEnd] = useState("25");
+  const [newTitle, setNewTitle] = useState("");
+
+  // Edit form state for selected clip
+  const [title, setTitle] = useState("");
+  const [description, setDescription] = useState("");
+  const [hashtagsText, setHashtagsText] = useState("");
+  const [trimStart, setTrimStart] = useState("0");
+  const [trimEnd, setTrimEnd] = useState("30");
+  const [cropMode, setCropMode] = useState("auto_active_speaker");
+  const [cropBias, setCropBias] = useState("0");
+  const [removeSilence, setRemoveSilence] = useState(true);
+  const [disclosureText, setDisclosureText] = useState("");
+  const [templateId, setTemplateId] = useState("");
+  const [campaignId, setCampaignId] = useState("");
+  const [creatorMinutes, setCreatorMinutes] = useState("10");
+  const [words, setWords] = useState<WordToken[]>([]);
+  const [reviewNotes, setReviewNotes] = useState("");
+  const [approvedBy, setApprovedBy] = useState("creator");
+  const [exportRes, setExportRes] = useState<any>(null);
+
+  useEffect(() => {
+    if (!selectedClipId && clips[0]) {
+      onSelectClip(clips[0].id);
+    }
+  }, [clips, selectedClipId, onSelectClip]);
+
+  const selectedVersion = clips.find(c => c.id === selectedClipId)?.updated_at;
+  useEffect(() => {
+    let current = true;
+    setExportRes(null);
+    if (!selectedClipId) {
+      setDetail(null);
+      return;
+    }
+    api
+      .getClip(selectedClipId)
+      .then((c: ClipItem) => {
+        if (!current) return;
+        setDetail(c);
+        setTitle(c.title);
+        setDescription(c.description);
+        setHashtagsText((c.hashtags || []).join(", "));
+        setTrimStart(String(c.trim_start_sec));
+        setTrimEnd(String(c.trim_end_sec));
+        setCropMode(c.crop_mode);
+        setCropBias(String(c.crop_x_bias));
+        setRemoveSilence(c.remove_silence);
+        setDisclosureText(c.disclosure_text_override || "");
+        setTemplateId(c.template_id ? String(c.template_id) : "");
+        setCampaignId(c.campaign_id ? String(c.campaign_id) : "");
+        setCreatorMinutes(String(c.creator_minutes_spent || 10));
+        setWords(c.captions_override || []);
+        setReviewNotes(c.review_notes || "");
+      })
+      .catch((err) => setError(err.message));
+    return () => { current = false; };
+  }, [selectedClipId, selectedVersion]);
+
+  async function handleQuickCreate(e: React.FormEvent) {
+    e.preventDefault();
+    if (!newSourceId) return;
+    setError(null);
+    setBusy(true);
+    try {
+      const created = await api.createClip({
+        source_id: Number(newSourceId),
+        campaign_id: newCampaignId ? Number(newCampaignId) : null,
+        template_id: newTemplateId ? Number(newTemplateId) : null,
+        title: newTitle.trim() || null,
+        trim_start_sec: Number(newStart),
+        trim_end_sec: Number(newEnd),
+        auto_render: true,
+      });
+      await onRefresh();
+      onSelectClip(created.id);
+      setInfo(`Created Clip #${created.id} and queued hardware-accelerated render.`);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSaveEdits(andRerender = false) {
+    if (!detail) return;
+    setError(null);
+    setInfo(null);
+    setBusy(true);
+    try {
+      await api.updateClip(detail.id, {
+        title,
+        description,
+        hashtags: hashtagsText
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+        campaign_id: campaignId ? Number(campaignId) : null,
+        template_id: templateId ? Number(templateId) : null,
+        trim_start_sec: Number(trimStart),
+        trim_end_sec: Number(trimEnd),
+        crop_mode: cropMode,
+        crop_x_bias: Number(cropBias),
+        remove_silence: removeSilence,
+        disclosure_text_override: disclosureText.trim() || null,
+        captions_override: words.length > 0 ? words : null,
+        creator_minutes_spent: Number(creatorMinutes),
+        review_notes: reviewNotes,
+      });
+      if (andRerender) {
+        const r = await api.renderClip(detail.id);
+        setInfo(`Saved edits & queued re-render (Job #${r.job_id}).`);
+      } else {
+        setInfo("Saved clip edits.");
+      }
+      await onRefresh();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleValidate() {
+    if (!detail) return;
+    setError(null);
+    try {
+      const v = await api.validateClip(detail.id);
+      setInfo(v.passed ? "All campaign compliance checks passed!" : "Compliance issues detected — review errors below.");
+      await onRefresh();
+    } catch (err: any) {
+      setError(err.message);
+    }
+  }
+
+  async function handleApprove() {
+    if (!detail) return;
+    setError(null);
+    setBusy(true);
+    try {
+      await api.approveClip(detail.id, { approved_by: approvedBy, review_notes: reviewNotes });
+      setInfo(`Clip #${detail.id} explicitly approved for distribution.`);
+      await onRefresh();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleReject() {
+    if (!detail) return;
+    setError(null);
+    try {
+      await api.rejectClip(detail.id, reviewNotes);
+      setInfo(`Clip #${detail.id} marked rejected.`);
+      await onRefresh();
+    } catch (err: any) {
+      setError(err.message);
+    }
+  }
+
+  async function handleExport() {
+    if (!detail) return;
+    setError(null);
+    try {
+      const res = await api.exportClipBundle(detail.id);
+      setExportRes(res);
+      setInfo("Exported SRT, VTT, metadata JSON, and ZIP publish bundle.");
+    } catch (err: any) {
+      setError(err.message);
+    }
+  }
+
+  function updateWordText(idx: number, newText: string) {
+    setWords((prev) => prev.map((w, i) => (i === idx ? { ...w, word: newText } : w)));
+  }
+
+  return (
+    <div>
+      <div className="page-header">
+        <div>
+          <h2>Modules 4 &amp; 5: Automated Editor &amp; Human Review</h2>
+          <p>
+            1080×1920 vertical rendering with active-speaker tracking, animated captions, rule validation, and
+            explicit human approval gate.
+          </p>
+        </div>
+      </div>
+
+      {error && <div className="alert alert-error">{error}</div>}
+      {info && <div className="alert alert-info">{info}</div>}
+
+      <div className="studio-split">
+        <div>
+          <form className="card" onSubmit={handleQuickCreate}>
+            <div className="card-title">Create Manual Clip</div>
+            <div className="field">
+              <label>Source</label>
+              <select value={newSourceId} onChange={(e) => setNewSourceId(e.target.value)}>
+                <option value="">Select source...</option>
+                {sources.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    #{s.id} {s.title} ({s.duration_sec.toFixed(1)}s)
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label>Campaign</label>
+              <select value={newCampaignId} onChange={(e) => setNewCampaignId(e.target.value)}>
+                <option value="">Standalone</option>
+                {campaigns.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.title}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label>Editing Template</label>
+              <select value={newTemplateId} onChange={(e) => setNewTemplateId(e.target.value)}>
+                {templates.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label>Title</label>
+              <input value={newTitle} onChange={(e) => setNewTitle(e.target.value)} placeholder="Hook clip title" />
+            </div>
+            <div className="row-flex">
+              <div className="field" style={{ flex: 1 }}>
+                <label>Start (s)</label>
+                <input type="number" step="0.5" value={newStart} onChange={(e) => setNewStart(e.target.value)} />
+              </div>
+              <div className="field" style={{ flex: 1 }}>
+                <label>End (s)</label>
+                <input type="number" step="0.5" value={newEnd} onChange={(e) => setNewEnd(e.target.value)} />
+              </div>
+            </div>
+            <button className="btn btn-primary" disabled={busy || !newSourceId} style={{ width: "100%" }}>
+              Create &amp; Render Vertical Clip
+            </button>
+          </form>
+
+          <div className="card">
+            <div className="card-title">Clips ({clips.length})</div>
+            {clips.length === 0 ? (
+              <p style={{ color: "var(--muted)", margin: 0 }}>No clips yet.</p>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {clips.map((c) => (
+                  <button
+                    key={c.id}
+                    onClick={() => onSelectClip(c.id)}
+                    style={{
+                      textAlign: "left",
+                      padding: 10,
+                      borderRadius: 8,
+                      border:
+                        c.id === selectedClipId
+                          ? "1px solid var(--accent)"
+                          : "1px solid var(--border)",
+                      background: c.id === selectedClipId ? "rgba(56,189,248,0.1)" : "#0d131f",
+                      color: "var(--text)",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ fontWeight: 600 }}>
+                      #{c.id} {c.title}
+                    </div>
+                    <div className="row-flex" style={{ marginTop: 5 }}>
+                      <span
+                        className={`badge ${
+                          c.render_status === "rendered"
+                            ? "badge-green"
+                            : c.render_status === "failed"
+                            ? "badge-red"
+                            : "badge-blue"
+                        }`}
+                      >
+                        {c.render_status}
+                      </span>
+                      <span
+                        className={`badge ${
+                          c.review_status === "approved"
+                            ? "badge-green"
+                            : c.review_status === "rejected"
+                            ? "badge-red"
+                            : "badge-amber"
+                        }`}
+                      >
+                        {c.review_status}
+                      </span>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div>
+          {!detail ? (
+            <div className="card">
+              <p style={{ color: "var(--muted)", margin: 0 }}>
+                Select a clip on the left or create one from an AI Moment candidate to preview, adjust, validate,
+                and approve.
+              </p>
+            </div>
+          ) : (
+            <>
+              <div className="card">
+                <div className="card-title">
+                  <span>
+                    Clip #{detail.id}: {detail.title}
+                  </span>
+                  <div className="row-flex">
+                    <span className="badge">{detail.encoder_used || "unrendered"}</span>
+                    {detail.rendered_width && (
+                      <span className="badge badge-blue">
+                        {detail.rendered_width}×{detail.rendered_height} • {detail.rendered_duration_sec}s
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {detail.render_error && <div className="alert alert-error">{detail.render_error}</div>}
+
+                <div className="grid-2" style={{ alignItems: "start" }}>
+                  <div>
+                    {detail.render_status === "rendered" ? (
+                      <div className="video-vertical-frame">
+                        <video
+                          ref={videoRef}
+                          key={`${detail.id}-${detail.updated_at}`}
+                          controls
+                          src={`/api/clips/${detail.id}/video?t=${encodeURIComponent(detail.updated_at)}`}
+                          onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+                        />
+                      </div>
+                    ) : (
+                      <div
+                        className="video-vertical-frame"
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          color: "var(--muted)",
+                          padding: 16,
+                          textAlign: "center",
+                        }}
+                      >
+                        Render status: {detail.render_status}. Click "Save &amp; Re-render" to build 1080×1920 MP4.
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <div className="field">
+                      <label>Clip Title</label>
+                      <input value={title} onChange={(e) => setTitle(e.target.value)} />
+                    </div>
+                    <div className="field">
+                      <label>Description</label>
+                      <textarea rows={3} value={description} onChange={(e) => setDescription(e.target.value)} />
+                    </div>
+                    <div className="field">
+                      <label>Hashtags (comma separated)</label>
+                      <input value={hashtagsText} onChange={(e) => setHashtagsText(e.target.value)} />
+                    </div>
+                    <div className="form-grid">
+                      <div className="field">
+                        <label>Trim Start (s)</label>
+                        <input type="number" step="0.1" value={trimStart} onChange={(e) => setTrimStart(e.target.value)} />
+                      </div>
+                      <div className="field">
+                        <label>Trim End (s)</label>
+                        <input type="number" step="0.1" value={trimEnd} onChange={(e) => setTrimEnd(e.target.value)} />
+                      </div>
+                      <div className="field">
+                        <label>Crop Tracking Mode</label>
+                        <select value={cropMode} onChange={(e) => setCropMode(e.target.value)}>
+                          <option value="auto_active_speaker">Auto Active Speaker (MediaPipe)</option>
+                          <option value="center">Center</option>
+                          <option value="left">Left Speaker</option>
+                          <option value="right">Right Speaker</option>
+                          <option value="custom">Custom X-Bias</option>
+                        </select>
+                      </div>
+                      <div className="field">
+                        <label>Crop X-Bias (-1.0 to +1.0)</label>
+                        <input type="number" step="0.05" min="-1" max="1" value={cropBias} onChange={(e) => setCropBias(e.target.value)} />
+                      </div>
+                      <div className="field">
+                        <label>Template</label>
+                        <select value={templateId} onChange={(e) => setTemplateId(e.target.value)}>
+                          {templates.map((t) => (
+                            <option key={t.id} value={t.id}>
+                              {t.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="field">
+                        <label>Campaign</label>
+                        <select value={campaignId} onChange={(e) => setCampaignId(e.target.value)}>
+                          <option value="">Standalone</option>
+                          {campaigns.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.title}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="field">
+                        <label>Disclosure Overlay Text</label>
+                        <input value={disclosureText} onChange={(e) => setDisclosureText(e.target.value)} placeholder="Paid Partnership • #ad" />
+                      </div>
+                      <div className="field">
+                        <label>Creator Minutes Spent</label>
+                        <input type="number" step="1" value={creatorMinutes} onChange={(e) => setCreatorMinutes(e.target.value)} />
+                      </div>
+                    </div>
+
+                    <label className="row-flex" style={{ marginBottom: 10 }}>
+                      <input type="checkbox" checked={removeSilence} onChange={(e) => setRemoveSilence(e.target.checked)} />
+                      Conservative silence removal
+                    </label>
+
+                    <div className="row-flex">
+                      <button className="btn" disabled={busy} onClick={() => handleSaveEdits(false)}>
+                        Save Metadata
+                      </button>
+                      <button className="btn btn-primary" disabled={busy} onClick={() => handleSaveEdits(true)}>
+                        Save &amp; Re-render MP4
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="card">
+                <div className="card-title">
+                  <span>Interactive Word Captions (Click timestamp to seek, edit words before re-render)</span>
+                </div>
+                {words.length === 0 ? (
+                  <p style={{ color: "var(--muted)", margin: 0 }}>
+                    No word-level captions loaded yet. Render the clip to populate synced word timings.
+                  </p>
+                ) : (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, maxHeight: 200, overflowY: "auto" }}>
+                    {words.map((w, idx) => {
+                      const isActive = currentTime >= w.start && currentTime <= w.end;
+                      return (
+                        <div
+                          key={idx}
+                          className={`word-chip ${isActive ? "active" : ""}`}
+                          onClick={() => {
+                            if (videoRef.current) {
+                              videoRef.current.currentTime = w.start;
+                              videoRef.current.play().catch(() => {});
+                            }
+                          }}
+                        >
+                          <span className="mono" style={{ fontSize: 10, color: "var(--muted)", marginRight: 4 }}>
+                            {w.start.toFixed(1)}s
+                          </span>
+                          <input
+                            value={w.word}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) => updateWordText(idx, e.target.value)}
+                            style={{
+                              width: Math.max(36, w.word.length * 8 + 10),
+                              background: "transparent",
+                              border: "none",
+                              color: "inherit",
+                              fontSize: 12,
+                              padding: 0,
+                            }}
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="card">
+                <div className="card-title">
+                  <span>Module 5: Compliance Gate, Approval &amp; Export</span>
+                  <button className="btn btn-sm" onClick={handleValidate}>
+                    Run Rule Validator
+                  </button>
+                </div>
+
+                {detail.compliance_results.length > 0 && (
+                  <div style={{ marginBottom: 12 }}>
+                    {detail.compliance_results.map((chk, idx) => (
+                      <div key={idx} className="row-flex" style={{ marginBottom: 5 }}>
+                        <span
+                          className={`badge ${
+                            chk.severity === "pass"
+                              ? "badge-green"
+                              : chk.severity === "warning"
+                              ? "badge-amber"
+                              : "badge-red"
+                          }`}
+                        >
+                          {chk.severity}
+                        </span>
+                        <span style={{ fontSize: 13 }}>{chk.message}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="form-grid">
+                  <div className="field">
+                    <label>Reviewer Name</label>
+                    <input value={approvedBy} onChange={(e) => setApprovedBy(e.target.value)} />
+                  </div>
+                  <div className="field">
+                    <label>Review Notes</label>
+                    <input value={reviewNotes} onChange={(e) => setReviewNotes(e.target.value)} placeholder="Verified captions & disclosure" />
+                  </div>
+                </div>
+
+                <div className="row-flex">
+                  <button className="btn btn-success" disabled={busy} onClick={handleApprove}>
+                    Explicitly Approve Clip
+                  </button>
+                  <button className="btn btn-danger" disabled={busy} onClick={handleReject}>
+                    Reject Clip
+                  </button>
+                  <button className="btn" onClick={handleExport}>
+                    Export Captions &amp; Publish ZIP
+                  </button>
+                  {exportRes && (
+                    <a
+                      className="btn btn-sm"
+                      href={`/api/clips/${detail.id}/export/clip_${detail.id}_bundle.zip`}
+                      download
+                    >
+                      Download ZIP Bundle
+                    </a>
+                  )}
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

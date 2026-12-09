@@ -1,0 +1,168 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import FileResponse
+
+from clipflow.api.deps import get_ctx
+from clipflow.api.schemas import (
+    ClipApproveRequest,
+    ClipCreateRequest,
+    ClipRejectRequest,
+    ClipUpdateRequest,
+)
+from clipflow.container import AppContainer
+from clipflow.db.models import Clip
+
+router = APIRouter(prefix="/api/clips", tags=["clips"])
+
+
+@router.get("")
+def list_clips(
+    review_status: str | None = None,
+    campaign_id: int | None = None,
+    ctx: AppContainer = Depends(get_ctx),
+):
+    return ctx.review.list_clips(review_status=review_status, campaign_id=campaign_id)
+
+
+@router.post("", status_code=201)
+def create_clip(req: ClipCreateRequest, ctx: AppContainer = Depends(get_ctx)):
+    try:
+        clip = ctx.editor.create_clip_from_moment(
+            source_id=req.source_id,
+            moment_id=req.moment_id,
+            campaign_id=req.campaign_id,
+            template_id=req.template_id,
+            title=req.title,
+            trim_start_sec=req.trim_start_sec,
+            trim_end_sec=req.trim_end_sec,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    if req.auto_render:
+        job = ctx.queue.enqueue(
+            "render_clip",
+            target_type="clip",
+            target_id=clip["id"],
+            payload={"clip_id": clip["id"]},
+        )
+        clip["render_job_id"] = job.id
+    return clip
+
+
+@router.get("/{clip_id}")
+def get_clip(clip_id: int, ctx: AppContainer = Depends(get_ctx)):
+    try:
+        return ctx.review.get_clip_detail(clip_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.patch("/{clip_id}")
+def update_clip(clip_id: int, req: ClipUpdateRequest, ctx: AppContainer = Depends(get_ctx)):
+    try:
+        return ctx.review.update_clip(clip_id, req.model_dump(exclude_unset=True))
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/{clip_id}/render")
+def render_clip(clip_id: int, async_job: bool = True, ctx: AppContainer = Depends(get_ctx)):
+    try:
+        ctx.review.get_clip_detail(clip_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+    if async_job:
+        job = ctx.queue.enqueue(
+            "render_clip",
+            target_type="clip",
+            target_id=clip_id,
+            payload={"clip_id": clip_id},
+            deduplicate=True,
+        )
+        return {"queued": True, "job_id": job.id}
+    try:
+        with ctx.processing_slots:
+            return ctx.editor.render_clip(clip_id)
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/{clip_id}/validate")
+def validate_clip(clip_id: int, ctx: AppContainer = Depends(get_ctx)):
+    try:
+        return ctx.review.validate_compliance(clip_id, user_country=ctx.settings.user_country)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post("/{clip_id}/approve")
+def approve_clip(clip_id: int, req: ClipApproveRequest, ctx: AppContainer = Depends(get_ctx)):
+    try:
+        return ctx.review.approve_clip(
+            clip_id,
+            approved_by=req.approved_by,
+            review_notes=req.review_notes,
+            user_country=ctx.settings.user_country,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/{clip_id}/reject")
+def reject_clip(clip_id: int, req: ClipRejectRequest, ctx: AppContainer = Depends(get_ctx)):
+    try:
+        return ctx.review.reject_clip(clip_id, review_notes=req.review_notes)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post("/{clip_id}/export")
+def export_clip_bundle(clip_id: int, ctx: AppContainer = Depends(get_ctx)):
+    try:
+        return ctx.review.export_metadata_bundle(clip_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.get("/{clip_id}/export/{filename}")
+def download_clip_export(clip_id: int, filename: str, ctx: AppContainer = Depends(get_ctx)):
+    export_dir = (ctx.settings.exports_dir / f"clip_{clip_id}").resolve()
+    target = (export_dir / filename).resolve()
+    if export_dir not in target.parents or not target.exists():
+        raise HTTPException(status_code=404, detail="Export file not found")
+    return FileResponse(path=str(target), filename=target.name)
+
+
+@router.get("/{clip_id}/video")
+def stream_clip_video(clip_id: int, ctx: AppContainer = Depends(get_ctx)):
+    with ctx.db.session() as session:
+        clip = session.get(Clip, clip_id)
+        if not clip or not clip.output_video_path:
+            raise HTTPException(status_code=404, detail="Rendered clip video not found")
+        path = Path(clip.output_video_path)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Rendered video file missing on disk")
+    return FileResponse(path=str(path), media_type="video/mp4")
+
+
+@router.get("/{clip_id}/thumbnail")
+def get_clip_thumbnail(clip_id: int, ctx: AppContainer = Depends(get_ctx)):
+    with ctx.db.session() as session:
+        clip = session.get(Clip, clip_id)
+        if not clip or not clip.thumbnail_path:
+            raise HTTPException(status_code=404, detail="Thumbnail not found")
+        path = Path(clip.thumbnail_path)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Thumbnail file missing on disk")
+    return FileResponse(path=str(path), media_type="image/jpeg")

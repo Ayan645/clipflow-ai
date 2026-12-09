@@ -1,0 +1,541 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from html.parser import HTMLParser
+import json
+import logging
+import re
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+from sqlalchemy import select
+
+from clipflow.db.database import DatabaseManager
+from clipflow.db.models import Campaign
+
+logger = logging.getLogger("clipflow.campaigns")
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _ensure_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _parse_json_list(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return [str(x).strip() for x in parsed if str(x).strip()]
+    except Exception:
+        pass
+    return []
+
+
+class _MetaHTMLParser(HTMLParser):
+    """Minimal standard-library HTML parser for public campaign metadata extraction."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.in_title = False
+        self.in_jsonld = False
+        self.in_script_or_style = False
+        self.title = ""
+        self.meta: dict[str, str] = {}
+        self.jsonld_blocks: list[str] = []
+        self.text_chunks: list[str] = []
+        self._current_jsonld: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if t == "title":
+            self.in_title = True
+        elif t == "meta":
+            key = (attr_map.get("property") or attr_map.get("name") or "").lower()
+            content = attr_map.get("content", "").strip()
+            if key and content:
+                self.meta[key] = content
+        elif t == "script":
+            self.in_script_or_style = True
+            if attr_map.get("type", "").lower() == "application/ld+json":
+                self.in_jsonld = True
+                self._current_jsonld = []
+        elif t == "style":
+            self.in_script_or_style = True
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "title":
+            self.in_title = False
+        elif t == "script":
+            if self.in_jsonld:
+                self.jsonld_blocks.append("".join(self._current_jsonld))
+            self.in_jsonld = False
+            self.in_script_or_style = False
+        elif t == "style":
+            self.in_script_or_style = False
+
+    def handle_data(self, data: str) -> None:
+        if self.in_title:
+            self.title += data
+        if self.in_jsonld:
+            self._current_jsonld.append(data)
+        elif not self.in_script_or_style:
+            stripped = data.strip()
+            if stripped:
+                self.text_chunks.append(stripped)
+
+
+def evaluate_campaign_metrics(campaign: Campaign, user_country: str = "US") -> dict[str, Any]:
+    """Evaluate compliance eligibility, lifecycle flags, and estimated revenue/hour."""
+    now = _utcnow()
+    country = (user_country or "US").upper().strip()
+
+    allowed = [c.upper() for c in _parse_json_list(campaign.allowed_countries_json)]
+    restricted = [c.upper() for c in _parse_json_list(campaign.restricted_countries_json)]
+
+    flags: list[str] = []
+    expires_at = _ensure_utc(campaign.expires_at)
+    is_expired = bool(expires_at and expires_at <= now) or campaign.status == "expired"
+    is_depleted = campaign.remaining_budget_usd <= 0.0 or campaign.status == "depleted"
+    is_paused = campaign.status == "paused"
+
+    geo_restricted = False
+    if country in restricted:
+        geo_restricted = True
+    elif allowed and ("GLOBAL" not in allowed and "*" not in allowed and country not in allowed):
+        geo_restricted = True
+
+    if is_expired:
+        flags.append("expired")
+    if is_depleted:
+        flags.append("depleted")
+    if is_paused:
+        flags.append("paused")
+    if geo_restricted:
+        flags.append("geo_restricted")
+
+    effective_status = campaign.status
+    if is_expired:
+        effective_status = "expired"
+    elif is_depleted:
+        effective_status = "depleted"
+
+    starts_at = _ensure_utc(campaign.starts_at)
+    if starts_at and starts_at > now:
+        flags.append("not_started")
+    if campaign.status not in {"active", "expired", "paused", "depleted"}:
+        flags.append("inactive")
+    eligible = not flags
+
+    avg_views = max(0, int(campaign.estimated_avg_views_per_clip))
+    min_views = max(0, int(campaign.min_views_for_payout))
+    if avg_views < min_views:
+        flags.append("below_min_views_assumption")
+
+    if not eligible or campaign.cpm_usd <= 0 or avg_views < min_views:
+        expected_gross = 0.0
+    else:
+        expected_gross = (avg_views / 1000.0) * float(campaign.cpm_usd)
+        if campaign.max_payout_per_clip_usd is not None:
+            expected_gross = min(expected_gross, float(campaign.max_payout_per_clip_usd))
+        if campaign.payout_cap_usd is not None:
+            expected_gross = min(expected_gross, float(campaign.payout_cap_usd))
+        expected_gross = min(expected_gross, max(0.0, float(campaign.remaining_budget_usd)))
+
+    fee_multiplier = max(0.0, 1.0 - (float(campaign.platform_fee_pct) / 100.0))
+    expected_net_per_clip = round(expected_gross * fee_multiplier, 4)
+    hours_per_clip = max(1.0, float(campaign.estimated_minutes_per_clip)) / 60.0
+    est_revenue_per_hour = round(expected_net_per_clip / hours_per_clip, 2) if eligible else 0.0
+
+    return {
+        "effective_status": effective_status,
+        "eligible_for_user": eligible,
+        "geo_restricted": geo_restricted,
+        "is_expired": is_expired,
+        "is_depleted": is_depleted,
+        "flags": flags,
+        "expected_net_per_clip_usd": round(expected_net_per_clip, 2),
+        "est_revenue_per_hour_usd": est_revenue_per_hour,
+    }
+
+
+def serialize_campaign(campaign: Campaign, user_country: str = "US") -> dict[str, Any]:
+    metrics = evaluate_campaign_metrics(campaign, user_country=user_country)
+    return {
+        "id": campaign.id,
+        "external_id": campaign.external_id,
+        "title": campaign.title,
+        "brand_name": campaign.brand_name,
+        "source_type": campaign.source_type,
+        "campaign_url": campaign.campaign_url,
+        "platform": campaign.platform,
+        "cpm_usd": campaign.cpm_usd,
+        "total_budget_usd": campaign.total_budget_usd,
+        "remaining_budget_usd": campaign.remaining_budget_usd,
+        "payout_cap_usd": campaign.payout_cap_usd,
+        "max_payout_per_clip_usd": campaign.max_payout_per_clip_usd,
+        "min_views_for_payout": campaign.min_views_for_payout,
+        "platform_fee_pct": campaign.platform_fee_pct,
+        "eligibility_requirements": campaign.eligibility_requirements,
+        "allowed_countries": _parse_json_list(campaign.allowed_countries_json),
+        "restricted_countries": _parse_json_list(campaign.restricted_countries_json),
+        "min_clip_duration_sec": campaign.min_clip_duration_sec,
+        "max_clip_duration_sec": campaign.max_clip_duration_sec,
+        "aspect_ratio": campaign.aspect_ratio,
+        "disclosure_required": campaign.disclosure_required,
+        "disclosure_text": campaign.disclosure_text,
+        "required_hashtags": _parse_json_list(campaign.required_hashtags_json),
+        "required_mentions": _parse_json_list(campaign.required_mentions_json),
+        "watermark_allowed": campaign.watermark_allowed,
+        "overlay_logo_allowed": campaign.overlay_logo_allowed,
+        "music_policy": campaign.music_policy,
+        "forbidden_words": _parse_json_list(campaign.forbidden_words_json),
+        "footage_rules": campaign.footage_rules,
+        "editing_rules": campaign.editing_rules,
+        "estimated_avg_views_per_clip": campaign.estimated_avg_views_per_clip,
+        "estimated_minutes_per_clip": campaign.estimated_minutes_per_clip,
+        "starts_at": campaign.starts_at.isoformat() if campaign.starts_at else None,
+        "expires_at": campaign.expires_at.isoformat() if campaign.expires_at else None,
+        "status": campaign.status,
+        "created_at": campaign.created_at.isoformat(),
+        "updated_at": campaign.updated_at.isoformat(),
+        **metrics,
+    }
+
+
+def extract_campaign_fields_from_html(url: str, html: str) -> dict[str, Any]:
+    """Extract honest public metadata hints from a campaign web page."""
+    parser = _MetaHTMLParser()
+    parser.feed(html)
+    body_text = " ".join(parser.text_chunks)[:12000]
+
+    title = (
+        parser.meta.get("og:title")
+        or parser.meta.get("twitter:title")
+        or parser.title.strip()
+        or urlparse(url).netloc
+    )[:250]
+    description = (
+        parser.meta.get("og:description")
+        or parser.meta.get("description")
+        or body_text[:400]
+    ).strip()
+    brand_name = (parser.meta.get("og:site_name") or urlparse(url).netloc).strip()[:120]
+
+    combined_text = f"{title} {description} {body_text}"
+
+    # Heuristic regex extraction from public text (always user-editable after import)
+    cpm_match = re.search(r"\$\s*(\d+(?:\.\d{1,2})?)\s*(?:/|per\s*)?(?:1k|1,000|cpm)", combined_text, re.IGNORECASE)
+    budget_match = re.search(r"(?:budget|pool|prize)\s*[:\-]?\s*\$\s*([\d,]+(?:\.\d{1,2})?)", combined_text, re.IGNORECASE)
+    min_views_match = re.search(r"(?:min(?:imum)?\s*views?)\s*[:\-]?\s*([\d,]+)", combined_text, re.IGNORECASE)
+    hashtags = sorted(set(re.findall(r"(#[A-Za-z0-9_]{2,40})", combined_text)))[:10]
+
+    cpm_usd = float(cpm_match.group(1)) if cpm_match else 0.0
+    total_budget = float(budget_match.group(1).replace(",", "")) if budget_match else 0.0
+    min_views = int(min_views_match.group(1).replace(",", "")) if min_views_match else 1000
+
+    lower_text = combined_text.lower()
+    if "tiktok" in lower_text and "youtube" not in lower_text and "instagram" not in lower_text:
+        platform = "tiktok"
+    elif "youtube" in lower_text or "shorts" in lower_text:
+        platform = "youtube_shorts"
+    elif "instagram" in lower_text or "reels" in lower_text:
+        platform = "instagram_reels"
+    else:
+        platform = "multi"
+
+    return {
+        "title": title,
+        "brand_name": brand_name,
+        "source_type": "url_import",
+        "campaign_url": url,
+        "platform": platform,
+        "cpm_usd": cpm_usd,
+        "total_budget_usd": total_budget,
+        "remaining_budget_usd": total_budget,
+        "min_views_for_payout": min_views,
+        "required_hashtags": hashtags,
+        "eligibility_requirements": description[:1000],
+        "raw_metadata_json": json.dumps(
+            {
+                "meta": parser.meta,
+                "jsonld_count": len(parser.jsonld_blocks),
+                "imported_at": _utcnow().isoformat(),
+            }
+        ),
+    }
+
+
+class CampaignService:
+    """Module 1: Campaign Intelligence discovery, rule modeling, and ranking."""
+
+    def __init__(self, db: DatabaseManager, authenticated_feed_url: str = "") -> None:
+        self.authenticated_feed_url = authenticated_feed_url
+        self.db = db
+
+    def list_campaigns(
+        self,
+        user_country: str = "US",
+        include_inactive: bool = True,
+    ) -> list[dict[str, Any]]:
+        with self.db.session() as session:
+            rows = session.scalars(select(Campaign)).all()
+            serialized = [serialize_campaign(row, user_country=user_country) for row in rows]
+
+        if not include_inactive:
+            serialized = [c for c in serialized if c["eligible_for_user"]]
+
+        serialized.sort(
+            key=lambda c: (
+                1 if c["eligible_for_user"] else 0,
+                c["est_revenue_per_hour_usd"],
+                c["remaining_budget_usd"],
+            ),
+            reverse=True,
+        )
+        return serialized
+
+    def get_campaign(self, campaign_id: int, user_country: str = "US") -> dict[str, Any] | None:
+        with self.db.session() as session:
+            row = session.get(Campaign, campaign_id)
+            if not row:
+                return None
+            return serialize_campaign(row, user_country=user_country)
+
+    def create_campaign(self, data: dict[str, Any], user_country: str = "US") -> dict[str, Any]:
+        with self.db.session() as session:
+            campaign = Campaign(
+                external_id=data.get("external_id"),
+                title=data["title"].strip(),
+                brand_name=data.get("brand_name", "").strip(),
+                source_type=data.get("source_type", "manual"),
+                campaign_url=data.get("campaign_url"),
+                platform=data.get("platform", "multi"),
+                cpm_usd=float(data.get("cpm_usd", 0.0)),
+                total_budget_usd=float(data.get("total_budget_usd", 0.0)),
+                remaining_budget_usd=float(
+                    data["remaining_budget_usd"] if data.get("remaining_budget_usd") is not None else data.get("total_budget_usd", 0.0)
+                ),
+                payout_cap_usd=data.get("payout_cap_usd"),
+                max_payout_per_clip_usd=data.get("max_payout_per_clip_usd"),
+                min_views_for_payout=int(data.get("min_views_for_payout", 1000)),
+                platform_fee_pct=float(data.get("platform_fee_pct", 0.0)),
+                eligibility_requirements=data.get("eligibility_requirements", ""),
+                allowed_countries_json=json.dumps(data.get("allowed_countries", ["GLOBAL"])),
+                restricted_countries_json=json.dumps(data.get("restricted_countries", [])),
+                min_clip_duration_sec=int(data.get("min_clip_duration_sec", 20)),
+                max_clip_duration_sec=int(data.get("max_clip_duration_sec", 60)),
+                aspect_ratio=data.get("aspect_ratio", "9:16"),
+                disclosure_required=bool(data.get("disclosure_required", True)),
+                disclosure_text=data.get("disclosure_text", "Paid Partnership • #ad"),
+                required_hashtags_json=json.dumps(data.get("required_hashtags", [])),
+                required_mentions_json=json.dumps(data.get("required_mentions", [])),
+                watermark_allowed=bool(data.get("watermark_allowed", False)),
+                overlay_logo_allowed=bool(data.get("overlay_logo_allowed", True)),
+                music_policy=data.get("music_policy", "original_only"),
+                forbidden_words_json=json.dumps(data.get("forbidden_words", [])),
+                footage_rules=data.get("footage_rules", ""),
+                editing_rules=data.get("editing_rules", ""),
+                raw_metadata_json=data.get("raw_metadata_json", "{}"),
+                estimated_avg_views_per_clip=int(data.get("estimated_avg_views_per_clip", 5000)),
+                estimated_minutes_per_clip=float(data.get("estimated_minutes_per_clip", 15.0)),
+                starts_at=data.get("starts_at"),
+                expires_at=data.get("expires_at"),
+                status=data.get("status", "active"),
+            )
+            session.add(campaign)
+            session.flush()
+            session.refresh(campaign)
+            return serialize_campaign(campaign, user_country=user_country)
+
+    def update_campaign(
+        self, campaign_id: int, updates: dict[str, Any], user_country: str = "US"
+    ) -> dict[str, Any]:
+        json_field_map = {
+            "allowed_countries": "allowed_countries_json",
+            "restricted_countries": "restricted_countries_json",
+            "required_hashtags": "required_hashtags_json",
+            "required_mentions": "required_mentions_json",
+            "forbidden_words": "forbidden_words_json",
+        }
+        with self.db.session() as session:
+            campaign = session.get(Campaign, campaign_id)
+            if campaign is None:
+                raise KeyError(f"Campaign {campaign_id} not found.")
+            for key, value in updates.items():
+                if value is None and key not in ("payout_cap_usd", "max_payout_per_clip_usd", "expires_at", "starts_at", "campaign_url"):
+                    continue
+                if key in json_field_map:
+                    setattr(campaign, json_field_map[key], json.dumps(value))
+                elif hasattr(campaign, key):
+                    setattr(campaign, key, value)
+            session.flush()
+            session.refresh(campaign)
+            return serialize_campaign(campaign, user_country=user_country)
+
+    def delete_campaign(self, campaign_id: int) -> None:
+        with self.db.session() as session:
+            campaign = session.get(Campaign, campaign_id)
+            if campaign is None:
+                raise KeyError(f"Campaign {campaign_id} not found.")
+            session.delete(campaign)
+
+    def import_from_url(self, url: str, user_country: str = "US", overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError("Only valid http:// or https:// public URLs are supported.")
+
+        with httpx.Client(
+            timeout=15.0,
+            follow_redirects=True,
+            headers={"User-Agent": "ClipFlowAI/0.1 (Local Creator Workstation)"},
+        ) as client:
+            resp = client.get(url)
+
+        if resp.status_code in (401, 403, 407):
+            raise PermissionError(
+                f"Target URL returned HTTP {resp.status_code}. Authentication or access permission is required; "
+                "ClipFlow AI never bypasses authentication or access controls. Please enter campaign terms manually."
+            )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Failed to fetch public campaign URL (HTTP {resp.status_code}).")
+
+        lower_body = resp.text[:6000].lower()
+        if any(marker in lower_body for marker in ("cf-turnstile", "g-recaptcha", "hcaptcha", "verify you are human")):
+            raise PermissionError(
+                "Target page is protected by an anti-bot/CAPTCHA gate. ClipFlow AI refuses to bypass bot checks; "
+                "please open it in your browser and import details manually."
+            )
+
+        fields = extract_campaign_fields_from_html(str(resp.url), resp.text)
+        if overrides:
+            fields.update({k: v for k, v in overrides.items() if v is not None})
+        return self.create_campaign(fields, user_country=user_country)
+
+    def sync_from_feed(
+        self,
+        items: list[dict[str, Any]] | None = None,
+        feed_url: str | None = None,
+        api_key: str | None = None,
+        user_country: str = "US",
+    ) -> dict[str, Any]:
+        if items is None:
+            if not feed_url:
+                raise ValueError("Provide either feed_url or JSON items list.")
+            parsed = urlparse(feed_url)
+            if parsed.scheme not in ("http", "https"):
+                raise ValueError("Feed URL must be http:// or https://.")
+            headers = {"User-Agent": "ClipFlowAI/0.1"}
+            if api_key:
+                if feed_url != self.authenticated_feed_url or parsed.scheme != "https":
+                    raise ValueError("Set CLIPFLOW_AUTHENTICATED_FEED_URL to this exact HTTPS feed before using the stored bearer token.")
+                headers["Authorization"] = f"Bearer {api_key}"
+            with httpx.Client(timeout=20.0, follow_redirects=not bool(api_key), headers=headers) as client:
+                resp = client.get(feed_url)
+            if resp.status_code in (401, 403):
+                raise PermissionError(f"Campaign feed rejected credentials (HTTP {resp.status_code}).")
+            resp.raise_for_status()
+            payload = resp.json()
+            if isinstance(payload, dict):
+                items = payload.get("campaigns") or payload.get("items") or payload.get("data") or []
+            elif isinstance(payload, list):
+                items = payload
+            else:
+                raise ValueError("Unexpected JSON feed format.")
+
+        created_count = 0
+        updated_count = 0
+        synced_ids: list[int] = []
+
+        with self.db.session() as session:
+            for raw in items:
+                ext_id = str(raw.get("external_id") or raw.get("id") or "").strip() or None
+                existing = None
+                if ext_id:
+                    existing = session.scalar(select(Campaign).where(Campaign.external_id == ext_id))
+
+                if existing is None:
+                    campaign = Campaign(
+                        external_id=ext_id,
+                        title=str(raw.get("title") or "Untitled Campaign")[:255],
+                        brand_name=str(raw.get("brand_name") or raw.get("brand") or "")[:255],
+                        source_type="api_feed",
+                        campaign_url=raw.get("campaign_url") or raw.get("url"),
+                        platform=str(raw.get("platform") or "multi"),
+                        cpm_usd=float(raw.get("cpm_usd") or raw.get("cpm") or 0.0),
+                        total_budget_usd=float(raw.get("total_budget_usd") or raw.get("budget") or 0.0),
+                        remaining_budget_usd=float(
+                            raw.get("remaining_budget_usd")
+                            if raw.get("remaining_budget_usd") is not None
+                            else (raw.get("total_budget_usd") or raw.get("budget") or 0.0)
+                        ),
+                        payout_cap_usd=raw.get("payout_cap_usd"),
+                        max_payout_per_clip_usd=raw.get("max_payout_per_clip_usd"),
+                        min_views_for_payout=int(raw.get("min_views_for_payout") or 1000),
+                        platform_fee_pct=float(raw.get("platform_fee_pct") or 0.0),
+                        eligibility_requirements=str(raw.get("eligibility_requirements") or ""),
+                        allowed_countries_json=json.dumps(raw.get("allowed_countries") or ["GLOBAL"]),
+                        restricted_countries_json=json.dumps(raw.get("restricted_countries") or []),
+                        min_clip_duration_sec=int(raw.get("min_clip_duration_sec") or 20),
+                        max_clip_duration_sec=int(raw.get("max_clip_duration_sec") or 60),
+                        disclosure_required=bool(raw.get("disclosure_required", True)),
+                        disclosure_text=str(raw.get("disclosure_text") or "Paid Partnership • #ad"),
+                        required_hashtags_json=json.dumps(raw.get("required_hashtags") or []),
+                        required_mentions_json=json.dumps(raw.get("required_mentions") or []),
+                        watermark_allowed=bool(raw.get("watermark_allowed", False)),
+                        overlay_logo_allowed=bool(raw.get("overlay_logo_allowed", True)),
+                        music_policy=str(raw.get("music_policy") or "original_only"),
+                        forbidden_words_json=json.dumps(raw.get("forbidden_words") or []),
+                        footage_rules=str(raw.get("footage_rules") or ""),
+                        editing_rules=str(raw.get("editing_rules") or ""),
+                        estimated_avg_views_per_clip=int(raw.get("estimated_avg_views_per_clip") or 5000),
+                        estimated_minutes_per_clip=float(raw.get("estimated_minutes_per_clip") or 15.0),
+                        status=str(raw.get("status") or "active"),
+                    )
+                    if raw.get("starts_at"):
+                        campaign.starts_at = datetime.fromisoformat(str(raw["starts_at"]).replace("Z", "+00:00"))
+                    if raw.get("expires_at"):
+                        try:
+                            campaign.expires_at = datetime.fromisoformat(str(raw["expires_at"]).replace("Z", "+00:00"))
+                        except ValueError:
+                            pass
+                    session.add(campaign)
+                    session.flush()
+                    synced_ids.append(campaign.id)
+                    created_count += 1
+                else:
+                    existing.title = str(raw.get("title") or existing.title)[:255]
+                    if raw.get("cpm_usd") is not None or raw.get("cpm") is not None:
+                        existing.cpm_usd = float(raw["cpm_usd"] if raw.get("cpm_usd") is not None else raw["cpm"])
+                    if raw.get("remaining_budget_usd") is not None:
+                        existing.remaining_budget_usd = float(raw["remaining_budget_usd"])
+                    if raw.get("status"):
+                        existing.status = str(raw["status"])
+                    if raw.get("starts_at"):
+                        existing.starts_at = datetime.fromisoformat(str(raw["starts_at"]).replace("Z", "+00:00"))
+                    if raw.get("expires_at"):
+                        try:
+                            existing.expires_at = datetime.fromisoformat(str(raw["expires_at"]).replace("Z", "+00:00"))
+                        except ValueError:
+                            pass
+                    session.flush()
+                    synced_ids.append(existing.id)
+                    updated_count += 1
+
+        return {
+            "created": created_count,
+            "updated": updated_count,
+            "synced_ids": synced_ids,
+            "user_country": user_country,
+        }
