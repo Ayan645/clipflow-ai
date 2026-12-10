@@ -109,6 +109,13 @@ Measured on Apple M1 (`arm64`, `8.0 GB` unified RAM, `h264_videotoolbox`) across
 | Frontend production bundle (`npx tsc --noEmit && npm run build`) | `1.53 s` | `dist/assets/index-C9PafQVr.js` (`293.02 kB` / gzip `81.65 kB`) |
 | Isolated Playwright Chrome UI E2E (`127.0.0.1:8759`) | `ok: true`, `0` console/page errors | Verified Simple Mode default, Timeline waveform/hook/captions, NL Assistant preview->apply->undo, QC, Style Video Gallery, Advanced Mode, honest account readiness, separated earnings |
 
+## 10. Reference-Driven Editing Benchmarks (`REFERENCE_EDITING_RESEARCH.md`)
+
+Measured on Apple M1 (`8.0 GB`) across Style DNA extraction (`analyze_reference_video` on `Samsung Fold8 Ultra` & `LMG Podcast`), rotating sponsor-banner suppression, single-word typography, and real-world **LMG Clip #9** (`450.08s–476.815s`) re-renders (`h264_videotoolbox`, `-13.2 LUFS` / `4.5 LU`):
+
+- **Latest Full Backend Regression Suite**: `.venv/bin/pytest backend/tests -v` -> **`81 passed in 205.22 s`** (`0` failures, `0` skips).
+- **Real-World Re-Edited Exports**: `samples/lmg_clip9_baseline.mp4` (`17 MB`), `samples/lmg_clip9_A_minimal_singleword.mp4` (`15 MB`), `samples/lmg_clip9_B_cinematic_podcast.mp4` (`17 MB`), `samples/lmg_clip9_C_vox_editorial.mp4` (`17 MB`), plus side-by-side comparisons `samples/lmg_clip9_compare_base_vs_A.mp4` (`14 MB`) & `samples/lmg_clip9_compare_base_vs_C.mp4` (`14 MB`). See `REFERENCE_EDITING_RESEARCH.md` for timestamped breakdowns and honest aesthetic gaps.
+
 ## 8. Aesthetic & Style Studio Upgrade Benchmarks (M1 8 GB)
 
 Measured on Apple M1 (`arm64`, `8.0 GB` unified RAM) across 10 `1080x1920` `4.0 s` before/after renders (`compare_aesthetic_upgrade.py`, `h264_videotoolbox`, `bt709`):

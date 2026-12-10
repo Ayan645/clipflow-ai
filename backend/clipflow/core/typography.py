@@ -24,6 +24,7 @@ FONT_FAMILIES: dict[str, tuple[str, str | None]] = {
 SUBTITLE_STYLE_NAMES = (
     "cinematic_editorial",
     "modern_podcast",
+    "vox_editorial",
     "documentary",
     "minimalist",
     "luxury_editorial",
@@ -259,13 +260,35 @@ def group_semantic_phrases(
     *,
     style: str = "modern_podcast",
     max_words: int = 4,
+    caption_mode: str = "auto",
 ) -> list[dict[str, Any]]:
-    """Group timed words into natural Premiere/AE phrases aligned to punctuation & vocal pauses."""
+    """Group timed words into single-word cues (default for podcast/streamer) or editorial phrases."""
     if not words:
         return []
 
+    single_word_styles = {"modern_podcast", "streamer_reaction", "gaming", "kinetic_typography"}
+    eff_mode = caption_mode.lower().strip() if caption_mode else "auto"
+    if eff_mode == "single_word" or max_words == 1 or (eff_mode == "auto" and style in single_word_styles):
+        cues: list[dict[str, Any]] = []
+        valid = [
+            {"word": str(w.get("word", "")).strip(), "start": float(w["start"]), "end": float(w["end"])}
+            for w in words
+            if str(w.get("word", "")).strip() and float(w.get("end", 0.0)) > float(w.get("start", 0.0))
+        ]
+        for idx, item in enumerate(valid):
+            s = item["start"]
+            e = item["end"]
+            if idx + 1 < len(valid):
+                nxt_s = valid[idx + 1]["start"]
+                # Hold up to 90ms across tiny inter-syllable breath gaps without overlapping next word
+                if 0.0 < nxt_s - e <= 0.12:
+                    e = nxt_s - 0.005
+            cues.append({"start": s, "end": max(s + 0.06, e), "words": [{"word": item["word"], "start": s, "end": e}]})
+        return cues
+
     long_editorial_styles = {
         "cinematic_editorial",
+        "vox_editorial",
         "documentary",
         "minimalist",
         "luxury_editorial",
@@ -521,36 +544,78 @@ def render_editorial_subtitle_strip(
         else:
             rows.append(([(words_str[0], impact_font, accent, (1.4 + letter_spacing) * scale_factor, True)], {"underline": False}))
 
-    elif style in {"modern_podcast", "kinetic_typography"}:
-        # Clean crisp two-tier sans: soft off-white lead above highlighted/underlined focal payoff (NO boxy border)
-        fam = font_family if font_family in FONT_FAMILIES else "Inter"
-        base_f = load_editorial_font(fam, int(round(s_px * 0.84)), weight=max(500, font_weight - 100), devanagari=has_dev)
-        emph_f = load_editorial_font(fam, int(round(s_px * 1.04)), weight=min(800, font_weight + 100), devanagari=has_dev)
-        accent = (212, 244, 75, 255) if (style == "modern_podcast" and highlight_color.upper() in {"#FACC15", "#D9F99D"}) else hi_rgba
-        # Build balanced 2 lines; place payoff words on line 2 when helpful
-        mid = max(1, (n_tok + 1) // 2) if n_tok >= 3 else (1 if n_tok == 2 else 0)
-        ln1_toks = chunk_words[:mid] if mid > 0 else []
-        ln2_toks = chunk_words[mid:] if mid > 0 else chunk_words
-        if ln1_toks:
-            toks_r1 = [
-                (
-                    str(w["word"]),
-                    base_f,
-                    prim_rgba,
-                    letter_spacing * scale_factor,
-                    False,
-                )
-                for w in ln1_toks
-            ]
-            rows.append((toks_r1, {"underline": False}))
-        ln2_has_emph = any(emph_flags[mid:])
-        toks_r2 = []
-        for j, w in enumerate(ln2_toks):
-            g_idx = mid + j
-            is_f = emph_flags[g_idx] or (j == len(ln2_toks) - 1 and not ln2_has_emph)
-            txt = str(w["word"]).upper() if (is_f and style == "modern_podcast" and not has_dev and len(ln2_toks) <= 2) else str(w["word"])
-            toks_r2.append((txt, emph_f if is_f else base_f, accent if is_f else prim_rgba, (1.2 + letter_spacing) * scale_factor, is_f))
-        rows.append((toks_r2, {"underline": style == "kinetic_typography", "underline_color": accent}))
+    elif style in {"modern_podcast", "kinetic_typography", "vox_editorial"}:
+        fam = "DM Sans" if style == "vox_editorial" else (font_family if font_family in FONT_FAMILIES else "Inter")
+        is_single_word = n_tok == 1
+        if is_single_word:
+            # Hero single-word caption: large, clean editorial punch centered cleanly without box
+            tok = chunk_words[0]
+            txt_raw = str(tok["word"]).strip()
+            is_f = emph_flags[0]
+            clean_alpha = re.sub(r"[^A-Za-z]+", "", txt_raw)
+            if not has_dev and (is_f or style == "kinetic_typography" or txt_raw.endswith(("!", "?"))) and len(clean_alpha) <= 12:
+                txt_disp = txt_raw.upper() if is_f or style == "kinetic_typography" else txt_raw
+            else:
+                txt_disp = txt_raw
+            word_scale = 1.24 + (0.06 * (pop_eased - 0.5) if p < 0.99 else 0.0)
+            use_serif_accent = style == "vox_editorial" and is_f and not has_dev
+            f_use = load_editorial_font(
+                secondary_font_family if use_serif_accent else fam,
+                int(round(s_px * word_scale)),
+                weight=700 if not use_serif_accent else 600,
+                italic=use_serif_accent,
+                devanagari=has_dev,
+            )
+            accent = (
+                (220, 38, 38, 255)
+                if style == "vox_editorial"
+                else ((212, 244, 75, 255) if (style == "modern_podcast" and highlight_color.upper() in {"#FACC15", "#D9F99D"}) else hi_rgba)
+            )
+            if style == "vox_editorial":
+                # Vox dark ink on paper card or warm yellow highlighter when highlighted
+                col_use = (24, 24, 27, 255)
+                rows.append(([(txt_disp, f_use, col_use, (1.0 + letter_spacing) * scale_factor, is_f)], {"underline": is_f, "underline_color": accent, "vox_paper": True, "vox_highlight": is_f}))
+            else:
+                col_use = accent if is_f else prim_rgba
+                rows.append(([(txt_disp, f_use, col_use, (0.8 + letter_spacing) * scale_factor, is_f)], {"underline": style == "kinetic_typography" and is_f, "underline_color": accent}))
+        else:
+            # Multi-word phrase mode
+            base_f = load_editorial_font(fam, int(round(s_px * 0.84)), weight=max(500, font_weight - 100), devanagari=has_dev)
+            emph_f = load_editorial_font(fam, int(round(s_px * 1.04)), weight=min(800, font_weight + 100), devanagari=has_dev)
+            accent = (220, 38, 38, 255) if style == "vox_editorial" else (
+                (212, 244, 75, 255) if (style == "modern_podcast" and highlight_color.upper() in {"#FACC15", "#D9F99D"}) else hi_rgba
+            )
+            mid = max(1, (n_tok + 1) // 2) if n_tok >= 3 else (1 if n_tok == 2 else 0)
+            ln1_toks = chunk_words[:mid] if mid > 0 else []
+            ln2_toks = chunk_words[mid:] if mid > 0 else chunk_words
+            if style == "vox_editorial":
+                for row_toks in ([ln1_toks, ln2_toks] if ln1_toks else [ln2_toks]):
+                    r_items = []
+                    for w in row_toks:
+                        is_f = w is chunk_words[-1] or _is_emphasis_token(str(w["word"]))
+                        r_items.append((str(w["word"]), emph_f if is_f else base_f, (24, 24, 27, 255), (0.6 + letter_spacing) * scale_factor, is_f))
+                    rows.append((r_items, {"underline": False, "vox_paper": True}))
+            else:
+                if ln1_toks:
+                    toks_r1 = [
+                        (
+                            str(w["word"]),
+                            base_f,
+                            prim_rgba,
+                            letter_spacing * scale_factor,
+                            False,
+                        )
+                        for w in ln1_toks
+                    ]
+                    rows.append((toks_r1, {"underline": False}))
+                ln2_has_emph = any(emph_flags[mid:])
+                toks_r2 = []
+                for j, w in enumerate(ln2_toks):
+                    g_idx = mid + j
+                    is_f = emph_flags[g_idx] or (j == len(ln2_toks) - 1 and not ln2_has_emph)
+                    txt = str(w["word"]).upper() if (is_f and style == "modern_podcast" and not has_dev and len(ln2_toks) <= 2) else str(w["word"])
+                    toks_r2.append((txt, emph_f if is_f else base_f, accent if is_f else prim_rgba, (1.2 + letter_spacing) * scale_factor, is_f))
+                rows.append((toks_r2, {"underline": style == "kinetic_typography", "underline_color": accent}))
 
     else:
         # documentary, minimalist, gaming, emotional_storytelling, clean_caption, minimal_bar, karaoke_pill
@@ -604,25 +669,44 @@ def render_editorial_subtitle_strip(
     total_h = sum(rm[1] for rm in row_metrics) + line_gap * max(0, len(row_metrics) - 1)
     max_actual_w = max((rm[0] for rm in row_metrics), default=100)
 
-    # Adaptive contrast scrim when footage is bright or gaming HUD / minimal_bar requested
-    needs_scrim = style in {"minimal_bar", "gaming"} or (auto_contrast and bg_luminance >= 148.0)
+    # Adaptive contrast scrim or tactile Vox paper note backing when appropriate
+    is_vox = style == "vox_editorial"
+    needs_scrim = is_vox or style in {"minimal_bar", "gaming"} or (auto_contrast and bg_luminance >= 148.0 and len(chunk_words) > 1)
     if needs_scrim:
-        pad_x = max(16, int(round(32 * scale_factor)))
-        pad_y = max(10, int(round(20 * scale_factor)))
+        pad_x = max(16, int(round((36 if is_vox else 32) * scale_factor)))
+        pad_top = max(12, int(round((22 if is_vox else 20) * scale_factor)))
+        # Account explicitly for glyph descenders (",", "y", "g", "p") below textbbox origin
+        pad_bot = pad_top + max(8, int(round(s_px * 0.22)))
         bx0 = _centered_x(width, max_actual_w + pad_x * 2, safe_left, safe_right)
         bx1 = min(safe_right, bx0 + max_actual_w + pad_x * 2)
-        by0 = max(2, (strip_h - total_h) // 2 - pad_y)
-        by1 = min(strip_h - 2, by0 + total_h + pad_y * 2)
-        scrim_alpha = 185 if style == "minimal_bar" else (140 if style == "gaming" else min(135, int((bg_luminance - 120) * 1.25)))
-        draw.rounded_rectangle(
-            [bx0, by0, bx1, by1],
-            radius=max(8, int(round(16 * scale_factor))),
-            fill=(10, 12, 18, max(80, scrim_alpha)),
-        )
+        y_base = max(4, (strip_h - total_h) // 2)
+        by0 = max(2, y_base - pad_top)
+        by1 = min(strip_h - 2, y_base + total_h + pad_bot)
+        if is_vox:
+            sh_o = max(4, int(round(6 * scale_factor)))
+            draw.rounded_rectangle(
+                [bx0 + sh_o, by0 + sh_o, bx1 + sh_o, by1 + sh_o],
+                radius=max(4, int(round(8 * scale_factor))),
+                fill=(10, 12, 16, 125),
+            )
+            draw.rounded_rectangle(
+                [bx0, by0, bx1, by1],
+                radius=max(4, int(round(6 * scale_factor))),
+                fill=(244, 239, 230, 245),
+                outline=(208, 198, 182, 255),
+                width=max(1, int(round(1.5 * scale_factor))),
+            )
+        else:
+            scrim_alpha = 185 if style == "minimal_bar" else (140 if style == "gaming" else min(135, int((bg_luminance - 120) * 1.25)))
+            draw.rounded_rectangle(
+                [bx0, by0, bx1, by1],
+                radius=max(8, int(round(16 * scale_factor))),
+                fill=(10, 12, 18, max(80, scrim_alpha)),
+            )
 
     y_cur = max(4, (strip_h - total_h) // 2)
     shadow_off = (max(1, int(round(2.5 * scale_factor))), max(1, int(round(3.0 * scale_factor))))
-    shadow_col = (4, 6, 10, 155 if auto_contrast and bg_luminance > 120 else 115)
+    shadow_col = (4, 6, 10, 0 if is_vox else (175 if auto_contrast and bg_luminance > 120 else 135))
 
     for r_idx, (r_w, r_h, m_toks) in enumerate(row_metrics):
         meta = rows[r_idx][1]
@@ -630,7 +714,13 @@ def render_editorial_subtitle_strip(
         row_x_start = x_cur
         ink_bottom = _row_ink_bottom(draw, m_toks, y_cur, stroke_w)
         for t_idx, (t_txt, t_fnt, t_col, t_trk, t_focal, tw, th) in enumerate(m_toks):
-            if style == "karaoke_pill" and len(m_toks) > 1 and t_focal:
+            if is_vox and t_focal:
+                px = max(4, int(round(7 * scale_factor)))
+                draw.rectangle(
+                    [x_cur - px, y_cur - 2, x_cur + tw + px, ink_bottom + 2],
+                    fill=(250, 204, 21, 185),
+                )
+            elif style == "karaoke_pill" and len(m_toks) > 1 and t_focal:
                 px = max(4, int(round(8 * scale_factor)))
                 draw.rounded_rectangle(
                     [x_cur - px, y_cur - 3, x_cur + tw + px, ink_bottom + 4],
@@ -710,6 +800,13 @@ def render_hook_overlay(
     has_dev = contains_devanagari(text)
     max_w = max(int(round(300 * scale_factor)), safe_right - safe_left)
 
+    raw_head_col = hex_to_rgba(primary_color, 255)
+    # Never draw dark ink onto dark vignette / dark hook card backdrops
+    if (raw_head_col[0] * 0.299 + raw_head_col[1] * 0.587 + raw_head_col[2] * 0.114) < 120.0:
+        safe_head_col = (248, 245, 238, 255)
+    else:
+        safe_head_col = raw_head_col
+
     if hook_style == "title_card":
         # Smooth feathered top cinema vignette (never draws a hard rectangle edge across faces)
         grad_h = int(round(height * 0.30))
@@ -719,24 +816,24 @@ def render_hook_overlay(
         grad_arr[:, :, 3] = np.clip(fade_curve[:, None] * (155.0 * alpha), 0, 255).astype(np.uint8)
         img.paste(Image.fromarray(grad_arr, mode="RGBA"), (0, 0))
         head_font = load_editorial_font(secondary_font_family, int(round(52 * scale_factor)), weight=600, italic=True, devanagari=has_dev)
-        head_col = hex_to_rgba(primary_color, 255)
+        head_col = safe_head_col
         tracking = 0.4 * scale_factor
         stroke_w = 0
     elif hook_style == "streamer_impact":
         head_font = load_editorial_font("Montserrat" if not has_dev else "Inter", int(round(54 * scale_factor * (0.94 + 0.06 * enter_p))), weight=800, devanagari=has_dev)
-        head_col = hex_to_rgba(primary_color, 255)
+        head_col = safe_head_col
         tracking = 1.0 * scale_factor
         stroke_w = max(1, int(round(2.5 * scale_factor)))
     elif hook_style == "typewriter_editorial":
         vis_chars = max(1, int(round(len(text) * min(1.0, t_out / max(0.25, hook_duration_sec * 0.55)))))
         text = text[:vis_chars]
         head_font = load_editorial_font(secondary_font_family, int(round(48 * scale_factor)), weight=600, italic=True, devanagari=has_dev)
-        head_col = hex_to_rgba(primary_color, 255)
+        head_col = safe_head_col
         tracking = 0.2 * scale_factor
         stroke_w = 0
     else:
         head_font = load_editorial_font(font_family, int(round(44 * scale_factor)), weight=700, devanagari=has_dev)
-        head_col = hex_to_rgba(primary_color, 255)
+        head_col = safe_head_col
         tracking = 0.5 * scale_factor
         stroke_w = max(1, int(round(1.5 * scale_factor)))
 

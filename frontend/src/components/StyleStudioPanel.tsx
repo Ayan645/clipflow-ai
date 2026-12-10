@@ -208,6 +208,19 @@ const PRESET_CARDS: PresetCardSpec[] = [
     ),
   },
   {
+    key: "vox_editorial",
+    label: "Vox Editorial",
+    templateName: "Vox Editorial",
+    bg: "#F4EFE6",
+    textColor: "#18181B",
+    renderSample: () => (
+      <div style={{ fontFamily: "'DM Sans', sans-serif", fontWeight: 700, fontSize: 12 }}>
+        <span style={{ color: "#DC2626", fontSize: 9, letterSpacing: "0.08em", display: "block" }}>KEY POINT</span>
+        <span style={{ background: "#FACC15", padding: "1px 5px", borderRadius: 2 }}>FOLDER STRUCTURE</span>
+      </div>
+    ),
+  },
+  {
     key: "minimalist",
     label: "Minimalist",
     templateName: "Minimalist",

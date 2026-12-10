@@ -26,11 +26,13 @@ from clipflow.core.graphics_qc import caption_position, sample_faces
 from clipflow.core.graphics_timeline import GraphicsTimeline
 from clipflow.core.effects import EffectsConfig, EffectsProcessor, build_default_effects_for_style
 from clipflow.core.hardware import build_ffmpeg_encoder_args, detect_hardware
+from clipflow.core.podcast_director import PodcastShot, plan_podcast_camera_shots
 from clipflow.core.sound_design import (
     SoundDesignConfig,
     ensure_sfx_wav,
     plan_sfx_events,
 )
+from clipflow.core.vox_graphics import VoxCalloutEvent, plan_vox_callouts, render_vox_callout_overlay
 from clipflow.core.typography import (
     group_semantic_phrases,
     render_editorial_subtitle_strip,
@@ -271,6 +273,40 @@ DEFAULT_TEMPLATES = [
         "effects_json": json.dumps(build_default_effects_for_style("vintage_film").to_dict()),
         "hook_style_default": "title_card",
         "hook_duration_default_sec": 2.8,
+        "show_disclosure_overlay": True,
+        "disclosure_position": "top_left",
+        "loudnorm_enabled": True,
+        "is_default": False,
+    },
+    {
+        "name": "Vox Editorial",
+        "description": "Explanatory journalism look: warm off-white craft paper callouts, amber/vermilion highlighter emphasis, DM Sans + Playfair serif.",
+        "preset_category": "youtube_longform",
+        "framing_mode": "auto_podcast_director",
+        "smoothing_alpha": 0.14,
+        "punch_in_zoom": True,
+        "split_screen_enabled": False,
+        "remove_silence": True,
+        "min_silence_ms": 850,
+        "silence_threshold_db": -39.0,
+        "silence_pad_ms": 180,
+        "subtitle_enabled": True,
+        "subtitle_style": "vox_editorial",
+        "subtitle_font_size": 58,
+        "subtitle_primary_color": "#18181B",
+        "subtitle_highlight_color": "#DC2626",
+        "subtitle_position_y_pct": 0.72,
+        "max_words_per_line": 3,
+        "font_family": "DM Sans",
+        "secondary_font_family": "Playfair Display",
+        "font_weight": 700,
+        "letter_spacing": 0.2,
+        "line_spacing": 1.18,
+        "subtitle_animation": "fade_rise",
+        "caption_auto_contrast": False,
+        "effects_json": json.dumps(build_default_effects_for_style("documentary").to_dict()),
+        "hook_style_default": "title_card",
+        "hook_duration_default_sec": 2.4,
         "show_disclosure_overlay": True,
         "disclosure_position": "top_left",
         "loudnorm_enabled": True,
@@ -901,6 +937,38 @@ def _compose_gaming_split_frame(
     return canvas
 
 
+def _compose_wide_twoshot_frame(
+    frame: np.ndarray,
+    target_w: int,
+    target_h: int,
+    crop_bottom_limit: float = 1.0,
+) -> np.ndarray:
+    """Present a full wide multi-speaker table shot gracefully inside 9:16 over blurred dark backdrop."""
+    src_h, src_w = frame.shape[:2]
+    usable_h = max(int(src_h * 0.65), min(src_h, int(round(src_h * crop_bottom_limit))))
+    clean_frame = frame[:usable_h, :]
+
+    # Blurred dark studio fill background (never duplicates sponsor bars cleanly)
+    bg_scale = max(target_w / max(1, src_w), target_h / max(1, usable_h))
+    bg_w = max(target_w, int(round(src_w * bg_scale)))
+    bg_h = max(target_h, int(round(usable_h * bg_scale)))
+    bg_resized = cv2.resize(clean_frame, (bg_w, bg_h), interpolation=cv2.INTER_LINEAR)
+    x0 = max(0, (bg_w - target_w) // 2)
+    y0 = max(0, (bg_h - target_h) // 2)
+    backdrop = cv2.GaussianBlur(bg_resized[y0 : y0 + target_h, x0 : x0 + target_w], (0, 0), sigmaX=18.0)
+    backdrop = (backdrop.astype(np.float32) * 0.34).clip(0, 255).astype(np.uint8)
+
+    # Sharp centered wide foreground slightly zoomed-in (6% crop trim) positioned at upper-mid third
+    fg_h = int(round(target_w * usable_h / max(1, src_w)))
+    fg = cv2.resize(clean_frame, (target_w, max(2, fg_h)), interpolation=cv2.INTER_LINEAR)
+    py = max(0, min(target_h - fg.shape[0], int(round((target_h - fg.shape[0]) * 0.42))))
+    backdrop[py : py + fg.shape[0], :target_w] = fg
+    # Crisp 2px hairline accents top/bottom of wide band
+    cv2.line(backdrop, (0, py), (target_w, py), (42, 46, 56), 2)
+    cv2.line(backdrop, (0, min(target_h - 1, py + fg.shape[0])), (target_w, min(target_h - 1, py + fg.shape[0])), (42, 46, 56), 2)
+    return backdrop
+
+
 def analyze_framing_timeline(
     video_path: Path,
     keep_segments: list[KeepSegment],
@@ -1269,8 +1337,9 @@ def _group_word_chunks(
     words: list[dict[str, Any]],
     max_words: int = 3,
     style: str = "modern_podcast",
+    caption_mode: str = "auto",
 ) -> list[dict[str, Any]]:
-    return group_semantic_phrases(words, style=style, max_words=max_words)
+    return group_semantic_phrases(words, style=style, max_words=max_words, caption_mode=caption_mode)
 
 
 Overlay = tuple[int, int, np.ndarray, np.ndarray]
@@ -1856,6 +1925,7 @@ class EditorService:
         return {
             "graphics_renderer": style_ov.get("graphics_renderer", "editorial"),
             "subtitle_style": sub_style,
+            "caption_mode": str(style_ov.get("caption_mode") or "auto"),
             "font_family": font_family,
             "secondary_font_family": sec_font,
             "font_weight": font_weight,
@@ -1886,6 +1956,7 @@ class EditorService:
             key: vis[key]
             for key in (
                 "subtitle_style",
+                "caption_mode",
                 "hook_style",
                 "font_family",
                 "secondary_font_family",
@@ -2305,10 +2376,27 @@ class EditorService:
             crop_mode == "gaming_facecam_top"
             or (crop_mode == "auto_layout" and framing.get("facecam_box") is not None and dec_w > dec_h)
         )
-        use_split_screen = (not use_gaming_split) and (
-            crop_mode == "split_screen"
-            or (crop_mode == "auto_layout" and tpl_split_enabled and dec_w > dec_h and framing["dual_speaker_ratio"] >= 0.35)
-        )
+        use_split_screen = (not use_gaming_split) and (crop_mode == "split_screen")
+        podcast_plan: dict[str, Any] | None = None
+        podcast_shots: list[PodcastShot] = []
+        if (
+            not use_gaming_split
+            and not use_split_screen
+            and dec_w >= dec_h
+            and (
+                crop_mode == "auto_podcast_director"
+                or (crop_mode in {"auto_layout", "auto_active_speaker"} and framing["dual_speaker_ratio"] >= 0.30)
+            )
+        ):
+            podcast_plan = plan_podcast_camera_shots(
+                video_path,
+                keep_segments,
+                words_for_captions,
+                framing,
+                crop_mode=crop_mode,
+                out_duration=out_duration,
+            )
+            podcast_shots = podcast_plan["shots"]
         gaming_facecam_box = framing.get("facecam_box")
 
         out_fps = min(24.0 if eff_quality == "draft" else 30.0, max(15.0, src_fps))
@@ -2325,10 +2413,23 @@ class EditorService:
 
         # Prepare subtitle overlay cache strictly inside scaled platform safe zones
         chunks = (
-            _group_word_chunks(words_for_captions, max_words=max_words_line, style=sub_style)
+            _group_word_chunks(
+                words_for_captions,
+                max_words=max_words_line,
+                style=sub_style,
+                caption_mode=vis["caption_mode"],
+            )
             if sub_enabled
             else []
         )
+        vox_events: list[VoxCalloutEvent] = []
+        if sub_style == "vox_editorial" and vis["overlay_allowed"] and not effects_cfg.preserve_original_edit:
+            vox_events = plan_vox_callouts(
+                words_for_captions,
+                out_duration,
+                hook_duration_sec=hook_duration_sec if hook_text else 0.0,
+            )
+        vox_cache: dict[tuple[int, int], Overlay | None] = {}
         sub_strip_h = max(110, int(round(320 * scale_factor)))
         scaled_sz = _scale_safe_zone(safe_zone, scale_factor)
         min_sub_top = scaled_sz.top_px + int(round(120 * scale_factor))
@@ -2590,6 +2691,35 @@ class EditorService:
                     lx = interpolate_crop_center(left_samples, cx_dt, t_out, cut_out_times)
                     rx = interpolate_crop_center(right_samples, cx_dt, t_out, cut_out_times)
                     canvas = _compose_dual_split_frame(frame, lx, rx, target_w, target_h)
+                elif podcast_shots:
+                    active_shot = podcast_shots[-1]
+                    for sh_cand in podcast_shots:
+                        if sh_cand.out_start <= t_out <= sh_cand.out_end:
+                            active_shot = sh_cand
+                            break
+                    sh_dur = max(0.2, active_shot.out_end - active_shot.out_start)
+                    sh_prog = max(0.0, min(1.0, (t_out - active_shot.out_start) / sh_dur))
+                    sh_zoom = active_shot.zoom_start + (active_shot.zoom_end - active_shot.zoom_start) * sh_prog
+                    if active_shot.shot_type == "wide_twoshot":
+                        canvas = _compose_wide_twoshot_frame(
+                            frame,
+                            target_w,
+                            target_h,
+                            crop_bottom_limit=active_shot.crop_bottom_limit,
+                        )
+                    else:
+                        canvas = self._crop_vertical_frame(
+                            frame,
+                            active_shot.cx,
+                            target_w,
+                            target_h,
+                            dec_w,
+                            dec_h,
+                            crop_w,
+                            crop_h,
+                            zoom=sh_zoom,
+                            crop_bottom_limit=active_shot.crop_bottom_limit,
+                        )
                 else:
                     cx = interpolate_crop_center(cx_samples, cx_dt, t_out, cut_out_times)
                     zoom = compute_punch_zoom_factor(
@@ -2623,6 +2753,28 @@ class EditorService:
                 hook_ov = None if browser_layer else _get_hook_overlay(t_out)
                 if hook_ov is not None:
                     _blend(canvas, hook_ov, 0)
+
+                if vox_events:
+                    for v_idx, v_ev in enumerate(vox_events):
+                        if v_ev.start_sec <= t_out <= v_ev.end_sec:
+                            q_step = int(round((t_out - v_ev.start_sec) * 18.0))
+                            v_key = (v_idx, q_step)
+                            if v_key not in vox_cache:
+                                if len(vox_cache) > 12:
+                                    vox_cache.clear()
+                                v_rgba = render_vox_callout_overlay(
+                                    target_w,
+                                    target_h,
+                                    v_ev,
+                                    t_out,
+                                    safe_top=scaled_sz.top_px + int(round(20 * scale_factor)),
+                                    scale_factor=scale_factor,
+                                )
+                                vox_cache[v_key] = _prepare_cached_overlay(v_rgba) if v_rgba is not None else None
+                            v_ov = vox_cache[v_key]
+                            if v_ov is not None:
+                                _blend(canvas, v_ov, 0)
+                            break
 
                 if top_overlay is not None:
                     _blend(canvas, top_overlay)
@@ -2722,11 +2874,38 @@ class EditorService:
             "layout_used": (
                 "gaming_facecam_split"
                 if use_gaming_split
-                else ("split_screen" if use_split_screen else "single_speaker")
+                else (
+                    "split_screen"
+                    if use_split_screen
+                    else ("auto_podcast_director" if podcast_shots else "single_speaker")
+                )
             ),
             "frames_rendered": out_frame_idx,
             "graphics_renderer": "browser" if browser_layer else "editorial",
             "graphics_warning": graphics_warning,
+            "podcast_shots": [
+                {
+                    "start": s.out_start,
+                    "end": s.out_end,
+                    "type": s.shot_type,
+                    "zoom": f"{s.zoom_start}->{s.zoom_end}",
+                    "reason": s.reason,
+                }
+                for s in podcast_shots
+            ],
+            "vox_callouts_count": len(vox_events),
+            "editing_stages": [
+                {"stage": 1, "name": "source_analysis", "detail": f"{probe.width}x{probe.height}@{out_fps}fps, HDR={probe.is_hdr}, banner_detected={bool(podcast_plan and podcast_plan['banner']['detected'])}"},
+                {"stage": 2, "name": "narrative_window", "detail": f"{trim_start:.2f}s->{trim_end:.2f}s ({len(words_for_captions)} spoken tokens)"},
+                {"stage": 3, "name": "content_pacing", "detail": f"{len(keep_segments)} keep segment(s), remove_silence={remove_silence}"},
+                {"stage": 4, "name": "camera_framing", "detail": f"{len(podcast_shots)} podcast shot(s)" if podcast_shots else ("split_screen" if use_split_screen else "single_speaker")},
+                {"stage": 5, "name": "captions_and_hook", "detail": f"style={sub_style}, mode={vis['caption_mode']}, chunks={len(chunks)}, hook={'yes' if hook_text else 'no'}"},
+                {"stage": 6, "name": "visual_storytelling", "detail": f"{len(vox_events)} Vox grounded callout(s), broll={bool(has_broll)}"},
+                {"stage": 7, "name": "effects_and_transitions", "detail": f"grade={effects_cfg.color_grade_preset}, grain={effects_cfg.film_grain_intensity}, burns={len(beat_times)}"},
+                {"stage": 8, "name": "sound_and_mix", "detail": f"sfx={sound_cfg.sound_design_enabled}, eq={sound_cfg.dialogue_enhance}, loudnorm={loudnorm_enabled}"},
+                {"stage": 9, "name": "color_and_encode", "detail": f"bt709 {caps.video_encoder} {target_w}x{target_h}"},
+                {"stage": 10, "name": "output_verified", "detail": f"{out_probe.duration_sec:.2f}s ready for human review & QC"},
+            ],
         }
 
     @staticmethod
@@ -2740,12 +2919,19 @@ class EditorService:
         crop_w: int,
         crop_h: int,
         zoom: float = 1.0,
+        crop_bottom_limit: float = 1.0,
     ) -> np.ndarray:
-        zw = min(dec_w, max(2, int(round((crop_w / zoom) / 2.0)) * 2))
-        zh = min(dec_h, max(2, int(round((crop_h / zoom) / 2.0)) * 2))
+        usable_h = max(int(dec_h * 0.65), min(dec_h, int(round(dec_h * crop_bottom_limit))))
+        if usable_h < dec_h:
+            zh = min(usable_h, max(2, int(round((usable_h / zoom) / 2.0)) * 2))
+            zw = min(dec_w, max(2, int(round((zh * target_w / target_h) / 2.0)) * 2))
+            y0 = max(0, min(usable_h - zh, int(round((usable_h - zh) * 0.28))))
+        else:
+            zw = min(dec_w, max(2, int(round((crop_w / zoom) / 2.0)) * 2))
+            zh = min(dec_h, max(2, int(round((crop_h / zoom) / 2.0)) * 2))
+            y0 = max(0, min(dec_h - zh, int(round((dec_h - zh) * 0.35))))
         x_center = int(round(cx * dec_w))
         x0 = max(0, min(dec_w - zw, x_center - zw // 2))
-        y0 = max(0, min(dec_h - zh, int(round((dec_h - zh) * 0.35))))
         cropped = frame[y0 : y0 + zh, x0 : x0 + zw]
         if cropped.shape[1] != target_w or cropped.shape[0] != target_h:
             if dec_w / max(1, dec_h) < (target_w / target_h) * 0.95:
@@ -2942,7 +3128,12 @@ class EditorService:
             }
         else:
             words = captions_override if captions_override is not None else remapped
-            chunks = _group_word_chunks(words, max_words=vis["max_words_per_line"], style=vis["subtitle_style"])
+            chunks = _group_word_chunks(
+                words,
+                max_words=vis["max_words_per_line"],
+                style=vis["subtitle_style"],
+                caption_mode=vis["caption_mode"],
+            )
             chosen_chunk = next((c for c in chunks if c["start"] - 0.08 <= t_off <= c["end"] + 0.12), None)
 
         if not browser_preview and chosen_chunk and (tpl is None or tpl.subtitle_enabled):

@@ -735,7 +735,8 @@ export function EditorReviewPage({
                       <div className="field">
                         <label>Crop Tracking Mode</label>
                         <select value={cropMode} onChange={(e) => setCropMode(e.target.value)}>
-                          <option value="auto_layout">Auto Layout (Active / Split / Gaming)</option>
+                          <option value="auto_podcast_director">Smart Podcast Director (Active / Reaction / Wide)</option>
+                          <option value="auto_layout">Auto Layout (Active / Podcast / Gaming)</option>
                           <option value="auto_active_speaker">Auto Active Speaker (MediaPipe)</option>
                           <option value="gaming_facecam_top">Gaming Facecam Top + Gameplay</option>
                           <option value="split_screen">Dual-Speaker Split Screen</option>

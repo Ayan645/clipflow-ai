@@ -450,6 +450,12 @@ class NLCommandRequest(BaseModel):
     apply: bool = False
 
 
+class ReferenceAnalyzeRequest(BaseModel):
+    source_id: Optional[int] = None
+    file_path: Optional[str] = None
+    save_as_template_name: Optional[str] = Field(default=None, max_length=100)
+
+
 class SecretSetRequest(BaseModel):
     value: str = Field(min_length=1)
 

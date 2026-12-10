@@ -37,7 +37,8 @@ Branches preserved safely on origin & locally:
 
 ## 3. Actual Verification & Test Results
 
-- **Complete Backend Regression Suite**: `.venv/bin/pytest -v` -> **`79 passed in 262.76 s`** (`0` failures, `0` skips; covers Phase 1–2G, Codex Editing Engine, Aesthetic Upgrade, Sound & QC, NL Assistant & Undo/Redo).
+- **Complete Backend Regression Suite**: `.venv/bin/pytest -v` -> **`81 passed in 205.22 s`** (`0` failures, `0` skips; covers Phase 1–2G, Codex Editing Engine, Aesthetic Upgrade, Sound & QC, NL Assistant & Undo/Redo, plus Reference Style DNA, Single-Word Captions, Smart Podcast Director, and Vox Editorial Graphics).
+- **Reference-Driven Editing Upgrade & Benchmarks**: Documented in `REFERENCE_EDITING_RESEARCH.md`, including LMG Clip #9 Versions A/B/C and side-by-side renders under `samples/`.
 - **Frontend Production Build**: `cd frontend && npx tsc --noEmit && npm run build` -> **Succeeded (`1.53 s`)**.
 - **Isolated E2E & Dual-Renderer Verification (`127.0.0.1:8759`)**: Rendered `luxury_editorial` in both `editorial` and `browser` (`graphics_warning=null`, `h264_videotoolbox`), visually inspected extracted comparison frames and Playwright Chrome screenshots across Simple Mode, Timeline/NL/QC/Undo, Style Sample Video Gallery, Advanced Mode, honest Distribution status, and separated Analytics (`console_errors=[]`).
 

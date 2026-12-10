@@ -25,6 +25,7 @@ class GraphicsTimeline(BaseModel):
     plate_duration_sec: float | None = Field(default=None, gt=0)
     captions_override: list[Word] = Field(max_length=4000)
     subtitle_style: str = Field(default="modern_podcast", max_length=48)
+    caption_mode: str = Field(default="auto", max_length=24)
     hook_style: str = Field(default="animated_headline", max_length=32)
     font_family: str = Field(default="Inter", max_length=50)
     secondary_font_family: str = Field(default="Playfair Display", max_length=50)

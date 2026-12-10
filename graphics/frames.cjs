@@ -146,6 +146,26 @@ async function main() {
           letter-spacing: 0.04em;
           text-shadow: 0 4px 16px rgba(0, 0, 0, 0.88);
         }
+        .style-vox_editorial #captions {
+          background: #F4EFE6F5;
+          color: #18181B;
+          border: 1px solid #D4CCBE;
+          border-radius: 6px;
+          padding: 0.18em 0.48em;
+          box-shadow: 5px 7px 0 rgba(12, 14, 18, 0.45);
+          text-shadow: none;
+        }
+        .style-vox_editorial .active {
+          color: #18181B;
+          background: #FACC15C8;
+          border-radius: 3px;
+          padding: 0 0.14em;
+        }
+        .single-word-mode #captions {
+          font-size: 1.24em;
+          font-weight: 800;
+          letter-spacing: 0.01em;
+        }
         .style-emotional_storytelling #captions {
           text-shadow: 0 3px 16px rgba(15, 10, 5, 0.78);
         }
@@ -193,11 +213,14 @@ async function main() {
         if (s.subtitle_style === 'luxury_editorial' || s.subtitle_style === 'kinetic_typography') {
           wrap.classList.add('has-underline');
         }
+        if (s.caption_mode === 'single_word' || (s.caption_mode === 'auto' && ['modern_podcast', 'streamer_reaction', 'gaming', 'kinetic_typography'].includes(s.subtitle_style))) {
+          wrap.classList.add('single-word-mode');
+        }
         const captions = document.querySelector('#captions');
         captions.style.fontFamily = 'ClipFont0, "Kohinoor Devanagari", Arial, sans-serif';
         captions.style.fontWeight = String(s.font_weight || 600);
         captions.style.fontSize = ((s.subtitle_font_size || 56) * s.width) / 1080 + 'px';
-        captions.style.color = s.subtitle_primary_color || '#FFFFFF';
+        captions.style.color = s.subtitle_style === 'vox_editorial' ? '#18181B' : (s.subtitle_primary_color || '#FFFFFF');
         captions.style.letterSpacing = (s.letter_spacing || 0) + 'px';
         captions.style.lineHeight = String(s.line_spacing || 1.2);
         const hookEl = document.querySelector('#hook');
@@ -211,6 +234,7 @@ async function main() {
       {
         width: spec.width,
         subtitle_style: subtitleStyle,
+        caption_mode: String(spec.caption_mode || 'auto'),
         hook_style: hookStyle,
         font_weight: spec.font_weight,
         subtitle_font_size: spec.subtitle_font_size,

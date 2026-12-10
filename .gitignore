@@ -16,3 +16,4 @@ node_modules/
 vault.enc
 .DS_Store
 audit_evidence/
+samples/lmg_clip9_*.mp4
