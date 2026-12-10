@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { api } from "../api/client";
 import { Campaign, CampaignSubmission, ClipItem, DistributionJob } from "../types";
 
@@ -26,9 +26,17 @@ export function DistributionPage({
   const [scheduledFor, setScheduledFor] = useState("");
   const [urlInputs, setUrlInputs] = useState<Record<number, string>>({});
   const [subInputs, setSubInputs] = useState<Record<number, { extId: string; notes: string }>>({});
+  const [accountStatus, setAccountStatus] = useState<any[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    api
+      .getAccountStatus()
+      .then((res) => setAccountStatus(res?.platforms || []))
+      .catch(() => setAccountStatus([]));
+  }, []);
 
   async function handleCreateDistribution(e: React.FormEvent) {
     e.preventDefault();
@@ -72,6 +80,40 @@ export function DistributionPage({
 
       {error && <div className="alert alert-error">{error}</div>}
       {info && <div className="alert alert-info">{info}</div>}
+
+      {accountStatus.length > 0 && (
+        <div className="card" style={{ marginBottom: 14 }}>
+          <div className="card-title">
+            <span>Verified Social Account &amp; Export Readiness</span>
+            <span className="badge">Honest Credential Check</span>
+          </div>
+          <div className="grid-3">
+            {accountStatus.map((p) => (
+              <div
+                key={p.platform}
+                style={{
+                  padding: "10px 12px",
+                  borderRadius: 8,
+                  background: "rgba(15,23,42,0.7)",
+                  border: "1px solid var(--border)",
+                }}
+              >
+                <div className="row-flex" style={{ justifyContent: "space-between" }}>
+                  <strong>{p.platform}</strong>
+                  <span className={`badge ${p.connected ? "badge-green" : "badge-yellow"}`}>
+                    {p.connected ? "API Configured" : "Manual Export Only"}
+                  </span>
+                </div>
+                <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 4 }}>
+                  {p.connected
+                    ? "Credentials present in encrypted vault."
+                    : `Missing: ${(p.missing_keys || []).join(", ")} (Add in Advanced -> System & Vault)`}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       <form className="card" onSubmit={handleCreateDistribution}>
         <div className="card-title">Schedule / Publish / Export Approved Clip</div>

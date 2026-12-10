@@ -472,6 +472,30 @@ class AnalyticsService:
         ]
         by_account.sort(key=lambda x: x["net_revenue_per_hour_usd"], reverse=True)
 
+        submitted_clip_ids = {
+            s.clip_id for s in submissions if s.status in {"pending", "submitted"}
+        }
+        submitted_usd = round(
+            sum(
+                e.net_estimated_usd
+                for e in entries
+                if e.clip_id in submitted_clip_ids and e.payout_status in {"estimated", "pending_approval"}
+            ),
+            2,
+        )
+        pending_potential_clips = round(
+            sum(
+                float(c.expected_payout_snapshot_usd or 0.0)
+                for c in clips.values()
+                if c.id not in tracked_ids and c.review_status != "rejected"
+            ),
+            2,
+        )
+        potential_usd = round(
+            max(0.0, total_est_net - total_approved - total_paid) + pending_potential_clips,
+            2,
+        )
+
         return {
             "totals": {
                 "tracked_clips": len(entries),
@@ -479,6 +503,8 @@ class AnalyticsService:
                 "raw_views": total_raw,
                 "eligible_views": total_eligible,
                 "eligibility_rate_pct": round((total_eligible / total_raw) * 100.0, 1) if total_raw > 0 else 0.0,
+                "potential_usd": potential_usd,
+                "submitted_usd": submitted_usd,
                 "estimated_net_usd": round(total_est_net, 2),
                 "approved_usd": round(total_approved, 2),
                 "paid_usd": round(total_paid, 2),

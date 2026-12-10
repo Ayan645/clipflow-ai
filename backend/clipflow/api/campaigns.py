@@ -39,6 +39,75 @@ def create_campaign(req: CampaignCreateRequest, ctx: AppContainer = Depends(get_
     )
 
 
+@router.get("/daily-brief")
+def get_daily_workspace_brief(ctx: AppContainer = Depends(get_ctx)):
+    """Recommend the highest-leverage next workflow action based on verified local DB state."""
+    opps = ctx.campaigns.get_daily_opportunities(
+        creator_country=ctx.settings.effective_creator_country(),
+        audience_country=ctx.settings.audience_country,
+        eligible_only=True,
+    )
+    clips = ctx.review.list_clips()
+    sources = ctx.ingestion.list_sources()
+    subs = ctx.distribution.list_submissions()
+
+    pending_clips = [c for c in clips if c["review_status"] == "pending_review"]
+    approved_clips = [c for c in clips if c["review_status"] == "approved"]
+    submitted_clip_ids = {s["clip_id"] for s in subs if s["status"] in {"submitted", "approved", "paid"}}
+    ready_to_publish = [c for c in approved_clips if c["id"] not in submitted_clip_ids]
+    top_opp = opps[0] if opps else None
+
+    if ready_to_publish:
+        rec = {
+            "step_number": 6,
+            "action_label": f"Publish & Submit {len(ready_to_publish)} Approved Clip(s)",
+            "reason": "You already have rendered, compliant, approved clips waiting for distribution.",
+            "target_tab": "distribute",
+        }
+    elif pending_clips:
+        rec = {
+            "step_number": 5,
+            "action_label": f"Review & Approve {len(pending_clips)} Pending Clip(s)",
+            "reason": "Inspect captions, run QC checks, and approve clips to unlock export & publishing.",
+            "target_tab": "review",
+        }
+    elif sources and opps:
+        rec = {
+            "step_number": 4,
+            "action_label": f"Generate Clips for {top_opp['title'][:42]}",
+            "reason": "Authorized footage and eligible paid campaign are both ready for Autopilot.",
+            "target_tab": "autopilot",
+        }
+    elif opps:
+        rec = {
+            "step_number": 2,
+            "action_label": f"Import Footage for {top_opp['title'][:42]}",
+            "reason": "Select an eligible campaign and import its authorized long-form VOD or podcast.",
+            "target_tab": "studio",
+        }
+    else:
+        rec = {
+            "step_number": 1,
+            "action_label": "Import or Sync Paid Clipping Campaigns",
+            "reason": "Discover eligible campaigns before ingesting footage so compliance rules guide editing.",
+            "target_tab": "campaigns",
+        }
+
+    return {
+        "creator_country": ctx.settings.effective_creator_country(),
+        "audience_country": ctx.settings.audience_country,
+        "recommended_next": rec,
+        "top_opportunity": top_opp,
+        "counts": {
+            "eligible_campaigns": len(opps),
+            "sources": len(sources),
+            "pending_review": len(pending_clips),
+            "ready_to_publish": len(ready_to_publish),
+            "submitted_or_paid": len(submitted_clip_ids),
+        },
+    }
+
+
 @router.get("/opportunities")
 def list_daily_opportunities(
     eligible_only: bool = True,

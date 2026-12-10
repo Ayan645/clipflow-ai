@@ -445,6 +445,11 @@ class EarningsUpdateRequest(BaseModel):
     notes: Optional[str] = None
 
 
+class NLCommandRequest(BaseModel):
+    instruction: str = Field(min_length=1, max_length=400)
+    apply: bool = False
+
+
 class SecretSetRequest(BaseModel):
     value: str = Field(min_length=1)
 

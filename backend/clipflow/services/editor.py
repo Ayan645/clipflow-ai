@@ -22,9 +22,15 @@ from sqlalchemy import select
 
 from clipflow.config import Settings
 from clipflow.core.browser_graphics import alpha_movie, browser_frames, render_environment
+from clipflow.core.graphics_qc import caption_position, sample_faces
 from clipflow.core.graphics_timeline import GraphicsTimeline
 from clipflow.core.effects import EffectsConfig, EffectsProcessor, build_default_effects_for_style
 from clipflow.core.hardware import build_ffmpeg_encoder_args, detect_hardware
+from clipflow.core.sound_design import (
+    SoundDesignConfig,
+    ensure_sfx_wav,
+    plan_sfx_events,
+)
 from clipflow.core.typography import (
     group_semantic_phrases,
     render_editorial_subtitle_strip,
@@ -1672,6 +1678,12 @@ class EditorService:
             style_ov = json.loads(getattr(c, "style_overrides_json", "") or "null")
         except Exception:
             style_ov = None
+        history_meta: dict[str, Any] = {}
+        if isinstance(style_ov, dict):
+            style_ov = dict(style_ov)
+            raw_hist = style_ov.pop("_history", None)
+            if isinstance(raw_hist, dict):
+                history_meta = raw_hist
         return {
             "id": c.id,
             "source_id": c.source_id,
@@ -1691,7 +1703,11 @@ class EditorService:
             "hook_text": getattr(c, "hook_text", None),
             "hook_style": getattr(c, "hook_style", "animated_headline"),
             "hook_duration_sec": float(getattr(c, "hook_duration_sec", 2.5) or 0.0),
-            "style_overrides": style_ov,
+            "style_overrides": style_ov or None,
+            "can_undo": bool(history_meta.get("undo")),
+            "can_redo": bool(history_meta.get("redo")),
+            "undo_count": len(history_meta.get("undo") or []),
+            "redo_count": len(history_meta.get("redo") or []),
             "creator_minutes_spent": c.creator_minutes_spent,
             "platform_target": getattr(c, "platform_target", "universal_vertical"),
             "compliance_attestations": json.loads(getattr(c, "compliance_attestations_json", "{}") or "{}"),
@@ -1743,6 +1759,7 @@ class EditorService:
                 pass
         if isinstance(override_dict, dict):
             style_ov.update({k: v for k, v in override_dict.items() if v is not None})
+        style_ov.pop("_history", None)
 
         sub_style = str(style_ov.get("subtitle_style") or (tpl.subtitle_style if tpl else "modern_podcast"))
         font_family = str(style_ov.get("font_family") or (getattr(tpl, "font_family", "Inter") if tpl else "Inter"))
@@ -1815,6 +1832,13 @@ class EditorService:
             overlay_allowed=overlay_allowed,
             punch_in_zoom=tpl_punch_zoom,
         )
+        sound_raw = style_ov.get("sound_design") or style_ov.get("sound") or {}
+        sound_cfg, snd_overrides = director.apply_sound_guardrails(
+            campaign,
+            SoundDesignConfig.from_dict(sound_raw),
+            preserve_original_edit=eff_cfg.preserve_original_edit,
+        )
+        comp_overrides.extend(snd_overrides)
 
         hook_text = (getattr(clip, "hook_text", None) or "").strip()
         hook_style = str(
@@ -1843,8 +1867,10 @@ class EditorService:
             "subtitle_primary_color": sub_primary,
             "subtitle_highlight_color": sub_highlight,
             "subtitle_position_y_pct": sub_y_pct,
+            "has_explicit_sub_y": "subtitle_position_y_pct" in style_ov,
             "max_words_per_line": max_words,
             "effects": eff_cfg,
+            "sound": sound_cfg,
             "allow_broll": broll_ok,
             "overlay_allowed": overlay_ok,
             "punch_in_zoom": punch_zoom_ok,
@@ -1856,10 +1882,23 @@ class EditorService:
 
     @staticmethod
     def _graphics_type(vis):
-        return {key: vis[key] for key in (
-            "font_family", "secondary_font_family", "font_weight", "subtitle_font_size",
-            "subtitle_primary_color", "subtitle_highlight_color",
-        )}
+        return {
+            key: vis[key]
+            for key in (
+                "subtitle_style",
+                "hook_style",
+                "font_family",
+                "secondary_font_family",
+                "font_weight",
+                "letter_spacing",
+                "line_spacing",
+                "subtitle_animation",
+                "caption_auto_contrast",
+                "subtitle_font_size",
+                "subtitle_primary_color",
+                "subtitle_highlight_color",
+            )
+        }
 
     def graphics_timeline(self, clip_id: int) -> GraphicsTimeline:
         """Resolve source-clock keeps and output-clock captions without decoding video or running ASR."""
@@ -1990,6 +2029,7 @@ class EditorService:
             max_words_line = vis["max_words_per_line"]
             tpl_punch_zoom = bool(vis["punch_in_zoom"])
             effects_cfg: EffectsConfig = vis["effects"]
+            sound_cfg: SoundDesignConfig = vis["sound"]
             hook_text = vis["hook_text"]
             hook_style = vis["hook_style"]
             hook_duration_sec = vis["hook_duration_sec"]
@@ -2105,6 +2145,23 @@ class EditorService:
         tmp_audio = resources.enter_context(staged_file(self.settings.renders_dir, ".wav"))
         thumb_path = self.settings.thumbnails_dir / f"clip_{clip_id}.jpg"
 
+        # Compute meaningful transition & reaction beats upfront for both film burns and synchronized SFX
+        beat_times: list[float] = []
+        if effects_cfg.film_burn_intensity > 0.0 or (sound_cfg.sound_design_enabled and sound_cfg.film_burn_sfx):
+            if hook_text and hook_duration_sec > 0.4:
+                beat_times.append(round(hook_duration_sec, 3))
+            beat_times.extend(cut_out_times[:6])
+            if wav_path is not None and wav_path.exists():
+                from clipflow.services.moments import compute_wav_energy_bins
+                e_bins = compute_wav_energy_bins(wav_path, bin_sec=0.5)
+                if e_bins:
+                    b0 = max(0, int(trim_start / 0.5))
+                    b1 = min(len(e_bins), max(b0 + 1, int(trim_end / 0.5)))
+                    local_bins = e_bins[b0:b1]
+                    if local_bins:
+                        peak_i = int(np.argmax(local_bins))
+                        beat_times.append(round(min(max(0.2, out_duration - 0.3), peak_i * 0.5), 3))
+
         if has_audio:
             inputs = "".join(f"[in{i}]" for i in range(len(keep_segments)))
             audio_filters = [
@@ -2126,19 +2183,106 @@ class EditorService:
                 concat_inputs.append(f"[a{idx}]")
             if len(concat_inputs) > 1:
                 audio_filters.append(f"{''.join(concat_inputs)}concat=n={len(concat_inputs)}:v=0:a=1[ac]")
-                last_label = "[ac]"
+                dlg_src = "[ac]"
             else:
-                last_label = "[a0]"
+                dlg_src = "[a0]"
+
+            # Dialogue polish (optional gentle noise reduction + vocal clarity EQ)
+            dlg_fx: list[str] = []
+            if sound_cfg.denoise_enabled and eff_quality == "final":
+                dlg_fx.append("afftdn=nf=-25")
+            if sound_cfg.dialogue_enhance:
+                dlg_fx.append("highpass=f=85,equalizer=f=3200:t=q:w=1.2:g=1.8")
+            dlg_filter = ",".join(dlg_fx) if dlg_fx else "anull"
+            audio_filters.append(
+                f"{dlg_src}aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,{dlg_filter},asplit=2[dlg][key]"
+            )
+
+            extra_audio_inputs: list[str] = []
+            next_in_idx = 1
+            mix_labels: list[str] = ["[dlg]"]
+
+            # Optional licensed music bed with sidechain vocal ducking
+            music_file: Path | None = None
+            if sound_cfg.background_music_path:
+                cand_music = Path(sound_cfg.background_music_path).expanduser().resolve()
+                if cand_music.exists() and cand_music.is_file():
+                    music_file = cand_music
+            if music_file is not None and out_duration > 0.5:
+                extra_audio_inputs.extend(["-stream_loop", "-1", "-i", str(music_file)])
+                m_idx = next_in_idx
+                next_in_idx += 1
+                fade_d = min(0.8, out_duration * 0.25)
+                fade_st = max(0.0, out_duration - fade_d)
+                audio_filters.append(
+                    f"[{m_idx}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+                    f"atrim=0:{out_duration:.4f},asetpts=PTS-STARTPTS,volume={sound_cfg.music_gain_db:.1f}dB[mraw]"
+                )
+                if sound_cfg.music_duck_db > 0.5:
+                    ratio = min(16.0, max(1.5, 1.0 + sound_cfg.music_duck_db / 3.0))
+                    audio_filters.append(
+                        f"[mraw][key]sidechaincompress=threshold=0.018:ratio={ratio:.1f}:attack=15:release=350:makeup=1[mduck]"
+                    )
+                    mus_lbl = "[mduck]"
+                else:
+                    audio_filters.append("[key]anullsink")
+                    mus_lbl = "[mraw]"
+                audio_filters.append(f"{mus_lbl}afade=t=out:st={fade_st:.4f}:d={fade_d:.3f}[mus]")
+                mix_labels.append("[mus]")
+            else:
+                audio_filters.append("[key]anullsink")
+
+            # Optional ambient analog warmth bed
+            sfx_cache = self.settings.audio_cache_dir / "sfx"
+            if sound_cfg.sound_design_enabled and sound_cfg.ambient_bed_intensity > 0.02 and out_duration > 0.8:
+                amb_wav = ensure_sfx_wav("ambient_warm", sfx_cache)
+                extra_audio_inputs.extend(["-stream_loop", "-1", "-i", str(amb_wav)])
+                a_idx = next_in_idx
+                next_in_idx += 1
+                amb_db = -34.0 + sound_cfg.ambient_bed_intensity * 12.0
+                audio_filters.append(
+                    f"[{a_idx}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+                    f"atrim=0:{out_duration:.4f},asetpts=PTS-STARTPTS,volume={amb_db:.1f}dB[amb]"
+                )
+                mix_labels.append("[amb]")
+
+            # Synchronized beat SFX cues (swoosh on hook, film burns on burn beats, whoosh on cuts)
+            sfx_events = plan_sfx_events(
+                duration_sec=out_duration,
+                cut_times=cut_out_times + segment_cut_times,
+                beat_times=beat_times,
+                has_hook=bool(hook_text and hook_style != "none" and hook_duration_sec > 0.2),
+                cfg=sound_cfg,
+            )
+            for s_i, ev in enumerate(sfx_events):
+                sfx_wav = ensure_sfx_wav(ev["name"], sfx_cache)
+                extra_audio_inputs.extend(["-i", str(sfx_wav)])
+                s_idx = next_in_idx
+                next_in_idx += 1
+                delay_ms = max(0, int(round(float(ev["t"]) * 1000)))
+                audio_filters.append(
+                    f"[{s_idx}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+                    f"adelay={delay_ms}:all=1,volume={float(ev['gain_db']):.1f}dB[sx{s_i}]"
+                )
+                mix_labels.append(f"[sx{s_i}]")
+
+            if len(mix_labels) > 1:
+                audio_filters.append(
+                    f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:normalize=0:duration=first,atrim=0:{out_duration:.4f}[amixed]"
+                )
+                last_label = "[amixed]"
+            else:
+                last_label = "[dlg]"
+
             if loudnorm_enabled and out_duration >= 2.5:
-                audio_filters.append(f"{last_label}loudnorm=I=-14:TP=-1.5:LRA=11[aout]")
-                last_label = "[aout]"
+                audio_filters.append(f"{last_label}loudnorm=I=-14:TP=-1.5:LRA=11,alimiter=limit=0.84:attack=5:release=50[aout]")
             else:
-                audio_filters.append(f"{last_label}anull[aout]")
-                last_label = "[aout]"
+                audio_filters.append(f"{last_label}alimiter=limit=0.89:attack=5:release=50[aout]")
 
             audio_cmd = [
                 ffmpeg, "-v", "error", "-y", "-ss", f"{trim_start:.4f}",
                 "-t", f"{trim_end-trim_start:.4f}", "-i", str(video_path),
+                *extra_audio_inputs,
                 "-filter_complex", ";".join(audio_filters),
                 "-map", "[aout]",
                 "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le",
@@ -2170,23 +2314,6 @@ class EditorService:
         out_fps = min(24.0 if eff_quality == "draft" else 30.0, max(15.0, src_fps))
         span_dur = trim_end - trim_start
 
-        # Compute meaningful transition/emotional beats for film burns (never random)
-        beat_times: list[float] = []
-        if effects_cfg.film_burn_intensity > 0.0:
-            if hook_text and hook_duration_sec > 0.4:
-                beat_times.append(round(hook_duration_sec, 3))
-            beat_times.extend(cut_out_times[:6])
-            if wav_path is not None and wav_path.exists():
-                from clipflow.services.moments import compute_wav_energy_bins
-                e_bins = compute_wav_energy_bins(wav_path, bin_sec=0.5)
-                if e_bins:
-                    b0 = max(0, int(trim_start / 0.5))
-                    b1 = min(len(e_bins), max(b0 + 1, int(trim_end / 0.5)))
-                    local_bins = e_bins[b0:b1]
-                    if local_bins:
-                        peak_i = int(np.argmax(local_bins))
-                        beat_times.append(round(min(out_duration - 0.3, peak_i * 0.5), 3))
-
         effects_proc = EffectsProcessor(
             target_w,
             target_h,
@@ -2210,7 +2337,20 @@ class EditorService:
             # Keep captions clean over the gameplay lower split or near split seam without colliding HUD
             sub_y0 = max(min_sub_top, min(max_safe_sub_y0, int(target_h * max(sub_y_pct, 0.72)) - sub_strip_h // 2))
         else:
-            sub_y0 = max(min_sub_top, min(max_safe_sub_y0, int(target_h * sub_y_pct) - sub_strip_h // 2))
+            eff_sub_y_pct = sub_y_pct
+            if not use_split_screen and not vis.get("has_explicit_sub_y") and sub_enabled and video_path.exists():
+                try:
+                    t_samples = [
+                        trim_start + max(0.05, span_dur * frac)
+                        for frac in (0.18, 0.5, 0.82)
+                    ]
+                    raw_boxes = list(sample_faces(video_path, t_samples))
+                    portrait_boxes = [b for b in raw_boxes if b[0] <= 0.78 and b[2] >= 0.22]
+                    if portrait_boxes:
+                        eff_sub_y_pct = max(0.40, min(0.80, float(caption_position(sub_y_pct, portrait_boxes))))
+                except Exception:
+                    eff_sub_y_pct = sub_y_pct
+            sub_y0 = max(min_sub_top, min(max_safe_sub_y0, int(target_h * eff_sub_y_pct) - sub_strip_h // 2))
 
         top_overlay = _render_top_overlay_strip(
             target_w,
@@ -2848,3 +2988,149 @@ class EditorService:
         if not ok_enc:
             raise RuntimeError("Failed to encode live preview frame.")
         return bytes(buf)
+
+    def get_clip_waveform(self, clip_id: int, bins: int = 120) -> dict[str, Any]:
+        """Compute normalized waveform peaks, keep segments, and planned SFX events for timeline UI."""
+        eff_bins = max(24, min(400, int(bins)))
+        with self.db.session() as session:
+            clip = session.get(Clip, clip_id)
+            if not clip:
+                raise KeyError(f"Clip {clip_id} not found.")
+            src = session.get(SourceMedia, clip.source_id)
+            if not src:
+                raise KeyError(f"Source {clip.source_id} not found.")
+            tpl = session.get(EditingTemplate, clip.template_id) if clip.template_id else None
+            if not tpl:
+                tpl = session.scalar(select(EditingTemplate).where(EditingTemplate.is_default.is_(True)))
+            campaign = session.get(Campaign, clip.campaign_id) if clip.campaign_id else None
+            vis = self._resolve_clip_visual_config(tpl, clip, campaign)
+            segments = session.scalars(
+                select(TranscriptSegment)
+                .where(
+                    TranscriptSegment.source_id == src.id,
+                    TranscriptSegment.end_sec >= clip.trim_start_sec,
+                    TranscriptSegment.start_sec <= clip.trim_end_sec,
+                )
+                .order_by(TranscriptSegment.segment_index)
+            )
+            words = [w for seg in segments for w in json.loads(seg.words_json or "[]")]
+            wav_path = Path(src.audio_wav_path) if src.audio_wav_path else None
+            keeps, remapped = compute_keep_segments(
+                words,
+                wav_path,
+                clip.trim_start_sec,
+                clip.trim_end_sec,
+                remove_silence=clip.remove_silence,
+                min_silence_ms=tpl.min_silence_ms if tpl else 750,
+                silence_threshold_db=tpl.silence_threshold_db if tpl else -38.0,
+                pad_ms=tpl.silence_pad_ms if tpl else 160,
+            )
+            if clip.captions_override_json:
+                remapped = json.loads(clip.captions_override_json)
+            trim_s = float(clip.trim_start_sec)
+            trim_e = float(clip.trim_end_sec)
+            out_dur = max(0.2, float(keeps[-1].out_end if keeps else (trim_e - trim_s)))
+            raw_samples: np.ndarray | None = None
+            if wav_path and wav_path.exists():
+                try:
+                    with wave.open(str(wav_path), "rb") as wf:
+                        sr = wf.getframerate()
+                        ch = max(1, wf.getnchannels())
+                        n_frames = wf.getnframes()
+                        segments_samples: list[np.ndarray] = []
+                        for k in keeps:
+                            s0 = max(0, min(n_frames, int(k.src_start * sr)))
+                            s1 = max(s0, min(n_frames, int(k.src_end * sr)))
+                            if s1 > s0:
+                                wf.setpos(s0)
+                                raw = wf.readframes(s1 - s0)
+                                arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                                if ch > 1:
+                                    arr = arr.reshape(-1, ch).mean(axis=1)
+                                segments_samples.append(arr)
+                        if segments_samples:
+                            raw_samples = np.concatenate(segments_samples)
+                except Exception as exc:
+                    logger.warning("Failed to compute WAV waveform for clip %s: %s", clip_id, exc)
+            else:
+                try:
+                    ffmpeg_bin = detect_hardware(self.settings.hardware_profile).ffmpeg_path
+                    src_media_path = verify_source_file(src)
+                    segments_samples = []
+                    for k in keeps:
+                        dur_k = max(0.05, k.src_end - k.src_start)
+                        proc = subprocess.run(
+                            [
+                                ffmpeg_bin,
+                                "-hide_banner",
+                                "-loglevel",
+                                "error",
+                                "-ss",
+                                f"{k.src_start:.3f}",
+                                "-t",
+                                f"{dur_k:.3f}",
+                                "-i",
+                                str(src_media_path),
+                                "-vn",
+                                "-ac",
+                                "1",
+                                "-ar",
+                                "8000",
+                                "-f",
+                                "s16le",
+                                "pipe:1",
+                            ],
+                            capture_output=True,
+                            timeout=10,
+                        )
+                        if proc.returncode == 0 and proc.stdout:
+                            segments_samples.append(
+                                np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+                            )
+                    if segments_samples:
+                        raw_samples = np.concatenate(segments_samples)
+                except Exception as exc:
+                    logger.warning("Failed to compute FFmpeg pipe waveform for clip %s: %s", clip_id, exc)
+
+        peaks = [0.08] * eff_bins
+
+        if raw_samples is not None and len(raw_samples):
+            total_n = len(raw_samples)
+            bin_raw = np.zeros(eff_bins, dtype=np.float32)
+            for idx in range(eff_bins):
+                a0 = int((idx / eff_bins) * total_n)
+                a1 = max(a0 + 1, int(((idx + 1) / eff_bins) * total_n))
+                sl = raw_samples[a0:min(total_n, a1)]
+                if len(sl):
+                    bin_raw[idx] = float(np.sqrt(np.mean(sl * sl)))
+            max_val = float(np.max(bin_raw))
+            if max_val > 1e-5:
+                peaks = [round(min(1.0, float(v / max_val)), 4) for v in bin_raw]
+
+        sfx_events = plan_sfx_events(
+            duration_sec=out_dur,
+            cut_times=[round(k.out_end, 3) for k in keeps[:-1]],
+            beat_times=[],
+            has_hook=bool(vis["hook_text"] and vis["hook_style"] != "none"),
+            cfg=vis["sound"],
+        )
+        return {
+            "clip_id": clip_id,
+            "duration_sec": round(out_dur, 3),
+            "bins": eff_bins,
+            "peaks": peaks,
+            "keeps": [
+                {
+                    "src_start": round(k.src_start, 3),
+                    "src_end": round(k.src_end, 3),
+                    "out_start": round(k.out_start, 3),
+                    "out_end": round(k.out_end, 3),
+                }
+                for k in keeps
+            ],
+            "sfx_events": [
+                {"kind": ev["name"], "time_sec": round(ev["t"], 3), "gain_db": ev["gain_db"]}
+                for ev in sfx_events
+            ],
+            "sound_design": vis["sound"].to_dict(),
+        }

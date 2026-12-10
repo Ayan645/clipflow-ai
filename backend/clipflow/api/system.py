@@ -178,3 +178,40 @@ def get_editorial_font(filename: str, ctx: AppContainer = Depends(get_ctx)):
     if fonts_dir not in target.parents or not target.exists() or target.suffix.lower() not in {".ttf", ".otf"}:
         raise HTTPException(status_code=404, detail="Font file not found")
     return FileResponse(path=str(target), media_type="font/ttf")
+
+
+_SAMPLE_PREVIEW_FILES = {
+    "before_legacy_karaoke": "before_legacy_karaoke.mp4",
+    "before": "before_legacy_karaoke.mp4",
+    "modern_podcast": "after_modern_podcast.mp4",
+    "cinematic_editorial": "after_cinematic_editorial.mp4",
+    "documentary": "after_documentary.mp4",
+    "luxury_editorial": "after_luxury_editorial.mp4",
+    "vintage_film": "after_vintage_film.mp4",
+    "streamer_reaction": "after_streamer_reaction.mp4",
+    "gaming": "after_gaming_facecam_split.mp4",
+    "gaming_facecam_split": "after_gaming_facecam_split.mp4",
+    "kinetic_typography": "after_kinetic_typography.mp4",
+    "emotional_storytelling": "after_emotional_storytelling.mp4",
+    "business_executive": "after_business_executive.mp4",
+    "minimalist": "after_minimalist.mp4",
+}
+
+
+@router.get("/sample-preview/{preset_key}")
+def get_sample_preview(preset_key: str, ctx: AppContainer = Depends(get_ctx)):
+    clean_key = preset_key.lower().strip().replace(" ", "_").replace("-", "_")
+    filename = _SAMPLE_PREVIEW_FILES.get(clean_key)
+    if not filename:
+        raise HTTPException(status_code=404, detail=f"Sample preview '{preset_key}' not found")
+    for root in (ctx.settings.base_dir / "samples", Path(__file__).resolve().parents[3] / "samples"):
+        samples_dir = root.resolve()
+        candidate = (samples_dir / filename).resolve()
+        if samples_dir in candidate.parents and candidate.exists():
+            return FileResponse(path=str(candidate), media_type="video/mp4")
+    if clean_key == "minimalist":
+        for root in (ctx.settings.base_dir / "samples", Path(__file__).resolve().parents[3] / "samples"):
+            fallback = (root / "after_documentary.mp4").resolve()
+            if fallback.exists():
+                return FileResponse(path=str(fallback), media_type="video/mp4")
+    raise HTTPException(status_code=404, detail="Sample video file not found on disk")

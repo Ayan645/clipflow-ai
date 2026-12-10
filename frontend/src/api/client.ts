@@ -122,6 +122,21 @@ export const api = {
     apiFetch<any>("/api/clips", { method: "POST", body: JSON.stringify(body) }),
   updateClip: (clipId: number, body: any) =>
     apiFetch<any>(`/api/clips/${clipId}`, { method: "PATCH", body: JSON.stringify(body) }),
+  getClipWaveform: (clipId: number, bins = 120) =>
+    apiFetch<any>(`/api/clips/${clipId}/waveform?bins=${bins}`),
+  runClipQC: (clipId: number) =>
+    apiFetch<any>(`/api/clips/${clipId}/qc`, { method: "POST" }),
+  nlEditClip: (clipId: number, instruction: string, apply = false) =>
+    apiFetch<any>(`/api/clips/${clipId}/nl-edit`, {
+      method: "POST",
+      body: JSON.stringify({ instruction, apply }),
+    }),
+  undoClip: (clipId: number) =>
+    apiFetch<any>(`/api/clips/${clipId}/undo`, { method: "POST" }),
+  redoClip: (clipId: number) =>
+    apiFetch<any>(`/api/clips/${clipId}/redo`, { method: "POST" }),
+  getDailyBrief: () => apiFetch<any>("/api/campaigns/daily-brief"),
+  getAccountStatus: () => apiFetch<any>("/api/distribution/account-status"),
   renderClip: (clipId: number, quality: "draft" | "final" = "final") =>
     apiFetch<any>(`/api/clips/${clipId}/render?async_job=true&quality=${quality}`, { method: "POST" }),
   batchClipAction: (body: {

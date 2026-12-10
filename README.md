@@ -53,12 +53,14 @@ It is engineered specifically to run fast and lean on an **8 GB Apple MacBook Ai
 
 ## Documentation & Audit Reports
 
+- [CODEX_PROGRESS.md](CODEX_PROGRESS.md) — Codex handover recovery, production integration summary, test & benchmark status
 - [PHASE2_PROGRESS.md](PHASE2_PROGRESS.md) — Phase 2A–2G checklist
 - [PHASE2_AUDIT.md](PHASE2_AUDIT.md) — Baseline review & 10 confirmed technical fixes
 - [AUDIT_REPORT.md](AUDIT_REPORT.md) — Pre-Phase-2 and follow-up engineering audit
 - [PRODUCT_AUDIT.md](PRODUCT_AUDIT.md) — Implemented vs tested vs mocked vs credential-gated summary & QA findings
 - [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) — Measured M1 timing, RAM RSS, HDR/SDR & sample render benchmarks
 - [CAMPAIGN_INTEGRATIONS.md](CAMPAIGN_INTEGRATIONS.md) — Marketplace integration matrix & compliance boundaries
+- [third_party/editing-references/README.md](third_party/editing-references/README.md) — Open-source reference implementation notes & MIT/Apache-2.0 attributions
 
 ---
 

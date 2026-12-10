@@ -18,6 +18,7 @@ import cv2
 import numpy as np
 
 from clipflow.core.effects import EffectsConfig, build_default_effects_for_style
+from clipflow.core.sound_design import SoundDesignConfig, build_default_sound_for_style
 from clipflow.db.models import Campaign, EditingTemplate, MomentCandidate
 
 
@@ -131,6 +132,7 @@ class DirectorDecision:
     preserve_original_edit: bool
     allow_broll: bool
     overlay_allowed: bool
+    sound: SoundDesignConfig
     director_notes: list[str]
     campaign_overrides: list[str]
 
@@ -202,6 +204,52 @@ class EditingDirector:
                 overrides.append("Disabled color LUT/grading per campaign rule")
 
         return eff, out_broll, out_overlay, out_punch, overrides
+
+    def apply_sound_guardrails(
+        self,
+        campaign: Campaign | None,
+        sound: SoundDesignConfig,
+        *,
+        preserve_original_edit: bool = False,
+    ) -> tuple[SoundDesignConfig, list[str]]:
+        """Enforce campaign audio rules (music_policy, editing_rules) without altering dialogue sync."""
+        overrides: list[str] = []
+        snd = SoundDesignConfig.from_dict(sound.to_dict())
+        if preserve_original_edit:
+            snd.sound_design_enabled = False
+            snd.background_music_path = None
+            snd.ambient_bed_intensity = 0.0
+            overrides.append("Preserved original source audio (disabled added SFX/music)")
+            return snd, overrides
+
+        if campaign is None:
+            return snd, overrides
+
+        rules_blob = f"{campaign.footage_rules or ''} {campaign.editing_rules or ''}".lower()
+        music_policy = (campaign.music_policy or "").strip().lower()
+        if music_policy == "original_only" or any(
+            k in rules_blob for k in ("no background music", "no music", "original audio only", "no external audio")
+        ):
+            if snd.background_music_path:
+                snd.background_music_path = None
+                overrides.append("Disabled added background music (campaign requires original audio only)")
+        if any(
+            k in rules_blob
+            for k in (
+                "no sound effects",
+                "no sfx",
+                "no added music or sound effects",
+                "no added sound effects",
+                "original audio only",
+                "no effects",
+                "unmodified",
+            )
+        ):
+            if snd.sound_design_enabled or snd.ambient_bed_intensity > 0.0:
+                snd.sound_design_enabled = False
+                snd.ambient_bed_intensity = 0.0
+                overrides.append("Disabled added SFX/ambient bed per campaign editing rules")
+        return snd, overrides
 
     def direct_clip(
         self,
@@ -339,6 +387,13 @@ class EditingDirector:
             overlay_allowed=overlay_allowed,
             punch_in_zoom=punch,
         )
+        sound_default = build_default_sound_for_style(style)
+        sound_final, snd_overrides = self.apply_sound_guardrails(
+            campaign,
+            sound_default,
+            preserve_original_edit=eff_final.preserve_original_edit,
+        )
+        overrides.extend(snd_overrides)
 
         hook_text = "" if hook_style == "none" else build_concise_hook_suggestion(moment, fallback_title)
         return DirectorDecision(
@@ -352,6 +407,7 @@ class EditingDirector:
             preserve_original_edit=eff_final.preserve_original_edit,
             allow_broll=allow_broll,
             overlay_allowed=overlay_allowed,
+            sound=sound_final,
             director_notes=notes,
             campaign_overrides=overrides,
         )

@@ -277,6 +277,7 @@ class AutopilotService:
                             "subtitle_style": decision.subtitle_style,
                             "punch_in_zoom": decision.punch_in_zoom,
                             "effects": decision.effects.to_dict(),
+                            "sound_design": decision.sound.to_dict(),
                         },
                     }
                 with self.db.session(immediate=True) as session:

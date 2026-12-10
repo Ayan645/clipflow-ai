@@ -586,6 +586,11 @@ TIMESTAMPED TRANSCRIPT WINDOW:
         emotion_cues = ("crazy", "insane", "heartbreaking", "proud", "terrified", "love", "hate", "honestly", "dil", "emotional")
         reaction_cues = ("bro", "what", "no way", "oh my god", "wait", "chat", "haha", "lmao", "what the", "arre", "bhai", "kya")
         gaming_cues = ("clutch", "headshot", "ace", "squad", "respawn", "boss", "win", "match", "lobby", "level", "damage", "rank")
+        revelation_cues = (
+            "turns out", "plot twist", "nobody knew", "unexpected", "what happened next",
+            "wait until", "revealed", "asli sach", "sabse bada",
+        )
+        promo_ad_cues = ("shop now", "use my code", "limited time offer", "link in bio", "discount code")
 
         campaign_keywords: set[str] = set()
         forbidden_words: set[str] = set()
@@ -626,6 +631,8 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                 emotion_hits = sum(1 for cue in emotion_cues if cue in lower_text)
                 reaction_hits = sum(1 for cue in reaction_cues if cue in lower_text)
                 gaming_hits = sum(1 for cue in gaming_cues if cue in lower_text)
+                rev_hits = sum(1 for cue in revelation_cues if cue in lower_text)
+                promo_hits = sum(1 for cue in promo_ad_cues if cue in lower_text)
 
                 # Evaluate opening 3s hook punchiness and payoff resolution at closing sentence
                 payoff_cues = (
@@ -638,6 +645,7 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                 closing_text = collected[-1].text.strip().lower()
                 opening_hook_bonus = 6.0 if ("?" in opening_text or "!" in opening_text or any(c in opening_text for c in hook_cues)) else 0.0
                 payoff_bonus = 7.0 if any(p in closing_text for p in payoff_cues) else 0.0
+                promo_penalty = 14.0 if (promo_hits >= 1 and dur < 22.0) else 0.0
 
                 word_count = len(full_text.split())
                 wps = word_count / max(1.0, dur)
@@ -666,19 +674,24 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                 elif num_hits >= 2:
                     category = "surprising_fact"
 
-                standalone = 60.0 + (14.0 if last_char in ".!?।" else 0.0) + (8.0 if 25 <= dur <= 50 else 0.0) + payoff_bonus
+                standalone = 60.0 + (14.0 if last_char in ".!?।" else 0.0) + (8.0 if 25 <= dur <= 50 else 0.0) + payoff_bonus - promo_penalty
                 if first_text.startswith(("and ", "so ", "but ", "aur ", "toh ", "because ")):
                     standalone -= 12.0
                 retention = min(
                     96.0,
-                    48.0
-                    + hook_hits * 8.0
-                    + opening_hook_bonus
-                    + delivery_bonus
-                    + num_hits * 3.5
-                    + (energy_score - 50.0) * 0.35
-                    + reaction_bonus * 0.65
-                    + visual_pacing_bonus,
+                    max(
+                        12.0,
+                        48.0
+                        + hook_hits * 8.0
+                        + rev_hits * 4.5
+                        + opening_hook_bonus
+                        + delivery_bonus
+                        + num_hits * 3.5
+                        + (energy_score - 50.0) * 0.35
+                        + reaction_bonus * 0.65
+                        + visual_pacing_bonus
+                        - promo_penalty,
+                    ),
                 )
 
                 relevance = 72.0

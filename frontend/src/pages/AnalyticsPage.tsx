@@ -104,10 +104,11 @@ export function AnalyticsPage({ clips, analytics, onRefresh }: AnalyticsPageProp
           <div className="stat-sub">Eligibility rate: {totals.eligibility_rate_pct || 0}%</div>
         </div>
         <div className="card">
-          <div className="stat-label">Estimated / Approved / Paid</div>
+          <div className="stat-label">Potential / Submitted / Approved / Paid</div>
           <div className="stat-value">${Number(totals.paid_usd || 0).toFixed(2)} paid</div>
           <div className="stat-sub">
-            Net after API (${Number(totals.api_expenses_usd || 0).toFixed(3)}): $
+            Pot: ${Number(totals.potential_usd || 0).toFixed(2)} • Sub: ${Number(totals.submitted_usd || 0).toFixed(2)} •
+            Appr: ${Number(totals.approved_usd || 0).toFixed(2)} • Net: $
             {Number(totals.net_after_api_usd ?? totals.paid_usd ?? 0).toFixed(2)}
           </div>
         </div>

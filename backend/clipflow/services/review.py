@@ -103,7 +103,81 @@ class ReviewService:
             data["source_words"] = source_words
             return data
 
-    def update_clip(self, clip_id: int, updates: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _extract_history_and_clean_style(raw_json: str | None) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
+        try:
+            parsed = json.loads(raw_json or "{}")
+            if not isinstance(parsed, dict):
+                parsed = {}
+        except Exception:
+            parsed = {}
+        raw_hist = parsed.pop("_history", None)
+        hist = {
+            "undo": list(raw_hist.get("undo", [])) if isinstance(raw_hist, dict) else [],
+            "redo": list(raw_hist.get("redo", [])) if isinstance(raw_hist, dict) else [],
+        }
+        return hist, parsed
+
+    @classmethod
+    def _capture_clip_snapshot(cls, clip: Clip) -> dict[str, Any]:
+        _, clean_style = cls._extract_history_and_clean_style(getattr(clip, "style_overrides_json", None))
+        return {
+            "trim_start_sec": clip.trim_start_sec,
+            "trim_end_sec": clip.trim_end_sec,
+            "crop_mode": clip.crop_mode,
+            "crop_x_bias": clip.crop_x_bias,
+            "remove_silence": clip.remove_silence,
+            "disclosure_text_override": clip.disclosure_text_override,
+            "captions_override_json": clip.captions_override_json,
+            "template_id": clip.template_id,
+            "campaign_id": clip.campaign_id,
+            "platform_target": getattr(clip, "platform_target", "universal_vertical"),
+            "render_quality": getattr(clip, "render_quality", "final"),
+            "hook_text": getattr(clip, "hook_text", None),
+            "hook_style": getattr(clip, "hook_style", "animated_headline"),
+            "hook_duration_sec": getattr(clip, "hook_duration_sec", 2.5),
+            "style_overrides": clean_style,
+        }
+
+    @staticmethod
+    def _encode_style_with_history(clean_style: dict[str, Any], hist: dict[str, list[dict[str, Any]]]) -> str | None:
+        payload = dict(clean_style)
+        if hist.get("undo") or hist.get("redo"):
+            payload["_history"] = {
+                "undo": hist.get("undo", [])[-25:],
+                "redo": hist.get("redo", [])[-25:],
+            }
+        return json.dumps(payload, sort_keys=True) if payload else None
+
+    @classmethod
+    def _apply_clip_snapshot(cls, clip: Clip, snap: dict[str, Any], hist: dict[str, list[dict[str, Any]]]) -> None:
+        clip.trim_start_sec = float(snap["trim_start_sec"])
+        clip.trim_end_sec = float(snap["trim_end_sec"])
+        clip.crop_mode = str(snap["crop_mode"])
+        clip.crop_x_bias = float(snap["crop_x_bias"])
+        clip.remove_silence = bool(snap["remove_silence"])
+        clip.disclosure_text_override = snap.get("disclosure_text_override")
+        clip.captions_override_json = snap.get("captions_override_json")
+        clip.template_id = snap.get("template_id")
+        clip.campaign_id = snap.get("campaign_id")
+        clip.platform_target = str(snap.get("platform_target") or "universal_vertical")
+        clip.render_quality = str(snap.get("render_quality") or "final")
+        clip.hook_text = snap.get("hook_text")
+        clip.hook_style = str(snap.get("hook_style") or "animated_headline")
+        clip.hook_duration_sec = float(snap.get("hook_duration_sec") or 2.5)
+        clip.style_overrides_json = cls._encode_style_with_history(dict(snap.get("style_overrides") or {}), hist)
+        clip.render_status = "draft"
+        clip.output_video_path = None
+        clip.thumbnail_path = None
+        clip.rendered_width = clip.rendered_height = None
+        clip.encoder_used = None
+        clip.rendered_duration_sec = None
+        clip.review_status = "pending_review"
+        clip.compliance_status = "unchecked"
+        clip.approved_by = None
+        clip.approved_at = None
+
+    def update_clip(self, clip_id: int, updates: dict[str, Any], *, record_history: bool = True) -> dict[str, Any]:
         structural_fields = {
             "trim_start_sec",
             "trim_end_sec",
@@ -135,6 +209,8 @@ class ReviewService:
             EditorService.guard_distribution_edit(session, clip_id)
             if clip.render_status == "rendering":
                 raise ValueError("Wait for the active render before editing this clip.")
+            hist, clean_style_before = self._extract_history_and_clean_style(getattr(clip, "style_overrides_json", None))
+            pre_snapshot = self._capture_clip_snapshot(clip)
             timeline_changed = any(
                 key in updates and updates[key] is not None and updates[key] != getattr(clip, key)
                 for key in ("trim_start_sec", "trim_end_sec", "remove_silence", "template_id")
@@ -154,9 +230,10 @@ class ReviewService:
                 ):
                     continue
                 if key == "style_overrides":
-                    new_json = json.dumps(val, sort_keys=True) if val else None
-                    if new_json != getattr(clip, "style_overrides_json", None):
-                        clip.style_overrides_json = new_json
+                    clean_val = {k: v for k, v in (val or {}).items() if k != "_history"} if val else {}
+                    if clean_val != clean_style_before:
+                        clip.style_overrides_json = self._encode_style_with_history(clean_val, hist)
+                        clean_style_before = clean_val
                         changed_structural = True
                     continue
                 if key == "hashtags":
@@ -188,6 +265,11 @@ class ReviewService:
             if clip.trim_start_sec < 0 or clip.trim_end_sec > src.duration_sec + 0.001:
                 raise ValueError("Trim must lie inside the source duration.")
             if changed_structural:
+                if record_history:
+                    hist["undo"].append(pre_snapshot)
+                    hist["undo"] = hist["undo"][-25:]
+                    hist["redo"] = []
+                    clip.style_overrides_json = self._encode_style_with_history(clean_style_before, hist)
                 clip.render_status = "draft"
                 clip.output_video_path = None
                 clip.thumbnail_path = None
@@ -200,6 +282,40 @@ class ReviewService:
                 clip.approved_by = None
                 clip.approved_at = None
 
+            session.flush()
+            session.refresh(clip)
+            return EditorService.serialize_clip(clip)
+
+    def undo_clip_edit(self, clip_id: int) -> dict[str, Any]:
+        with self.db.session(immediate=True) as session:
+            clip = session.get(Clip, clip_id)
+            if not clip:
+                raise KeyError(f"Clip {clip_id} not found.")
+            EditorService.guard_distribution_edit(session, clip_id)
+            hist, _ = self._extract_history_and_clean_style(getattr(clip, "style_overrides_json", None))
+            if not hist["undo"]:
+                raise ValueError("Nothing left to undo on this clip.")
+            current_snap = self._capture_clip_snapshot(clip)
+            prev_snap = hist["undo"].pop()
+            hist["redo"].append(current_snap)
+            self._apply_clip_snapshot(clip, prev_snap, hist)
+            session.flush()
+            session.refresh(clip)
+            return EditorService.serialize_clip(clip)
+
+    def redo_clip_edit(self, clip_id: int) -> dict[str, Any]:
+        with self.db.session(immediate=True) as session:
+            clip = session.get(Clip, clip_id)
+            if not clip:
+                raise KeyError(f"Clip {clip_id} not found.")
+            EditorService.guard_distribution_edit(session, clip_id)
+            hist, _ = self._extract_history_and_clean_style(getattr(clip, "style_overrides_json", None))
+            if not hist["redo"]:
+                raise ValueError("Nothing left to redo on this clip.")
+            current_snap = self._capture_clip_snapshot(clip)
+            next_snap = hist["redo"].pop()
+            hist["undo"].append(current_snap)
+            self._apply_clip_snapshot(clip, next_snap, hist)
             session.flush()
             session.refresh(clip)
             return EditorService.serialize_clip(clip)
@@ -415,6 +531,14 @@ class ReviewService:
                     })
 
                 music_policy = (campaign.music_policy or "").strip().lower()
+                style_ov_chk = json.loads(getattr(clip, "style_overrides_json", "") or "{}") if getattr(clip, "style_overrides_json", None) else {}
+                snd_chk = style_ov_chk.get("sound_design") or style_ov_chk.get("sound") or {}
+                if music_policy == "original_only" and snd_chk.get("background_music_path"):
+                    checks.append({
+                        "rule_id": "music_prohibited_by_campaign",
+                        "severity": "error",
+                        "message": "Added background music configured, but campaign requires original audio only.",
+                    })
                 if music_policy in {"", "unknown", "tbd", "unverified"}:
                     checks.append({
                         "rule_id": "music_policy",

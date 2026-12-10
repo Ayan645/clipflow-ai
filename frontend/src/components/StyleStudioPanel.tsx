@@ -2,6 +2,26 @@ import React, { useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import { ClipItem, EditingTemplate, EffectsProfile } from "../types";
 
+export interface SoundDesignDraft {
+  sound_design_enabled: boolean;
+  sfx_intensity: number;
+  whoosh_on_cuts: boolean;
+  film_burn_sfx: boolean;
+  impact_on_hooks: boolean;
+  dialogue_enhance: boolean;
+  denoise_enabled: boolean;
+}
+
+export const DEFAULT_SOUND_DRAFT: SoundDesignDraft = {
+  sound_design_enabled: false,
+  sfx_intensity: 0.4,
+  whoosh_on_cuts: true,
+  film_burn_sfx: true,
+  impact_on_hooks: true,
+  dialogue_enhance: true,
+  denoise_enabled: false,
+};
+
 export interface StyleDraftState {
   templateId: string;
   subtitleStyle: string;
@@ -18,6 +38,8 @@ export interface StyleDraftState {
   hookStyle: string;
   hookDurationSec: number;
   effects: EffectsProfile;
+  graphicsRenderer?: "editorial" | "browser";
+  soundDesign?: SoundDesignDraft;
 }
 
 export const EMPTY_EFFECTS: EffectsProfile = {
@@ -250,6 +272,8 @@ interface StyleStudioPanelProps {
   clip: ClipItem;
   templates: EditingTemplate[];
   state: StyleDraftState;
+  simpleMode?: boolean;
+  recommendedStyle?: string | null;
   onChange: (next: StyleDraftState) => void;
   onPreviewReady: (objectUrl: string) => void;
   onPresetSaved: () => Promise<void>;
@@ -259,6 +283,8 @@ export function StyleStudioPanel({
   clip,
   templates,
   state,
+  simpleMode = false,
+  recommendedStyle = "modern_podcast",
   onChange,
   onPreviewReady,
   onPresetSaved,
@@ -269,6 +295,29 @@ export function StyleStudioPanel({
   const [presetName, setPresetName] = useState("");
   const [savingPreset, setSavingPreset] = useState(false);
   const [studioMsg, setStudioMsg] = useState<string | null>(null);
+  const [galleryPresetKey, setGalleryPresetKey] = useState<string | null>(null);
+  const [favStyles, setFavStyles] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem("clipflow_fav_styles");
+      return raw ? JSON.parse(raw) : ["modern_podcast", "cinematic_editorial"];
+    } catch {
+      return ["modern_podcast", "cinematic_editorial"];
+    }
+  });
+
+  function toggleFavStyle(key: string) {
+    setFavStyles((prev) => {
+      const next = prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key];
+      try {
+        localStorage.setItem("clipflow_fav_styles", JSON.stringify(next));
+      } catch {
+        // ignore storage restrictions
+      }
+      return next;
+    });
+  }
+
+  const snd = state.soundDesign || DEFAULT_SOUND_DRAFT;
 
   const clipDur = Math.max(1.0, clip.trim_end_sec - clip.trim_start_sec);
 
@@ -417,21 +466,123 @@ export function StyleStudioPanel({
       {studioMsg && <div className="alert alert-info">{studioMsg}</div>}
 
       <div className="style-preset-grid">
-        {PRESET_CARDS.map((card) => (
-          <button
-            type="button"
-            key={card.key}
-            className={`style-preset-card ${state.subtitleStyle === card.key ? "active" : ""}`}
-            style={{ background: card.bg, color: card.textColor }}
-            onClick={() => selectPreset(card)}
-          >
-            <div className="style-preset-sample">{card.renderSample()}</div>
-            <div className="style-preset-meta" style={{ color: card.key === "luxury_editorial" ? "#4b4b45" : "#94a3b8" }}>
-              {card.label}
+        {PRESET_CARDS.map((card) => {
+          const isFav = favStyles.includes(card.key);
+          const isRec = recommendedStyle === card.key;
+          return (
+            <div
+              key={card.key}
+              className={`style-preset-card ${state.subtitleStyle === card.key ? "active" : ""}`}
+              style={{
+                background: card.bg,
+                color: card.textColor,
+                position: "relative",
+                display: "flex",
+                flexDirection: "column",
+                justifyContent: "space-between",
+                cursor: "pointer",
+              }}
+              onClick={() => selectPreset(card)}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", width: "100%" }}>
+                {isRec ? (
+                  <span className="badge badge-blue" style={{ fontSize: 9, padding: "1px 5px" }}>
+                    Recommended
+                  </span>
+                ) : (
+                  <span />
+                )}
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleFavStyle(card.key);
+                  }}
+                  title={isFav ? "Remove favorite" : "Favorite preset"}
+                  style={{
+                    background: "transparent",
+                    border: "none",
+                    cursor: "pointer",
+                    color: isFav ? "#facc15" : "rgba(148,163,184,0.65)",
+                    fontSize: 13,
+                    padding: 0,
+                  }}
+                >
+                  {isFav ? "★" : "☆"}
+                </button>
+              </div>
+              <div className="style-preset-sample">{card.renderSample()}</div>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
+                <span
+                  className="style-preset-meta"
+                  style={{ color: card.key === "luxury_editorial" ? "#4b4b45" : "#94a3b8" }}
+                >
+                  {card.label}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ fontSize: 10, padding: "1px 6px" }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setGalleryPresetKey(galleryPresetKey === card.key ? null : card.key);
+                  }}
+                >
+                  Sample
+                </button>
+              </div>
             </div>
-          </button>
-        ))}
+          );
+        })}
       </div>
+
+      {galleryPresetKey && (
+        <div
+          style={{
+            marginTop: 10,
+            marginBottom: 12,
+            padding: 12,
+            borderRadius: 10,
+            background: "#0b1120",
+            border: "1px solid #0284c7",
+          }}
+        >
+          <div className="row-flex" style={{ justifyContent: "space-between", marginBottom: 8 }}>
+            <strong style={{ fontSize: 13 }}>
+              Real Rendered Before vs After Preview: {galleryPresetKey.replace(/_/g, " ")}
+            </strong>
+            <button type="button" className="btn btn-sm" onClick={() => setGalleryPresetKey(null)}>
+              Close Video Gallery
+            </button>
+          </div>
+          <div className="grid-2">
+            <div>
+              <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>Before (Legacy Yellow Box)</div>
+              <video
+                key={`before-${galleryPresetKey}`}
+                controls
+                muted
+                loop
+                style={{ width: "100%", maxHeight: 320, borderRadius: 8, background: "#000" }}
+                src="/api/system/sample-preview/before_legacy_karaoke"
+              />
+            </div>
+            <div>
+              <div style={{ fontSize: 11, color: "#38bdf8", marginBottom: 4 }}>
+                After ({galleryPresetKey.replace(/_/g, " ")})
+              </div>
+              <video
+                key={`after-${galleryPresetKey}`}
+                controls
+                muted
+                loop
+                style={{ width: "100%", maxHeight: 320, borderRadius: 8, background: "#000" }}
+                src={`/api/system/sample-preview/${galleryPresetKey}`}
+              />
+            </div>
+          </div>
+        </div>
+      )}
 
       <div className="form-grid">
         <div className="field">
@@ -665,6 +816,65 @@ export function StyleStudioPanel({
             />
             Preserve already-edited promotional source (disable all automatic grading, grain, burns, and zooms)
           </label>
+
+          <div
+            style={{
+              marginTop: 12,
+              paddingTop: 10,
+              borderTop: "1px solid var(--border)",
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
+              gap: 10,
+            }}
+          >
+            <div className="field">
+              <label>Sound Design &amp; Audio Polish</label>
+              <label className="row-flex" style={{ fontSize: 12, marginBottom: 4 }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(snd.sound_design_enabled)}
+                  onChange={(e) =>
+                    onChange({
+                      ...state,
+                      soundDesign: { ...snd, sound_design_enabled: e.target.checked },
+                    })
+                  }
+                />
+                Sync subtle SFX (film burns, hooks, cuts)
+              </label>
+              <input
+                type="range"
+                min="0.1"
+                max="1"
+                step="0.05"
+                disabled={!snd.sound_design_enabled}
+                value={snd.sfx_intensity}
+                onChange={(e) =>
+                  onChange({
+                    ...state,
+                    soundDesign: { ...snd, sfx_intensity: Number(e.target.value) },
+                  })
+                }
+              />
+            </div>
+            {!simpleMode && (
+              <div className="field">
+                <label>Graphics Renderer (Advanced Mode)</label>
+                <select
+                  value={state.graphicsRenderer || "editorial"}
+                  onChange={(e) =>
+                    onChange({
+                      ...state,
+                      graphicsRenderer: e.target.value === "browser" ? "browser" : "editorial",
+                    })
+                  }
+                >
+                  <option value="editorial">Editorial Engine (Fast M1 Default)</option>
+                  <option value="browser">Browser Motion Graphics (Chrome Playwright)</option>
+                </select>
+              </div>
+            )}
+          </div>
         </div>
       )}
 

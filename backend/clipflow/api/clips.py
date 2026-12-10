@@ -13,6 +13,7 @@ from clipflow.api.schemas import (
     ClipPreviewFrameRequest,
     ClipRejectRequest,
     ClipUpdateRequest,
+    NLCommandRequest,
 )
 from clipflow.container import AppContainer
 from clipflow.db.models import Clip
@@ -83,6 +84,52 @@ def graphics_timeline(clip_id: int, ctx: AppContainer = Depends(get_ctx)):
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
+
+
+@router.get("/{clip_id}/waveform")
+def clip_waveform(clip_id: int, bins: int = 120, ctx: AppContainer = Depends(get_ctx)):
+    try:
+        return ctx.editor.get_clip_waveform(clip_id, bins=bins)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post("/{clip_id}/qc")
+def inspect_clip_qc(clip_id: int, ctx: AppContainer = Depends(get_ctx)):
+    try:
+        return ctx.qc.inspect_clip(clip_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post("/{clip_id}/nl-edit")
+def nl_edit_clip(clip_id: int, req: NLCommandRequest, ctx: AppContainer = Depends(get_ctx)):
+    try:
+        return ctx.nl_editor.interpret_and_optionally_apply(clip_id, req.instruction, apply=req.apply)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/{clip_id}/undo")
+def undo_clip(clip_id: int, ctx: AppContainer = Depends(get_ctx)):
+    try:
+        return ctx.review.undo_clip_edit(clip_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/{clip_id}/redo")
+def redo_clip(clip_id: int, ctx: AppContainer = Depends(get_ctx)):
+    try:
+        return ctx.review.redo_clip_edit(clip_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.patch("/{clip_id}")

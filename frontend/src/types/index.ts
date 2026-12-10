@@ -223,6 +223,10 @@ export interface ClipItem {
   hook_style?: string;
   hook_duration_sec?: number;
   style_overrides?: Record<string, any> | null;
+  can_undo?: boolean;
+  can_redo?: boolean;
+  undo_count?: number;
+  redo_count?: number;
   creator_minutes_spent: number;
   platform_target?: string;
   compliance_attestations?: Record<string, boolean>;

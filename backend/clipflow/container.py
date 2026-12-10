@@ -21,6 +21,8 @@ from clipflow.services.distribution import DistributionService
 from clipflow.services.editor import EditorService
 from clipflow.services.ingestion import IngestionService
 from clipflow.services.moments import MomentDetectionService
+from clipflow.services.nl_editor import NaturalLanguageEditorService
+from clipflow.services.qc import ClipsQCService
 from clipflow.services.review import ReviewService
 from clipflow.services.transcription import TranscriptionService
 
@@ -49,7 +51,9 @@ class AppContainer:
         self.transcription = TranscriptionService(self.db, self.settings)
         self.moments = MomentDetectionService(self.db, self.settings, self.secrets)
         self.editor = EditorService(self.db, self.settings)
+        self.qc = ClipsQCService(self.db, self.settings)
         self.review = ReviewService(self.db, self.settings)
+        self.nl_editor = NaturalLanguageEditorService(self.db, self.settings, self.review)
         self.distribution = DistributionService(self.db, self.settings, self.secrets, self.review)
         self.analytics = AnalyticsService(self.db, self.secrets)
         self.autopilot = AutopilotService(

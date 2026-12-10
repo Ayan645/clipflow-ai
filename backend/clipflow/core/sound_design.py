@@ -1,0 +1,293 @@
+"""Procedural sound effects synthesis and multi-bus FFmpeg audio mixing.
+
+DSP sound synthesis techniques draw inspiration from MIT-licensed AskEditor
+(`sounds/make_sounds.py`) and LumReels (`engine/audio/sfx.mjs`, `edit/audio.mjs`):
+all WAV effects are generated locally from deterministic NumPy DSP curves at
+48 kHz 16-bit stereo with zero third-party copyrighted audio samples.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import math
+from pathlib import Path
+from typing import Any
+import wave
+
+import numpy as np
+
+
+SAMPLE_RATE = 48000
+SUPPORTED_SFX = (
+    "whoosh",
+    "swoosh",
+    "film_burn",
+    "impact",
+    "pop",
+    "click",
+    "riser",
+    "ambient_warm",
+)
+
+
+def _clamp(val: Any, lo: float, hi: float, default: float) -> float:
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return default
+    if math.isnan(v) or math.isinf(v):
+        return default
+    return max(lo, min(hi, v))
+
+
+@dataclass
+class SoundDesignConfig:
+    """Configurable sound design, dialogue polish, and music ducking options."""
+
+    sound_design_enabled: bool = False
+    sfx_intensity: float = 0.45
+    whoosh_on_cuts: bool = True
+    film_burn_sfx: bool = True
+    impact_on_hooks: bool = True
+    dialogue_enhance: bool = True
+    denoise_enabled: bool = False
+    background_music_path: str | None = None
+    music_gain_db: float = -18.0
+    music_duck_db: float = 12.0
+    ambient_bed_intensity: float = 0.0
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "SoundDesignConfig":
+        if not isinstance(data, dict):
+            return cls()
+        music_raw = data.get("background_music_path")
+        music_str = str(music_raw).strip() if music_raw else None
+        return cls(
+            sound_design_enabled=bool(data.get("sound_design_enabled", False)),
+            sfx_intensity=_clamp(data.get("sfx_intensity"), 0.0, 1.0, 0.45),
+            whoosh_on_cuts=bool(data.get("whoosh_on_cuts", True)),
+            film_burn_sfx=bool(data.get("film_burn_sfx", True)),
+            impact_on_hooks=bool(data.get("impact_on_hooks", True)),
+            dialogue_enhance=bool(data.get("dialogue_enhance", True)),
+            denoise_enabled=bool(data.get("denoise_enabled", False)),
+            background_music_path=music_str,
+            music_gain_db=_clamp(data.get("music_gain_db"), -36.0, 0.0, -18.0),
+            music_duck_db=_clamp(data.get("music_duck_db"), 0.0, 24.0, 12.0),
+            ambient_bed_intensity=_clamp(data.get("ambient_bed_intensity"), 0.0, 1.0, 0.0),
+        )
+
+    def zeroed(self) -> "SoundDesignConfig":
+        return SoundDesignConfig(
+            sound_design_enabled=False,
+            sfx_intensity=0.0,
+            whoosh_on_cuts=False,
+            film_burn_sfx=False,
+            impact_on_hooks=False,
+            dialogue_enhance=False,
+            denoise_enabled=False,
+            background_music_path=None,
+            ambient_bed_intensity=0.0,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _pan_stereo(mono: np.ndarray, pos: np.ndarray | float) -> np.ndarray:
+    theta = (np.clip(pos, -1.0, 1.0) + 1.0) * math.pi / 4.0
+    left = mono * np.cos(theta)
+    right = mono * np.sin(theta)
+    return np.stack([left, right], axis=1)
+
+
+def _shaped_band_noise(n: int, centre_hz: np.ndarray, width_oct: np.ndarray, seed: int) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    n_fft = 1024
+    hop = 256
+    x = rng.standard_normal(n + 2 * n_fft)
+    win = np.hanning(n_fft)
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / SAMPLE_RATE)
+    log_f = np.log2(np.maximum(freqs, 1.0))
+    out = np.zeros(n + 2 * n_fft, dtype=np.float64)
+    weight = np.zeros(n + 2 * n_fft, dtype=np.float64)
+
+    for start in range(0, n + n_fft, hop):
+        idx = min(n - 1, max(0, start + n_fft // 2 - n_fft))
+        sigma = max(0.08, float(width_oct[idx])) / 2.355
+        mask = np.exp(-0.5 * ((log_f - math.log2(max(20.0, float(centre_hz[idx])))) / sigma) ** 2)
+        seg = np.fft.irfft(np.fft.rfft(x[start : start + n_fft] * win) * mask, n_fft) * win
+        out[start : start + n_fft] += seg
+        weight[start : start + n_fft] += win * win
+
+    y = (out / np.maximum(weight, 1e-4))[n_fft : n_fft + n]
+    return y / (float(np.abs(y).max()) + 1e-9)
+
+
+def _glide_phase(freq_hz: np.ndarray) -> np.ndarray:
+    return np.sin(2.0 * math.pi * np.cumsum(freq_hz) / SAMPLE_RATE)
+
+
+def _synth_sfx_samples(name: str) -> np.ndarray:
+    """Synthesize normalized [-0.89, 0.89] stereo float64 samples for a built-in SFX."""
+    key = name.lower().strip()
+    if key == "whoosh":
+        dur = 0.56
+        t = np.arange(int(dur * SAMPLE_RATE)) / SAMPLE_RATE
+        peak = 0.28
+        env = np.where(t < peak, np.exp(-((t - peak) / 0.13) ** 2), np.exp(-((t - peak) / 0.09) ** 2))
+        centre = 320.0 * (2800.0 / 320.0) ** (env ** 0.7)
+        air = _shaped_band_noise(len(t), centre, np.full(len(t), 1.35), seed=101)
+        body = _shaped_band_noise(len(t), centre * 0.42, np.full(len(t), 1.7), seed=102)
+        stereo = _pan_stereo((air + 0.45 * body) * env, -0.65 + 1.3 * (t / dur))
+    elif key == "swoosh":
+        dur = 0.36
+        t = np.arange(int(dur * SAMPLE_RATE)) / SAMPLE_RATE
+        peak = 0.29
+        env = np.where(t < peak, (t / peak) ** 2.2, np.exp(-(t - peak) / 0.024))
+        centre = 420.0 * (4200.0 / 420.0) ** np.clip(t / peak, 0.0, 1.0) ** 1.35
+        air = _shaped_band_noise(len(t), centre, np.full(len(t), 1.05), seed=201)
+        stereo = _pan_stereo(air * env * np.clip(t / 0.01, 0.0, 1.0), 0.5 * (1.0 - np.clip(t / peak, 0.0, 1.0)))
+    elif key == "film_burn":
+        dur = 0.65
+        t = np.arange(int(dur * SAMPLE_RATE)) / SAMPLE_RATE
+        env = np.sin(math.pi * np.clip(t / dur, 0.0, 1.0)) ** 1.4
+        warm_pad = _shaped_band_noise(len(t), 220.0 + 480.0 * env, np.full(len(t), 1.6), seed=301)
+        crackle = _shaped_band_noise(len(t), np.full(len(t), 2800.0), np.full(len(t), 0.9), seed=302)
+        rng = np.random.default_rng(303)
+        flutter = (rng.uniform(0.0, 1.0, len(t)) > 0.996).astype(np.float64) * 0.45
+        sub = np.sin(2.0 * math.pi * 68.0 * t) * 0.25
+        mono = (warm_pad * 0.72 + crackle * 0.16 + flutter + sub) * env
+        stereo = _pan_stereo(mono, 0.25 * np.sin(t * 7.0))
+    elif key == "impact":
+        dur = 0.72
+        t = np.arange(int(dur * SAMPLE_RATE)) / SAMPLE_RATE
+        sub = np.tanh(2.1 * _glide_phase(46.0 + 78.0 * np.exp(-t / 0.055)) * np.exp(-t / 0.17))
+        punch = _shaped_band_noise(len(t), np.full(len(t), 820.0), np.full(len(t), 1.8), seed=401) * np.exp(-t / 0.04)
+        mono = (0.75 * sub + 0.45 * punch) * np.clip(t / 0.002, 0.0, 1.0)
+        mono *= np.clip((dur - t) / 0.06, 0.0, 1.0)
+        stereo = _pan_stereo(mono, 0.0)
+    elif key == "pop":
+        dur = 0.14
+        t = np.arange(int(dur * SAMPLE_RATE)) / SAMPLE_RATE
+        f = 920.0 - (920.0 - 280.0) * np.exp(-t / 0.012)
+        tone = _glide_phase(f) * np.exp(-t / 0.028)
+        thump = np.sin(2.0 * math.pi * 160.0 * t) * np.exp(-t / 0.016)
+        mono = (tone + 0.5 * thump) * np.clip(t / 0.001, 0.0, 1.0)
+        stereo = _pan_stereo(mono, 0.0)
+    elif key == "click":
+        dur = 0.05
+        t = np.arange(int(dur * SAMPLE_RATE)) / SAMPLE_RATE
+        mono = (np.sin(2.0 * math.pi * 2400.0 * t) * np.exp(-t / 0.003) + 0.5 * np.sin(2.0 * math.pi * 920.0 * t) * np.exp(-t / 0.007))
+        stereo = _pan_stereo(mono * np.clip(t / 0.0004, 0.0, 1.0), 0.0)
+    elif key == "riser":
+        dur = 1.25
+        t = np.arange(int(dur * SAMPLE_RATE)) / SAMPLE_RATE
+        ramp = (t / dur) ** 2.2
+        air = _shaped_band_noise(len(t), 350.0 + 4800.0 * ramp, np.full(len(t), 1.2), seed=501)
+        shimmer = _glide_phase(180.0 + 960.0 * ramp) * 0.25
+        mono = (air + shimmer) * ramp * np.clip((dur - t) / 0.03, 0.0, 1.0)
+        stereo = _pan_stereo(mono, 0.0)
+    else:
+        # ambient_warm: soft low-level studio air bed
+        dur = 3.0
+        t = np.arange(int(dur * SAMPLE_RATE)) / SAMPLE_RATE
+        warm_l = _shaped_band_noise(len(t), np.full(len(t), 240.0), np.full(len(t), 2.2), seed=601) * 0.35
+        warm_r = _shaped_band_noise(len(t), np.full(len(t), 260.0), np.full(len(t), 2.2), seed=602) * 0.35
+        fade = np.clip(t / 0.15, 0.0, 1.0) * np.clip((dur - t) / 0.15, 0.0, 1.0)
+        stereo = np.stack([warm_l * fade, warm_r * fade], axis=1)
+
+    peak = float(np.abs(stereo).max()) or 1.0
+    # Peak limit -1.0 dBFS cleanly
+    return np.clip(stereo / peak * 0.89, -0.95, 0.95)
+
+
+def ensure_sfx_wav(name: str, sfx_cache_dir: Path) -> Path:
+    """Return cached 48 kHz 16-bit stereo WAV path for `name`, synthesizing cleanly if absent."""
+    clean = name.lower().strip()
+    if clean not in SUPPORTED_SFX:
+        raise ValueError(f"Unsupported procedural SFX '{name}'. Valid options: {SUPPORTED_SFX}")
+    sfx_cache_dir.mkdir(parents=True, exist_ok=True)
+    target = sfx_cache_dir / f"{clean}_48k_v1.wav"
+    if target.exists() and target.stat().st_size > 1024:
+        return target
+
+    stereo = _synth_sfx_samples(clean)
+    pcm16 = np.round(stereo * 32767.0).clip(-32768, 32767).astype("<i2")
+    tmp = sfx_cache_dir / f".tmp_{clean}.wav"
+    with wave.open(str(tmp), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLE_RATE)
+        wf.writeframes(pcm16.tobytes())
+    tmp.replace(target)
+    return target
+
+
+def plan_sfx_events(
+    *,
+    duration_sec: float,
+    cut_times: list[float],
+    beat_times: list[float],
+    has_hook: bool,
+    cfg: SoundDesignConfig,
+) -> list[dict[str, Any]]:
+    """Plan well-spaced sound cues aligned to real opening hooks, cuts, and film burns."""
+    if not cfg.sound_design_enabled or cfg.sfx_intensity <= 0.01 or duration_sec < 0.4:
+        return []
+
+    gain_offset = (cfg.sfx_intensity - 0.5) * 8.0
+    events: list[dict[str, Any]] = []
+    min_gap = 1.6
+
+    def _can_place(t: float) -> bool:
+        return 0.0 <= t <= max(0.0, duration_sec - 0.2) and all(abs(t - ev["t"]) >= min_gap for ev in events)
+
+    if cfg.impact_on_hooks and has_hook:
+        events.append({"t": 0.04, "name": "swoosh", "gain_db": round(-14.0 + gain_offset, 1)})
+
+    if cfg.film_burn_sfx:
+        for bt in sorted(beat_times):
+            t_ev = max(0.0, round(bt - 0.14, 3))
+            if _can_place(t_ev):
+                events.append({"t": t_ev, "name": "film_burn", "gain_db": round(-13.0 + gain_offset, 1)})
+
+    if cfg.whoosh_on_cuts:
+        for ct in sorted(cut_times):
+            t_ev = max(0.0, round(ct - 0.22, 3))
+            if _can_place(t_ev):
+                events.append({"t": t_ev, "name": "whoosh", "gain_db": round(-17.0 + gain_offset, 1)})
+
+    return sorted(events[:8], key=lambda ev: ev["t"])
+
+
+def build_default_sound_for_style(style_key: str) -> SoundDesignConfig:
+    """Return tasteful sound design presets aligned to editorial tone."""
+    key = style_key.lower().strip()
+    if key in {"minimalist", "documentary"}:
+        return SoundDesignConfig(sound_design_enabled=False, dialogue_enhance=True)
+    if key in {"cinematic_editorial", "vintage_film", "emotional_storytelling", "luxury_editorial"}:
+        return SoundDesignConfig(
+            sound_design_enabled=True,
+            sfx_intensity=0.38,
+            whoosh_on_cuts=False,
+            film_burn_sfx=True,
+            impact_on_hooks=True,
+            dialogue_enhance=True,
+        )
+    if key in {"streamer_reaction", "gaming", "kinetic_typography"}:
+        return SoundDesignConfig(
+            sound_design_enabled=True,
+            sfx_intensity=0.52,
+            whoosh_on_cuts=True,
+            film_burn_sfx=True,
+            impact_on_hooks=True,
+            dialogue_enhance=True,
+        )
+    return SoundDesignConfig(
+        sound_design_enabled=False,
+        sfx_intensity=0.30,
+        whoosh_on_cuts=True,
+        film_burn_sfx=False,
+        impact_on_hooks=True,
+        dialogue_enhance=True,
+    )

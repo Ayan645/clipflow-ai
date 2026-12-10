@@ -13,6 +13,31 @@ from clipflow.container import AppContainer
 router = APIRouter(prefix="/api/distribution", tags=["distribution"])
 
 
+@router.get("/account-status")
+def get_social_account_status(ctx: AppContainer = Depends(get_ctx)):
+    """Honest verification status for social publishing credentials (never fakes connected status)."""
+    vault_raw = ctx.secrets.list_status()
+    vault = {item["key"]: item for item in vault_raw if isinstance(item, dict) and "key" in item}
+    def _platform_state(platform: str, keys: tuple[str, ...]) -> dict[str, object]:
+        configured = [k for k in keys if bool(vault.get(k, {}).get("configured"))]
+        missing = [k for k in keys if not bool(vault.get(k, {}).get("configured"))]
+        return {
+            "platform": platform,
+            "connected": len(missing) == 0,
+            "configured_keys": configured,
+            "missing_keys": missing,
+            "manual_export_ready": True,
+        }
+
+    return {
+        "platforms": [
+            _platform_state("youtube_shorts", ("youtube_access_token",)),
+            _platform_state("tiktok", ("tiktok_access_token",)),
+            _platform_state("instagram_reels", ("instagram_access_token", "instagram_ig_user_id")),
+        ]
+    }
+
+
 @router.get("/jobs")
 def list_distribution_jobs(clip_id: int | None = None, ctx: AppContainer = Depends(get_ctx)):
     return ctx.distribution.list_distribution_jobs(clip_id=clip_id)

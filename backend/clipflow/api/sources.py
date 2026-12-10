@@ -5,6 +5,7 @@ import shutil
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 
 from clipflow.api.deps import get_ctx
 from clipflow.api.schemas import (
@@ -15,7 +16,8 @@ from clipflow.api.schemas import (
     UrlSourceIngestRequest,
 )
 from clipflow.container import AppContainer
-from clipflow.services.ingestion import ALLOWED_VIDEO_EXTENSIONS, staged_file
+from clipflow.db.models import SourceMedia
+from clipflow.services.ingestion import ALLOWED_VIDEO_EXTENSIONS, staged_file, verify_source_file
 
 router = APIRouter(prefix="/api/sources", tags=["sources"])
 
@@ -31,6 +33,19 @@ def get_source(source_id: int, ctx: AppContainer = Depends(get_ctx)):
     if not item:
         raise HTTPException(status_code=404, detail="Source not found")
     return item
+
+
+@router.get("/{source_id}/video")
+def stream_source_video(source_id: int, ctx: AppContainer = Depends(get_ctx)):
+    with ctx.db.session() as session:
+        src = session.get(SourceMedia, source_id)
+        if not src:
+            raise HTTPException(status_code=404, detail="Source not found")
+        try:
+            path = verify_source_file(src)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return FileResponse(path=str(path), media_type="video/mp4")
 
 
 @router.get("/{source_id}/transcript")

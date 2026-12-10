@@ -66,3 +66,16 @@
 ## December 10 follow-up
 
 The Autopilot retry regression now interrupts the checkpoint write itself, checks that the clip insert rolled back, and retries a failure during the second render. The preview regressions decode real JPEGs to check silent frames and verify that trimming a silent gap shifts the visible scene cut. The frontend cancels superseded frame requests and releases preview object URLs when replaced or unmounted.
+
+---
+
+## 5. Codex Handover & Production Integration Audit (`antigravity/production-integration`)
+
+| Capability / Module | Status | Verified Scope | Honest Caveats |
+|---|---|---|---|
+| **Codex Engine Recovery & MLX Block Resume** | **Integrated** | **79/79 Pytest Passed + Recovered Logs** | Merged `codex/editing-engine-upgrade` (`e5a63ab`) without discarding `phase2` (`8a451c2`). Recovered 1h dense speech MLX benchmark (`551.182s` cold / `0.242s` resume, `387.2 MiB` RSS). |
+| **Procedural Sound Design & Audio Guardrails** | **Implemented** | **Unit + FFmpeg Render Tested** | 48 kHz NumPy DSP WAV SFX (`whoosh`, `swoosh`, `film_burn`, etc.), sidechain music ducking, `-14 LUFS` `loudnorm`, strict `original_only` campaign blocking. |
+| **Browser Motion Graphics & Dual-Renderer Parity** | **Upgraded** | **Rendered + Visually Inspected Frame** | Removed forced dark `#131821ed` box in `graphics/frames.cjs` across editorial styles; Devanagari fallback added; fast `editorial` remains default while `browser` is selectable in Advanced Mode. |
+| **Simple Mode UI, Style Gallery & CapCut Timeline** | **Implemented** | **Vite Built (`1.53s`) + Playwright Chrome E2E (`0` errors)** | Simple Mode default with 6-step bar & `Daily Recommended Next Step`; real sample Before/After video players; waveform/hook/caption tracks; inline word edit; Original vs Edited comparison. |
+| **Natural-Language Editing & Undo/Redo Stack** | **Implemented** | **Pytest + Live Browser Verified** | `$0` deterministic NL command interpreter with preview/confirm, undo/redo snapshots persisted cleanly in SQLite, campaign guardrail enforcement, and unsupported request refusal. |
+| **Automated QC & Honest Connection Readiness** | **Implemented** | **Pytest + Live UI Verified** | `POST /api/clips/{id}/qc` checks geometry, A/V skew, audio RMS/clipping, word-boundary trims, safe zones, face overlap, and WCAG contrast without fake confidence scores. `GET /api/distribution/account-status` reports exact vault status cleanly. |

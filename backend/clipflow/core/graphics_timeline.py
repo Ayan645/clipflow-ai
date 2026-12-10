@@ -24,15 +24,22 @@ class GraphicsTimeline(BaseModel):
     plate_offset_sec: float = Field(default=0, ge=0)
     plate_duration_sec: float | None = Field(default=None, gt=0)
     captions_override: list[Word] = Field(max_length=4000)
+    subtitle_style: str = Field(default="modern_podcast", max_length=48)
+    hook_style: str = Field(default="animated_headline", max_length=32)
     font_family: str = Field(default="Inter", max_length=50)
     secondary_font_family: str = Field(default="Playfair Display", max_length=50)
     font_weight: int = Field(default=700, ge=100, le=900)
+    letter_spacing: float = Field(default=0.0, ge=-4.0, le=16.0)
+    line_spacing: float = Field(default=1.22, ge=0.85, le=2.0)
+    subtitle_animation: str = Field(default="fade_rise", max_length=32)
+    caption_auto_contrast: bool = True
     subtitle_font_size: int = Field(default=64, ge=20, le=120)
     subtitle_primary_color: str = Field(default="#ffffff", pattern=r"^#[0-9a-fA-F]{6}$")
     subtitle_highlight_color: str = Field(default="#ffe99c", pattern=r"^#[0-9a-fA-F]{6}$")
     hook_text: str = Field(default="", max_length=120)
     hook_duration_sec: float = Field(default=1.2, ge=0, le=8)
     subtitle_position_y_pct: float = Field(default=0.70, ge=.2, le=.9)
+    strict_qc: bool = False
 
     @model_validator(mode="after")
     def ordered(self):

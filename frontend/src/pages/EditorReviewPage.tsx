@@ -1,6 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
-import { EMPTY_EFFECTS, StyleDraftState, StyleStudioPanel } from "../components/StyleStudioPanel";
+import { ClipTimelineWorkspace } from "../components/ClipTimelineWorkspace";
+import {
+  DEFAULT_SOUND_DRAFT,
+  EMPTY_EFFECTS,
+  StyleDraftState,
+  StyleStudioPanel,
+} from "../components/StyleStudioPanel";
 import { Campaign, ClipItem, EditingTemplate, SourceMedia, WordToken } from "../types";
 
 interface EditorReviewPageProps {
@@ -11,6 +17,7 @@ interface EditorReviewPageProps {
   selectedClipId: number | null;
   onSelectClip: (id: number | null) => void;
   onRefresh: () => Promise<void>;
+  simpleMode?: boolean;
 }
 
 export function EditorReviewPage({
@@ -21,6 +28,7 @@ export function EditorReviewPage({
   selectedClipId,
   onSelectClip,
   onRefresh,
+  simpleMode = false,
 }: EditorReviewPageProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [detail, setDetail] = useState<ClipItem | null>(null);
@@ -67,7 +75,8 @@ export function EditorReviewPage({
   useEffect(() => () => {
     if (liveFrame) URL.revokeObjectURL(liveFrame.url);
   }, [liveFrame]);
-  const [previewMode, setPreviewMode] = useState<"video" | "live_frame">("live_frame");
+  const [previewMode, setPreviewMode] = useState<"video" | "live_frame" | "compare_original">("live_frame");
+  const [showTechDetails, setShowTechDetails] = useState(false);
   const [styleDraft, setStyleDraft] = useState<StyleDraftState>({
     templateId: "",
     subtitleStyle: "modern_podcast",
@@ -84,6 +93,8 @@ export function EditorReviewPage({
     hookStyle: "animated_headline",
     hookDurationSec: 2.5,
     effects: { ...EMPTY_EFFECTS },
+    graphicsRenderer: "editorial",
+    soundDesign: { ...DEFAULT_SOUND_DRAFT },
   });
 
   useEffect(() => {
@@ -153,6 +164,11 @@ export function EditorReviewPage({
             ...(matchedTpl?.effects || {}),
             ...(ov.effects || {}),
           },
+          graphicsRenderer: ov.graphics_renderer === "browser" ? "browser" : "editorial",
+          soundDesign: {
+            ...DEFAULT_SOUND_DRAFT,
+            ...(ov.sound_design || {}),
+          },
         });
         setPreviewMode(c.render_status === "rendered" ? "video" : "live_frame");
       })
@@ -216,6 +232,8 @@ export function EditorReviewPage({
           subtitle_highlight_color: styleDraft.highlightColor,
           subtitle_position_y_pct: styleDraft.positionYPct,
           effects: styleDraft.effects,
+          graphics_renderer: styleDraft.graphicsRenderer || "editorial",
+          sound_design: styleDraft.soundDesign || DEFAULT_SOUND_DRAFT,
         },
         broll_path: brollPath.trim() || null,
         broll_start_sec: brollPath.trim() ? Number(brollStart) : null,
@@ -627,8 +645,41 @@ export function EditorReviewPage({
                       >
                         Rendered MP4
                       </button>
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${previewMode === "compare_original" ? "btn-primary" : ""}`}
+                        onClick={() => setPreviewMode("compare_original")}
+                      >
+                        Original vs Edited
+                      </button>
                     </div>
-                    {previewMode === "video" && detail.render_status === "rendered" ? (
+                    {previewMode === "compare_original" ? (
+                      <div className="grid-2" style={{ gap: 8 }}>
+                        <div>
+                          <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>Original Source</div>
+                          <video
+                            controls
+                            muted
+                            style={{ width: "100%", borderRadius: 8, background: "#000", maxHeight: 360 }}
+                            src={`/api/sources/${detail.source_id}/video#t=${detail.trim_start_sec},${detail.trim_end_sec}`}
+                          />
+                        </div>
+                        <div>
+                          <div style={{ fontSize: 11, color: "#38bdf8", marginBottom: 4 }}>Edited Vertical Clip</div>
+                          {detail.render_status === "rendered" ? (
+                            <video
+                              controls
+                              style={{ width: "100%", borderRadius: 8, background: "#000", maxHeight: 360 }}
+                              src={`/api/clips/${detail.id}/video?t=${encodeURIComponent(detail.updated_at)}`}
+                            />
+                          ) : (
+                            <div style={{ padding: 16, fontSize: 12, color: "var(--muted)", border: "1px solid var(--border)", borderRadius: 8 }}>
+                              Render Draft or Final MP4 to compare side-by-side.
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    ) : previewMode === "video" && detail.render_status === "rendered" ? (
                       <div className="video-vertical-frame">
                         <video
                           ref={videoRef}
@@ -698,60 +749,76 @@ export function EditorReviewPage({
                         <label>Crop X-Bias (-1.0 to +1.0)</label>
                         <input type="number" step="0.05" min="-1" max="1" value={cropBias} onChange={(e) => setCropBias(e.target.value)} />
                       </div>
-                      <div className="field">
-                        <label>Preset Template</label>
-                        <select value={templateId} onChange={(e) => setTemplateId(e.target.value)}>
-                          {templates.map((t) => (
-                            <option key={t.id} value={t.id}>
-                              [{t.preset_category || "preset"}] {t.name}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div className="field">
-                        <label>Campaign</label>
-                        <select value={campaignId} onChange={(e) => setCampaignId(e.target.value)}>
-                          <option value="">Standalone</option>
-                          {campaigns.map((c) => (
-                            <option key={c.id} value={c.id}>
-                              {c.title}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div className="field">
-                        <label>Safe Zone Target</label>
-                        <select value={platformTarget} onChange={(e) => setPlatformTarget(e.target.value)}>
-                          <option value="universal_vertical">Universal Vertical</option>
-                          <option value="youtube_shorts">YouTube Shorts</option>
-                          <option value="instagram_reels">Instagram Reels</option>
-                          <option value="tiktok">TikTok</option>
-                        </select>
-                      </div>
-                      <div className="field">
-                        <label>Disclosure Overlay Text</label>
-                        <input value={disclosureText} onChange={(e) => setDisclosureText(e.target.value)} placeholder="Paid Partnership • #ad" />
-                      </div>
-                      <div className="field">
-                        <label>Creator Minutes Spent</label>
-                        <input type="number" step="1" value={creatorMinutes} onChange={(e) => setCreatorMinutes(e.target.value)} />
-                      </div>
-                      <div className="field">
-                        <label>Social Account Handle / Label</label>
-                        <input value={socialAccountLabel} onChange={(e) => setSocialAccountLabel(e.target.value)} placeholder="@my_clips_channel" />
-                      </div>
-                      <div className="field">
-                        <label>Licensed B-Roll Local Path (optional)</label>
-                        <input value={brollPath} onChange={(e) => setBrollPath(e.target.value)} placeholder="/path/to/licensed_broll.mp4" />
-                      </div>
-                      <div className="field">
-                        <label>B-Roll Cutaway Window (s)</label>
-                        <div className="row-flex">
-                          <input type="number" step="0.1" min="0" value={brollStart} onChange={(e) => setBrollStart(e.target.value)} />
-                          <input type="number" step="0.1" min="0" value={brollEnd} onChange={(e) => setBrollEnd(e.target.value)} />
+                    </div>
+
+                    {(!simpleMode || showTechDetails) && (
+                      <div className="form-grid" style={{ marginTop: 8 }}>
+                        <div className="field">
+                          <label>Preset Template</label>
+                          <select value={templateId} onChange={(e) => setTemplateId(e.target.value)}>
+                            {templates.map((t) => (
+                              <option key={t.id} value={t.id}>
+                                [{t.preset_category || "preset"}] {t.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div className="field">
+                          <label>Campaign</label>
+                          <select value={campaignId} onChange={(e) => setCampaignId(e.target.value)}>
+                            <option value="">Standalone</option>
+                            {campaigns.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                {c.title}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div className="field">
+                          <label>Safe Zone Target</label>
+                          <select value={platformTarget} onChange={(e) => setPlatformTarget(e.target.value)}>
+                            <option value="universal_vertical">Universal Vertical</option>
+                            <option value="youtube_shorts">YouTube Shorts</option>
+                            <option value="instagram_reels">Instagram Reels</option>
+                            <option value="tiktok">TikTok</option>
+                          </select>
+                        </div>
+                        <div className="field">
+                          <label>Disclosure Overlay Text</label>
+                          <input value={disclosureText} onChange={(e) => setDisclosureText(e.target.value)} placeholder="Paid Partnership • #ad" />
+                        </div>
+                        <div className="field">
+                          <label>Creator Minutes Spent</label>
+                          <input type="number" step="1" value={creatorMinutes} onChange={(e) => setCreatorMinutes(e.target.value)} />
+                        </div>
+                        <div className="field">
+                          <label>Social Account Handle / Label</label>
+                          <input value={socialAccountLabel} onChange={(e) => setSocialAccountLabel(e.target.value)} placeholder="@my_clips_channel" />
+                        </div>
+                        <div className="field">
+                          <label>Licensed B-Roll Local Path (optional)</label>
+                          <input value={brollPath} onChange={(e) => setBrollPath(e.target.value)} placeholder="/path/to/licensed_broll.mp4" />
+                        </div>
+                        <div className="field">
+                          <label>B-Roll Cutaway Window (s)</label>
+                          <div className="row-flex">
+                            <input type="number" step="0.1" min="0" value={brollStart} onChange={(e) => setBrollStart(e.target.value)} />
+                            <input type="number" step="0.1" min="0" value={brollEnd} onChange={(e) => setBrollEnd(e.target.value)} />
+                          </div>
                         </div>
                       </div>
-                    </div>
+                    )}
+
+                    {simpleMode && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        style={{ marginTop: 8, marginBottom: 8 }}
+                        onClick={() => setShowTechDetails((v) => !v)}
+                      >
+                        {showTechDetails ? "Hide Technical Settings" : "Show Safe Zone, Disclosure & B-Roll Settings"}
+                      </button>
+                    )}
 
                     <label className="row-flex" style={{ marginBottom: 10 }}>
                       <input type="checkbox" checked={removeSilence} onChange={(e) => setRemoveSilence(e.target.checked)} />
@@ -774,10 +841,32 @@ export function EditorReviewPage({
                 </div>
               </div>
 
+              <ClipTimelineWorkspace
+                clip={detail}
+                currentTime={currentTime}
+                words={words}
+                onSeekTime={(t) => {
+                  setCurrentTime(t);
+                  if (videoRef.current && previewMode === "video") {
+                    videoRef.current.currentTime = t;
+                  }
+                }}
+                onUpdateWordText={updateWordText}
+                onClipUpdated={onRefresh}
+                onNotify={(msg) => setInfo(msg)}
+                onError={(msg) => setError(msg)}
+              />
+
               <StyleStudioPanel
                 clip={detail}
                 templates={templates}
                 state={styleDraft}
+                simpleMode={simpleMode}
+                recommendedStyle={
+                  campaigns.find((c) => c.id === detail.campaign_id)?.content_category === "gaming"
+                    ? "gaming"
+                    : "modern_podcast"
+                }
                 onChange={(next) => {
                   setStyleDraft(next);
                   setTemplateId(next.templateId);
