@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+import hashlib
 import inspect
 import json
 import logging
@@ -62,6 +63,22 @@ def select_whisper_model(
     if hint == "hi":
         return model, "hi", None
     return model, hint, None
+
+
+def quiet_cut(samples: np.ndarray, rate: int) -> int:
+    """Prefer the middle of a sustained near-silent run in the final five seconds."""
+    block = max(1, rate // 20)
+    count = min(len(samples) // block, 5 * rate // block)
+    if count < 2:
+        return len(samples)
+    tail = samples[-count*block:].reshape(count, block).astype(np.float32)
+    power = np.mean(tail * tail, axis=1)
+    # A 3 dB tolerance around the local minimum, with a -55 dBFS noise floor.
+    quiet = power <= max(3400.0, 2 * float(power.min()))
+    edges = np.flatnonzero(np.diff(np.r_[False, quiet, False]))
+    runs = edges.reshape(-1, 2)
+    start, end = max(runs, key=lambda pair: (pair[1] - pair[0], pair[1]))
+    return len(samples) - count * block + int(start + end) * block // 2
 
 
 def _normalize_segments(raw_result: dict[str, Any]) -> list[dict[str, Any]]:
@@ -246,6 +263,28 @@ class TranscriptionService:
             kwargs["initial_prompt"] = initial_prompt
         return self._infer(path, model, backend, **kwargs)
 
+    def _infer_block(self, samples, rate, path, model, backend, language, prompt, checkpoint, force):
+        # Store local block timestamps. Offset exactly once when assembling the transcript.
+        if checkpoint and not force:
+            try:
+                result = json.loads(checkpoint.read_bytes())
+                if isinstance(result["segments"], list) and "language" in result:
+                    return result
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+
+        with staged_file(path.parent, ".wav") as chunk:
+            with wave.open(str(chunk), "wb") as part:
+                part.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+                part.writeframes(samples.tobytes())
+            result = self._call_infer(chunk, model, backend, language=language, initial_prompt=prompt)
+        if checkpoint:
+            checkpoint.parent.mkdir(parents=True, exist_ok=True)
+            with staged_file(checkpoint.parent, ".json") as stage:
+                stage.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+                stage.replace(checkpoint)
+        return result
+
     def _transcribe_wav(
         self,
         path: Path,
@@ -254,11 +293,15 @@ class TranscriptionService:
         *,
         language: str | None = None,
         initial_prompt: str | None = None,
+        checkpoint_dir: Path | None = None,
+        force: bool = False,
     ) -> dict[str, Any]:
         segments = []
         detected_language = None
         with wave.open(str(path), "rb") as audio:
             rate = audio.getframerate()
+            if audio.getnchannels() != 1 or audio.getsampwidth() != 2:
+                raise ValueError("Audio cache must be mono 16-bit PCM. Regenerate it before retrying.")
             total = audio.getnframes()
             limit = rate * 120
             if total <= limit:
@@ -270,30 +313,24 @@ class TranscriptionService:
                 if not len(samples):
                     raise ValueError("Audio cache is truncated. Clear the audio cache and retry.")
                 if start + len(samples) < total:
-                    block = rate // 20
-                    search = 5 * rate
-                    tail = samples[-search:].reshape(-1, block).astype(np.float32)
-                    quietest = int(np.argmin(np.mean(tail * tail, axis=1)))
-                    samples = samples[: len(samples) - search + quietest * block + block // 2]
-                active = np.flatnonzero(samples)
-                if active.size:
-                    first = max(0, int(active[0]) - rate // 4)
-                    last = min(len(samples), int(active[-1]) + 1 + rate // 4)
+                    samples = samples[:quiet_cut(samples, rate)]
+                active = samples != 0
+                if active.any():
+                    first = max(0, int(active.argmax()) - rate // 4)
+                    last = min(len(samples), len(samples) - int(active[::-1].argmax()) + rate // 4)
                     offset = (start + first) / rate
                     duration = (last - first) / rate
-                    with staged_file(path.parent, ".wav") as chunk:
-                        with wave.open(str(chunk), "wb") as part:
-                            part.setparams((1, 2, rate, 0, "NONE", "not compressed"))
-                            part.writeframes(samples[first:last].tobytes())
-                        # Lock subsequent chunks to detected language after first non-silent chunk if auto
-                        chunk_lang = language or detected_language
-                        result = self._call_infer(
-                            chunk,
-                            model,
-                            backend,
-                            language=chunk_lang,
-                            initial_prompt=initial_prompt,
-                        )
+                    chunk_lang = language or detected_language
+                    checkpoint = None
+                    if checkpoint_dir:
+                        identity = json.dumps([rate, model, backend, chunk_lang, initial_prompt]).encode()
+                        digest = hashlib.sha256(identity)
+                        digest.update(memoryview(samples[first:last]).cast("B"))
+                        checkpoint = checkpoint_dir / f"{start}-{digest.hexdigest()}.json"
+                    result = self._infer_block(
+                        samples[first:last], rate, path, model, backend, chunk_lang,
+                        initial_prompt, checkpoint, force,
+                    )
                     for segment in result["segments"]:
                         for item, start_key, end_key in [
                             (segment, "start_sec", "end_sec"),
@@ -380,6 +417,8 @@ class TranscriptionService:
                 caps.whisper_backend,
                 language=lang_arg,
                 initial_prompt=initial_prompt,
+                checkpoint_dir=cache_path.with_suffix(".blocks"),
+                force=force,
             )
 
             cache_path.parent.mkdir(parents=True, exist_ok=True)

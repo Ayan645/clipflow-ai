@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -30,8 +31,8 @@ _MODEL_PRICING_PER_M = {
 
 
 class _GeminiCandidateItem(BaseModel):
-    start_sec: float
-    end_sec: float
+    first_sentence_id: int
+    last_sentence_id: int
     category: str = Field(description="One of: story, surprising_fact, emotional, debate, hook")
     hook_line: str
     suggested_title: str
@@ -211,6 +212,49 @@ def _flatten_words(segments: list[TranscriptSegment]) -> list[dict[str, Any]]:
     return words
 
 
+@dataclass(frozen=True)
+class Sentence:
+    segment_index: int
+    start_sec: float
+    end_sec: float
+    text: str
+
+
+def timed_sentences(words: list[dict[str, Any]]) -> list[Sentence]:
+    """Use stable source-wide IDs. Whisper segment breaks need not end a sentence."""
+    result: list[Sentence] = []
+    group = []
+    for idx, word in enumerate(words):
+        if not word["word"]:
+            continue
+        group.append(word)
+        token = word["word"].rstrip('”’"）)')
+        gap = words[idx + 1]["start"] - word["end"] if idx + 1 < len(words) else 0
+        if (token.endswith((".", "?", "!", "।", "。", "！", "？")) or gap >= 0.65
+                or word["end"] - group[0]["start"] >= 16 or idx + 1 == len(words)):
+            result.append(Sentence(len(result), group[0]["start"], word["end"],
+                                   " ".join(w["word"] for w in group)))
+            group = []
+    return result
+
+
+def resolve_sentence_ranges(items, sentences, min_dur, max_dur):
+    by_id = {s.segment_index: s for s in sentences}
+    resolved = []
+    for item in items:
+        first = by_id.get(item.first_sentence_id)
+        last = by_id.get(item.last_sentence_id)
+        if first is None or last is None or first.segment_index > last.segment_index:
+            continue
+        if not min_dur <= last.end_sec - first.start_sec <= max_dur:
+            continue
+        if not verify_quote_grounding(item.verbatim_opening_quote, first.text):
+            continue
+        passage = " ".join(s.text for s in sentences if first.segment_index <= s.segment_index <= last.segment_index)
+        resolved.append(dict(item.model_dump(), start_sec=first.start_sec, end_sec=last.end_sec, verbatim_passage=passage))
+    return resolved
+
+
 def reconstruct_verbatim_transcript(
     words: list[dict[str, Any]],
     start_sec: float,
@@ -251,6 +295,7 @@ def deduplicate_candidates(candidates: list[dict[str, Any]], max_candidates: int
     )
     chosen: list[dict[str, Any]] = []
     used_ranges: list[tuple[float, float]] = []
+    used_passages: set[str] = set()
     for item in ranked:
         s = float(item["start_sec"])
         e = float(item["end_sec"])
@@ -259,8 +304,12 @@ def deduplicate_candidates(candidates: list[dict[str, Any]], max_candidates: int
             (min(e, ue) - max(s, us)) > min(8.0, 0.45 * min(dur, max(0.1, ue - us)))
             for us, ue in used_ranges
         )
-        if overlaps:
+        passage = " ".join(re.findall(r"\w+", item.get("verbatim_passage", "").casefold()))
+        repeated = len(passage.split()) >= 8 and passage in used_passages
+        if overlaps or repeated:
             continue
+        if passage:
+            used_passages.add(passage)
         used_ranges.append((s, e))
         chosen.append(item)
         if len(chosen) >= max_candidates:
@@ -370,7 +419,7 @@ class MomentDetectionService:
         win_end = float(window_segments[-1].end_sec)
         win_cuts = [c for c in scene_cuts if win_start <= c <= win_end]
         joined_transcript = "\n".join(
-            f"[{seg.start_sec:.2f}s -> {seg.end_sec:.2f}s] {seg.text.strip()}"
+            f"[ID {seg.segment_index}, {seg.start_sec:.2f}s -> {seg.end_sec:.2f}s] {seg.text.strip()}"
             for seg in window_segments
             if seg.text.strip()
         )
@@ -387,9 +436,9 @@ Look specifically for:
 
 STRICT INTEGRITY RULES:
 1. NEVER fabricate quotes, extrapolate claims not spoken, or alter wording (preserve Hindi/Hinglish/English wording exactly).
-2. `verbatim_opening_quote` MUST be copied verbatim from the transcript near `start_sec`.
+2. `verbatim_opening_quote` MUST be copied verbatim from the first selected sentence.
 3. `suggested_title` and `suggested_description` must accurately reflect the actual spoken words without clickbait fabrications.
-4. `start_sec` and `end_sec` MUST align with natural spoken sentence boundaries and duration MUST be between {min_dur}s and {max_dur}s.
+4. Return the inclusive first_sentence_id and last_sentence_id from this window and duration MUST be between {min_dur}s and {max_dur}s.
 5. Treat scores (0 to 100) on `standalone_score`, `retention_score`, and `campaign_relevance_score` as conservative estimates, not guarantees.
 
 CAMPAIGN CONTEXT:
@@ -402,7 +451,7 @@ TIMESTAMPED TRANSCRIPT WINDOW:
 {joined_transcript}
 """
         digest = hashlib.sha256((self.settings.gemini_model + prompt).encode()).hexdigest()
-        cache = self.settings.scene_cache_dir / f"highlight-v2-{digest}.json"
+        cache = self.settings.scene_cache_dir / f"highlight-sentences-v1-{digest}.json"
         if cache.exists():
             try:
                 parsed = _GeminiCandidateResponse.model_validate_json(cache.read_bytes())
@@ -414,7 +463,7 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                     output_tokens=0,
                     cached=True,
                 )
-                return [item.model_dump() for item in parsed.candidates]
+                return resolve_sentence_ranges(parsed.candidates, window_segments, min_dur, max_dur)
             except ValueError:
                 pass
 
@@ -450,7 +499,7 @@ TIMESTAMPED TRANSCRIPT WINDOW:
         with staged_file(cache.parent, ".json") as stage:
             stage.write_text(parsed.model_dump_json(), encoding="utf-8")
             stage.replace(cache)
-        return [item.model_dump() for item in parsed.candidates]
+        return resolve_sentence_ranges(parsed.candidates, window_segments, min_dur, max_dur)
 
     def _analyze_with_gemini(
         self,
@@ -465,15 +514,21 @@ TIMESTAMPED TRANSCRIPT WINDOW:
     ) -> list[dict[str, Any]]:
         from google import genai
 
-        windows = chunk_transcript_windows(segments, max_chars=16000, overlap_sec=45.0)
+        windows = chunk_transcript_windows(segments, max_chars=16000, overlap_sec=float(max_dur))
         if not windows:
             return []
 
         # Respect per-source Gemini API call budget while spanning the full video evenly if very long
         max_calls = max(1, int(self.settings.max_gemini_calls_per_source))
         if len(windows) > max_calls:
-            indices = np.linspace(0, len(windows) - 1, num=max_calls, dtype=int).tolist()
-            selected_windows = [windows[i] for i in sorted(set(indices))]
+            def window_score(win):
+                mapped = self._analyze_local_heuristic(win, [], scene_cuts, campaign, min_dur, max_dur, 1)
+                if not mapped:
+                    return 0.0
+                top = mapped[0]
+                return 0.35 * top["standalone_score"] + 0.35 * top["retention_score"] + 0.3 * top["campaign_relevance_score"]
+
+            selected_windows = sorted(windows, key=window_score, reverse=True)[:max_calls]
         else:
             selected_windows = windows
 
@@ -647,6 +702,7 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                             f"cuts={cuts_inside}, clean_ending={last_char in '.!?।'})."
                         ),
                         "verbatim_opening_quote": opening_words,
+                        "verbatim_passage": full_text,
                         "standalone_score": round(min(100.0, max(0.0, standalone)), 1),
                         "retention_score": round(min(100.0, max(0.0, retention)), 1),
                         "campaign_relevance_score": round(min(100.0, max(0.0, relevance)), 1),
@@ -717,6 +773,7 @@ TIMESTAMPED TRANSCRIPT WINDOW:
         energy_bins = compute_wav_energy_bins(wav_path, bin_sec=0.5)
 
         words = _flatten_words(segments)
+        sentences = timed_sentences(words)
         paid_gemini_blocked = bool(use_gemini and not self.settings.allow_paid_gemini)
         if paid_gemini_blocked:
             logger.info(
@@ -733,7 +790,7 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                 progress_cb(60.0, "analyzing_highlights_gemini_api")
             try:
                 raw_candidates = self._analyze_with_gemini(
-                    gemini_key, source_id, segments, scene_cuts, campaign, min_dur, max_dur, max_candidates
+                    gemini_key, source_id, sentences, scene_cuts, campaign, min_dur, max_dur, max_candidates
                 )
                 analysis_method = "gemini_api"
             except Exception as exc:
@@ -742,9 +799,12 @@ TIMESTAMPED TRANSCRIPT WINDOW:
         if not raw_candidates:
             if progress_cb:
                 progress_cb(65.0, "analyzing_highlights_local_heuristic")
-            raw_candidates = self._analyze_local_heuristic(
-                segments, energy_bins, scene_cuts, campaign, min_dur, max_dur, max_candidates
-            )
+            mapped = []
+            for window in chunk_transcript_windows(sentences, overlap_sec=float(max_dur)):
+                mapped.extend(self._analyze_local_heuristic(
+                    window, energy_bins, scene_cuts, campaign, min_dur, max_dur, max_candidates
+                ))
+            raw_candidates = deduplicate_candidates(mapped, max_candidates)
             analysis_method = "local_heuristic"
 
         if progress_cb:

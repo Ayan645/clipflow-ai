@@ -53,6 +53,7 @@ def _collect_evictable_cache_files(settings: Settings) -> list[tuple[int, float,
         (0, settings.renders_dir, "*_draft.mp4"),
         (1, settings.audio_cache_dir, "*.wav"),
         (2, settings.scene_cache_dir, "*"),
+        (3, settings.transcript_cache_dir, "*.blocks/*.json"),
     ]
     for priority, directory, pattern in specs:
         if not directory.exists():
