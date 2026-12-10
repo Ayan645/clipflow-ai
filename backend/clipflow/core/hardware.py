@@ -8,6 +8,8 @@ import shutil
 import subprocess
 from typing import Literal
 
+from clipflow.core.browser_graphics import render_environment
+
 
 HardwareProfileName = Literal["apple_silicon", "nvidia", "cpu"]
 
@@ -131,7 +133,7 @@ def _probe_encoder_usable(ffmpeg_path: str, encoder: str) -> tuple[bool, str | N
         "-",
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=8, env=render_environment())
         if proc.returncode == 0:
             return True, None
         err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()[-1:]
@@ -149,7 +151,7 @@ def _probe_ffmpeg(ffmpeg_path: str | None) -> tuple[bool, bool, bool, bool, bool
             [ffmpeg_path, "-hide_banner", "-encoders"],
             text=True,
             stderr=subprocess.STDOUT,
-            timeout=5,
+            timeout=5, env=render_environment(),
         )
         listed_vt = "h264_videotoolbox" in enc_out
         listed_nvenc = "h264_nvenc" in enc_out
@@ -161,7 +163,7 @@ def _probe_ffmpeg(ffmpeg_path: str | None) -> tuple[bool, bool, bool, bool, bool
             [ffmpeg_path, "-hide_banner", "-filters"],
             text=True,
             stderr=subprocess.STDOUT,
-            timeout=5,
+            timeout=5, env=render_environment(),
         )
         has_ass = (" subtitles " in flt_out) or (" ass " in flt_out)
         has_drawtext = " drawtext " in flt_out

@@ -1,0 +1,31 @@
+{
+  "frames": 72,
+  "fps": 24.0,
+  "stream_endpoint_skew_sec": null,
+  "sampled_captions": [
+    {
+      "frame": 21,
+      "changed_pixels": 15557,
+      "region_contrast": 16.33,
+      "detected_face_coverage": [
+        0.95,
+        0.49
+      ]
+    },
+    {
+      "frame": 56,
+      "changed_pixels": 7421,
+      "region_contrast": 16.82,
+      "detected_face_coverage": [
+        0.631,
+        0.273
+      ]
+    }
+  ],
+  "issues": [
+    "Caption covers a detected face at frame 21.",
+    "Caption covers a detected face at frame 21.",
+    "Caption covers a detected face at frame 56.",
+    "Caption covers a detected face at frame 56."
+  ]
+}

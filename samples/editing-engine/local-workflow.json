@@ -1,0 +1,132 @@
+[
+  {
+    "fixture": "single",
+    "source_seconds": 7.446531,
+    "words": 21,
+    "transcript_segments": 1,
+    "highlight_method": "local_heuristic",
+    "candidates": 1,
+    "frames": 178,
+    "encoder": "h264_videotoolbox",
+    "streams": [
+      {
+        "codec_name": "h264",
+        "width": 1080,
+        "height": 1920,
+        "start_time": "0.000000",
+        "duration": "7.416667"
+      },
+      {
+        "codec_name": "aac",
+        "start_time": "0.000000",
+        "duration": "7.402667"
+      }
+    ],
+    "preview_sha256": "e1074bb50cf786d2d2228d25d62c6e648137a31ad0fccc88c0c641d69351fe05",
+    "bundle_bytes": 1825667,
+    "elapsed_s": 27.947
+  },
+  {
+    "fixture": "multi",
+    "source_seconds": 14.51093,
+    "words": 40,
+    "transcript_segments": 5,
+    "highlight_method": "local_heuristic",
+    "candidates": 1,
+    "frames": 347,
+    "encoder": "h264_videotoolbox",
+    "streams": [
+      {
+        "codec_name": "h264",
+        "width": 1080,
+        "height": 1920,
+        "start_time": "0.000000",
+        "duration": "14.446764"
+      },
+      {
+        "codec_name": "aac",
+        "start_time": "0.000000",
+        "duration": "14.460000"
+      }
+    ],
+    "preview_sha256": "89357295e79e0da4bae6aa271c59a1d796e2bdb74d14c5720718ed1708066914",
+    "bundle_bytes": 3078595,
+    "elapsed_s": 53.497
+  },
+  {
+    "fixture": "low",
+    "source_seconds": 7.446531,
+    "words": 21,
+    "transcript_segments": 1,
+    "highlight_method": "local_heuristic",
+    "candidates": 1,
+    "frames": 178,
+    "encoder": "h264_videotoolbox",
+    "streams": [
+      {
+        "codec_name": "h264",
+        "width": 1080,
+        "height": 1920,
+        "start_time": "0.000000",
+        "duration": "7.416667"
+      },
+      {
+        "codec_name": "aac",
+        "start_time": "0.000000",
+        "duration": "7.402667"
+      }
+    ],
+    "preview_sha256": "fcf8f7a8099d3095720a505a3689464b7eae3de53d3e7717904eaac00bc5df1d",
+    "bundle_bytes": 1224717,
+    "elapsed_s": 39.342
+  },
+  {
+    "fixture": "silent",
+    "source_seconds": 6.0,
+    "words": 0,
+    "transcript_segments": 0,
+    "highlight_method": "no_speech",
+    "candidates": 0,
+    "frames": 144,
+    "encoder": "h264_videotoolbox",
+    "streams": [
+      {
+        "codec_name": "h264",
+        "width": 1080,
+        "height": 1920,
+        "start_time": "0.000000",
+        "duration": "6.000000"
+      },
+      {
+        "codec_name": "aac",
+        "start_time": "0.000000",
+        "duration": "6.000000"
+      }
+    ],
+    "preview_sha256": "395ef13d599f802f74f3c322d6adf13df6c2f9639ef12c7744c169b762bfd772",
+    "bundle_bytes": 71418,
+    "elapsed_s": 25.407
+  },
+  {
+    "fixture": "long",
+    "source_seconds": 1800.0,
+    "words": 0,
+    "transcript_segments": 0,
+    "highlight_method": "no_speech",
+    "candidates": 0,
+    "frames": 75,
+    "encoder": "h264_videotoolbox",
+    "streams": [
+      {
+        "codec_name": "h264",
+        "width": 1080,
+        "height": 1920,
+        "start_time": "0.000000",
+        "duration": "5.000000"
+      }
+    ],
+    "preview_sha256": "06cb8c03e14a116b3f52b7cce2bf41b630bd6eb4489b3d771026b538d17cba29",
+    "bundle_bytes": 35638,
+    "elapsed_s": 17.477
+  }
+]

@@ -24,6 +24,12 @@ class GraphicsTimeline(BaseModel):
     plate_offset_sec: float = Field(default=0, ge=0)
     plate_duration_sec: float | None = Field(default=None, gt=0)
     captions_override: list[Word] = Field(max_length=4000)
+    font_family: str = Field(default="Inter", max_length=50)
+    secondary_font_family: str = Field(default="Playfair Display", max_length=50)
+    font_weight: int = Field(default=700, ge=100, le=900)
+    subtitle_font_size: int = Field(default=64, ge=20, le=120)
+    subtitle_primary_color: str = Field(default="#ffffff", pattern=r"^#[0-9a-fA-F]{6}$")
+    subtitle_highlight_color: str = Field(default="#ffe99c", pattern=r"^#[0-9a-fA-F]{6}$")
     hook_text: str = Field(default="", max_length=120)
     hook_duration_sec: float = Field(default=1.2, ge=0, le=8)
     subtitle_position_y_pct: float = Field(default=0.70, ge=.2, le=.9)
@@ -75,7 +81,8 @@ class GraphicsTimeline(BaseModel):
 
     def studio_patch(self):
         fields = self.model_dump(include={"captions_override", "hook_text", "hook_duration_sec"})
-        fields["style_overrides"] = {"subtitle_position_y_pct": self.subtitle_position_y_pct}
+        fields["style_overrides"] = self.model_dump(include={"subtitle_position_y_pct", "font_family",
+            "secondary_font_family", "font_weight", "subtitle_font_size", "subtitle_primary_color", "subtitle_highlight_color"})
         if self.source_ranges:
             fields.update(trim_start_sec=self.source_ranges[0][0], trim_end_sec=self.source_ranges[-1][1])
         return fields

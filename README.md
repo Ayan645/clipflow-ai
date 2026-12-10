@@ -175,3 +175,26 @@ Open http://127.0.0.1:8742. Use one server per data directory. To exercise the l
 ```
 
 The verifier uses macOS speech synthesis, generated videos, local highlight selection, SQLite and manual ZIP export. Pass `--face-model /path/to/face_landmarker.task` to reuse downloaded MediaPipe weights. The JSON results, rendered clips and export bundles are retained under the output directory.
+
+## Optional editing engine
+
+The normal development and application startup commands above also run the new transcription and highlight paths. Long audio uses resumable blocks automatically. The existing editorial renderer is the default.
+
+For browser typography, install Node 20 or later and Google Chrome locally, then run `npm ci --prefix graphics` in the checkout. Set `graphics_renderer` to `browser` in a clip's existing `style_overrides` through the create or update clip API. Preserve the other style overrides when updating. The usual draft and final render endpoints apply it. Responses report the actual `graphics_renderer` and any `graphics_warning`. Style Studio can use the same setting without changing accounts or provider configuration.
+
+With the ClipFlow Python environment activated, reproduce the sample from the repository root:
+
+```sh
+export PYTHONPATH=backend
+python scripts/render_graphics.py samples/editing-engine/plate.mp4 samples/editing-engine/timeline.json /tmp/clipflow-browser.mp4 --engine browser
+python scripts/check_graphics.py samples/editing-engine/plate.mp4 /tmp/clipflow-browser.mp4 samples/editing-engine/timeline.json
+python scripts/edit_timeline.py samples/editing-engine/timeline.json /tmp/clipflow-edit.json --edit 'Keep 0.5 to 2.5 seconds'
+python scripts/render_graphics.py samples/editing-engine/plate.mp4 /tmp/clipflow-edit.json /tmp/clipflow-edit.mp4
+python scripts/edit_timeline.py /tmp/clipflow-edit.json /tmp/clipflow-restored.json --undo
+```
+
+Use a clean CFR MP4/MOV with the original cut and no burned-in captions as the standalone plate. Add `--frame 12` and a PNG output to inspect just the transparent layer. Add `--avoid-faces` for one stable caption position selected across speech samples. The local CLI accepts a plate up to 1080p, 60 fps and three minutes. Long-form transcription operates on the original source.
+
+`GET /api/clips/{id}/graphics-timeline` exports the source ranges and output-clock words used to prepare a clip. Save the response as the input to the edit tool. Each edit writes a new file and retains its parents for undo. Commands include `Set opening hook to …`, `Remove opening hook`, `Move captions to 57%`, and `Keep 1 to 4 seconds` on the current output clock. Use `--studio-patch current-style.json` to generate a body for the clip PATCH endpoint. The second input is the clip's current style overrides as a JSON object. After a source trim, the existing editor regenerates caption timings from the saved transcript. Re-export the timeline before fine-tuning individual words. Use the normal review and render endpoints for the revised clip.
+
+[Implementation status, evidence and remaining work](CODEX_PROGRESS.md) · [Licence and implementation notes](third_party/editing-references/README.md)

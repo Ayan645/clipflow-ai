@@ -1,0 +1,21 @@
+{
+  "frames": 72,
+  "fps": 24.0,
+  "stream_endpoint_skew_sec": 0.0,
+  "measured_audio_lags_sec": [],
+  "sampled_captions": [
+    {
+      "frame": 21,
+      "changed_pixels": 17767,
+      "region_contrast": 16.25,
+      "detected_face_coverage": []
+    },
+    {
+      "frame": 56,
+      "changed_pixels": 7269,
+      "region_contrast": 17.19,
+      "detected_face_coverage": []
+    }
+  ],
+  "issues": []
+}

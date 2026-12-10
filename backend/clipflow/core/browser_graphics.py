@@ -9,8 +9,10 @@ from tempfile import TemporaryDirectory
 WORKER = Path(__file__).resolve().parents[3] / "graphics/frames.cjs"
 
 
-def render_environment(scratch):
-    env = {"HOME": str(scratch), "TMPDIR": str(scratch), "PATH": os.defpath, "LANG": "en_US.UTF-8"}
+def render_environment(scratch=None):
+    env = {"PATH": os.defpath, "LANG": "en_US.UTF-8"}
+    if scratch is not None:
+        env.update(HOME=str(scratch), TMPDIR=str(scratch))
     if os.name == "nt":
         env["SystemRoot"] = os.environ["SystemRoot"]
     return env
@@ -20,9 +22,13 @@ def browser_frames(spec, sink, scratch):
     node = shutil.which("node")
     if not node:
         raise RuntimeError("Install Node and run npm ci --prefix graphics to enable browser captions.")
-    subprocess.run([node, str(WORKER)], input=json.dumps(spec).encode(), stdout=sink,
-                   cwd=scratch, env=render_environment(scratch), check=True,
-                   timeout=max(60, len(spec["frames"])*3))
+    try:
+        subprocess.run([node, str(WORKER)], input=json.dumps(spec).encode(), stdout=sink,
+                       cwd=scratch, env=render_environment(scratch), stderr=subprocess.PIPE, check=True,
+                       timeout=max(60, len(spec["frames"])*3))
+    except subprocess.CalledProcessError as exc:
+        detail = exc.stderr.decode(errors="replace").strip()[-1200:]
+        raise RuntimeError(f"Browser graphics failed: {detail}") from exc
 
 
 def alpha_movie(path, ffmpeg, timeline, groups, width, height, fps, count):

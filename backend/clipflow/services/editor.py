@@ -1853,6 +1853,13 @@ class EditorService:
             "campaign_overrides": comp_overrides,
         }
 
+    @staticmethod
+    def _graphics_type(vis):
+        return {key: vis[key] for key in (
+            "font_family", "secondary_font_family", "font_weight", "subtitle_font_size",
+            "subtitle_primary_color", "subtitle_highlight_color",
+        )}
+
     def graphics_timeline(self, clip_id: int) -> GraphicsTimeline:
         """Resolve source-clock keeps and output-clock captions without decoding video or running ASR."""
         with self.db.session() as session:
@@ -1878,6 +1885,7 @@ class EditorService:
             if clip.captions_override_json:
                 remapped = json.loads(clip.captions_override_json)
             return GraphicsTimeline(
+                **self._graphics_type(vis),
                 source_ranges=[(k.src_start,k.src_end) for k in keeps],
                 plate_duration_sec=keeps[-1].out_end,
                 captions_override=[{key:w[key] for key in ("word","start","end")} for w in remapped
@@ -2332,6 +2340,7 @@ class EditorService:
             try:
                 layer = resources.enter_context(staged_file(self.settings.renders_dir, ".mov"))
                 timeline = GraphicsTimeline(
+                    **self._graphics_type(vis),
                     captions_override=[], hook_text=hook_text if hook_style != "none" else "",
                     hook_duration_sec=hook_duration_sec, subtitle_position_y_pct=(sub_y0+sub_strip_h/2)/target_h,
                 )
@@ -2734,7 +2743,7 @@ class EditorService:
                 y = max(y, .72)
             y = (max(min_y, min(max_y, int(target_h*y)-sub_strip_h//2))+sub_strip_h/2)/target_h
             fps = min(24., max(15., float(src.fps or 30.)))
-            spec = dict(width=target_w, height=target_h, fps=fps, frames=[int(t_off*fps)],
+            spec = dict(**self._graphics_type(vis), width=target_w, height=target_h, fps=fps, frames=[int(t_off*fps)],
                         hook_text=eff_hook_text if eff_hook_style != "none" else "", hook_duration_sec=eff_hook_dur,
                         subtitle_position_y_pct=y, groups=groups if not tpl or tpl.subtitle_enabled else [])
             try:

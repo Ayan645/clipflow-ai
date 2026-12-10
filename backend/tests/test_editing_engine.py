@@ -76,3 +76,36 @@ def test_quiet_cut_uses_middle_of_sustained_pause():
     wave[1500:2500] = 0
     wave[4200:4250] = 0
     assert quiet_cut(wave, 1000) == 2000
+
+
+def test_compare_audio_envelopes_detects_content_lag(tmp_path, monkeypatch):
+    import sys
+    from pathlib import Path
+    import numpy as np
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    import check_graphics
+    rate = 8000
+    rng = np.random.default_rng(47)
+    envelope = np.repeat(rng.uniform(.02,.8,400),80)
+    tone = np.sin(np.arange(len(envelope))*2*np.pi*330/rate)*envelope
+    files = [tmp_path/"plate.wav", tmp_path/"shift.wav"]
+    for path, signal in zip(files,[tone,np.r_[np.zeros(1200),tone[:-1200]]]):
+        with wave.open(str(path),"wb") as audio:
+            audio.setparams((1,2,rate,0,"NONE",""))
+            audio.writeframes((signal*32767).astype("<i2").tobytes())
+    assert check_graphics.measured_audio_lag(*files,4,0) == [.15]
+
+
+def test_new_timeline_endpoint_returns_render_clock(container, sample_video_path):
+    from clipflow.db.models import TranscriptSegment
+    import json
+    result = container.ingestion.ingest_local_file(sample_video_path, permission_verified=True)
+    sid = result["source"]["id"]
+    with container.db.session() as session:
+        words = [dict(word="Hello.", start=2.0, end=2.8)]
+        session.add(TranscriptSegment(source_id=sid, segment_index=0, text="Hello.",
+                                      start_sec=2, end_sec=2.8, words_json=json.dumps(words)))
+    clip = container.editor.create_clip_from_moment(source_id=sid, trim_start_sec=1, trim_end_sec=4)
+    timeline = container.editor.graphics_timeline(clip["id"])
+    assert timeline.source_ranges == [(1,4)]
+    assert timeline.captions_override[0].start == 1

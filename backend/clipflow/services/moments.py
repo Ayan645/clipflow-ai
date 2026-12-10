@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -224,13 +225,14 @@ def timed_sentences(words: list[dict[str, Any]]) -> list[Sentence]:
     """Use stable source-wide IDs. Whisper segment breaks need not end a sentence."""
     result: list[Sentence] = []
     group = []
+    words = [w for w in words if w["word"]]
     for idx, word in enumerate(words):
-        if not word["word"]:
-            continue
         group.append(word)
         token = word["word"].rstrip('”’"）)')
         gap = words[idx + 1]["start"] - word["end"] if idx + 1 < len(words) else 0
-        if (token.endswith((".", "?", "!", "।", "。", "！", "？")) or gap >= 0.65
+        abbreviated = token.lower() in {"mr.", "mrs.", "ms.", "dr.", "prof.", "e.g.", "i.e."}
+        punctuated = token.endswith((".", "?", "!", "।", "。", "！", "？")) and not abbreviated
+        if (punctuated or gap >= 0.65
                 or word["end"] - group[0]["start"] >= 16 or idx + 1 == len(words)):
             result.append(Sentence(len(result), group[0]["start"], word["end"],
                                    " ".join(w["word"] for w in group)))
@@ -596,6 +598,7 @@ TIMESTAMPED TRANSCRIPT WINDOW:
         windows: list[dict[str, Any]] = []
         n = len(segments)
 
+        scene_cuts = sorted(scene_cuts)
         for i in range(n):
             w_start = float(segments[i].start_sec)
             collected: list[TranscriptSegment] = []
@@ -646,7 +649,7 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                 burst_count = int(dynamics["burst_count"])
                 reaction_bonus = min(10.0, (max(0.0, crest_ratio - 1.5) * 4.0) + burst_count * 2.0)
 
-                cuts_inside = sum(1 for c in scene_cuts if w_start < c < w_end)
+                cuts_inside = bisect_left(scene_cuts, w_end) - bisect_right(scene_cuts, w_start)
                 visual_pacing_bonus = min(7.0, cuts_inside * 1.5)
 
                 category = "hook"

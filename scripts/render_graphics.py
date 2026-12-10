@@ -29,7 +29,8 @@ def editorial(spec, sink):
             hook = render_hook_overlay(w, h, spec["hook_text"], "cinematic_editorial",
                                        t_out=t, hook_duration_sec=spec["hook_duration_sec"],
                                        safe_left=w//12, safe_right=w-w//12, safe_top=h//10,
-                                       scale_factor=w/1080)
+                                       scale_factor=w/1080, font_family=spec["font_family"],
+                                       secondary_font_family=spec["secondary_font_family"])
             if hook is not None:
                 layer.alpha_composite(hook)
         while group and t >= group["end"]:
@@ -39,7 +40,10 @@ def editorial(spec, sink):
             idx = max((i for i, word in enumerate(words) if word["start"] <= t), default=0)
             strip_h = round(h / 5)
             strip, dy = render_editorial_subtitle_strip(
-                w, strip_h, words, idx, "modern_podcast", 64, "#ffffff", "#ffe99c",
+                w, strip_h, words, idx, "modern_podcast", spec["subtitle_font_size"],
+                spec["subtitle_primary_color"], spec["subtitle_highlight_color"],
+                font_family=spec["font_family"], secondary_font_family=spec["secondary_font_family"],
+                font_weight=spec["font_weight"],
                 safe_left=w//12, safe_right=w-w//12, scale_factor=w/1080,
                 anim_progress=min(1., round((t-group["start"])/.2*5)/5))
             layer.alpha_composite(strip, (0, round(h*spec["subtitle_position_y_pct"]-strip_h/2)+dy))
