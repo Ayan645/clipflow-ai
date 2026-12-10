@@ -12,12 +12,14 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 from typing import Any
 from urllib.parse import urlparse
 
 import httpx
 from sqlalchemy import select
 
+from clipflow.core.browser_graphics import render_environment
 from clipflow.config import Settings
 from clipflow.db.database import DatabaseManager
 from clipflow.db.models import SourceMedia, TranscriptSegment
@@ -110,7 +112,8 @@ def probe_media(path: Path, ffprobe_path: str | None = None) -> MediaProbeInfo:
         str(path),
     ]
     try:
-        out = subprocess.check_output(cmd, text=True, timeout=20)
+        with tempfile.TemporaryDirectory() as scratch:
+            out = subprocess.check_output(cmd, text=True, timeout=20, env=render_environment(scratch))
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         raise ValueError("Unable to read this video. Check its container and file integrity.") from exc
     data = json.loads(out)
@@ -179,7 +182,8 @@ def extract_audio_wav(source_path: Path, dest_wav_path: Path, ffmpeg_path: str |
             "-c:a", "pcm_s16le",
             str(tmp_wav),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        with tempfile.TemporaryDirectory() as scratch:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=render_environment(scratch))
         if proc.returncode != 0:
             if tmp_wav.exists():
                 tmp_wav.unlink(missing_ok=True)

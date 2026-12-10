@@ -1,0 +1,81 @@
+"""Versioned graphics decisions on the output clock of a clean Style Studio render."""
+from __future__ import annotations
+
+import re
+from typing import Literal
+import math
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class Word(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    word: str = Field(min_length=1, max_length=100)
+    start: float = Field(ge=0)
+    end: float = Field(gt=0)
+
+
+class GraphicsTimeline(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    version: Literal[1] = 1
+    # Source-clock spans in play order. ClipFlow silence removal can produce several.
+    source_ranges: list[tuple[float, float]] = Field(default_factory=list, max_length=4000)
+    # Offset/duration into the original clean plate for successive non-destructive trims.
+    plate_offset_sec: float = Field(default=0, ge=0)
+    plate_duration_sec: float | None = Field(default=None, gt=0)
+    captions_override: list[Word] = Field(max_length=4000)
+    hook_text: str = Field(default="", max_length=120)
+    hook_duration_sec: float = Field(default=1.2, ge=0, le=8)
+    subtitle_position_y_pct: float = Field(default=0.70, ge=.2, le=.9)
+
+    @model_validator(mode="after")
+    def ordered(self):
+        end = 0.
+        for a, b in self.source_ranges:
+            if not (math.isfinite(a) and math.isfinite(b) and end <= a < b):
+                raise ValueError("Source ranges must be finite, ordered and non-overlapping.")
+            end = b
+        duration = sum(b-a for a,b in self.source_ranges)
+        if self.source_ranges and self.plate_duration_sec and abs(duration-self.plate_duration_sec) > .005:
+            raise ValueError("Source ranges disagree with the edited plate duration.")
+        prev = 0.0
+        for word in self.captions_override:
+            if word.start < prev or word.end <= word.start:
+                raise ValueError("Caption words need ordered starts and positive durations.")
+            prev = word.start
+        return self
+
+    def edit(self, command: str) -> GraphicsTimeline:
+        """Each command returns a new validated revision; retain its parent for undo."""
+        patch = {}
+        if command.startswith("Set opening hook to "):
+            patch["hook_text"] = command.removeprefix("Set opening hook to ").strip()
+        elif command == "Remove opening hook":
+            patch["hook_text"] = ""
+        elif match := re.fullmatch(r"Move captions to (\d{1,2})%", command):
+            patch["subtitle_position_y_pct"] = int(match[1]) / 100
+        elif match := re.fullmatch(r"Keep ([0-9]+(?:\.[0-9]+)?) to ([0-9]+(?:\.[0-9]+)?) seconds", command):
+            start, end = map(float, match.groups())
+            if self.plate_duration_sec is None or not 0 <= start < end <= self.plate_duration_sec:
+                raise ValueError("Keep range must lie inside a timeline with a known duration.")
+            ranges = []
+            cursor = 0.
+            for a, b in self.source_ranges:
+                lo, hi = max(cursor, start), min(cursor+b-a, end)
+                if hi > lo:
+                    ranges.append((a+lo-cursor, a+hi-cursor))
+                cursor += b-a
+            words = [dict(word=w.word, start=max(start,w.start)-start, end=min(end,w.end)-start)
+                     for w in self.captions_override if min(end,w.end) > max(start,w.start)]
+            patch.update(source_ranges=ranges, captions_override=words, plate_offset_sec=self.plate_offset_sec+start,
+                         plate_duration_sec=end-start)
+        else:
+            raise ValueError("Use 'Set opening hook to …', 'Remove opening hook', 'Move captions to 70%', or 'Keep 1 to 4 seconds'.")
+        return type(self).model_validate(self.model_dump() | patch)
+
+    def studio_patch(self):
+        fields = self.model_dump(include={"captions_override", "hook_text", "hook_duration_sec"})
+        fields["style_overrides"] = {"subtitle_position_y_pct": self.subtitle_position_y_pct}
+        if self.source_ranges:
+            fields.update(trim_start_sec=self.source_ranges[0][0], trim_end_sec=self.source_ranges[-1][1])
+        return fields

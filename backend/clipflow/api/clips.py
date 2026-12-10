@@ -75,6 +75,16 @@ def get_clip(clip_id: int, ctx: AppContainer = Depends(get_ctx)):
         raise HTTPException(status_code=404, detail=str(exc))
 
 
+@router.get("/{clip_id}/graphics-timeline")
+def graphics_timeline(clip_id: int, ctx: AppContainer = Depends(get_ctx)):
+    try:
+        return ctx.editor.graphics_timeline(clip_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
 @router.patch("/{clip_id}")
 def update_clip(clip_id: int, req: ClipUpdateRequest, ctx: AppContainer = Depends(get_ctx)):
     try:

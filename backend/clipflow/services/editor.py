@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from contextlib import ExitStack
-from tempfile import TemporaryFile
+from tempfile import TemporaryDirectory, TemporaryFile
 from functools import lru_cache
 import gc
 import json
@@ -21,6 +21,8 @@ from PIL import Image, ImageDraw, ImageFont
 from sqlalchemy import select
 
 from clipflow.config import Settings
+from clipflow.core.browser_graphics import alpha_movie, browser_frames, render_environment
+from clipflow.core.graphics_timeline import GraphicsTimeline
 from clipflow.core.effects import EffectsConfig, EffectsProcessor, build_default_effects_for_style
 from clipflow.core.hardware import build_ffmpeg_encoder_args, detect_hardware
 from clipflow.core.typography import (
@@ -1827,6 +1829,7 @@ class EditorService:
             hook_style = "none"
 
         return {
+            "graphics_renderer": style_ov.get("graphics_renderer", "editorial"),
             "subtitle_style": sub_style,
             "font_family": font_family,
             "secondary_font_family": sec_font,
@@ -1849,6 +1852,38 @@ class EditorService:
             "hook_duration_sec": max(0.0, hook_dur),
             "campaign_overrides": comp_overrides,
         }
+
+    def graphics_timeline(self, clip_id: int) -> GraphicsTimeline:
+        """Resolve source-clock keeps and output-clock captions without decoding video or running ASR."""
+        with self.db.session() as session:
+            clip = session.get(Clip, clip_id)
+            if not clip:
+                raise KeyError(f"Clip {clip_id} not found.")
+            src = session.get(SourceMedia, clip.source_id)
+            tpl = session.get(EditingTemplate, clip.template_id) if clip.template_id else None
+            if not tpl:
+                tpl = session.scalar(select(EditingTemplate).where(EditingTemplate.is_default.is_(True)))
+            campaign = session.get(Campaign, clip.campaign_id) if clip.campaign_id else None
+            vis = self._resolve_clip_visual_config(tpl, clip, campaign)
+            segments = session.scalars(select(TranscriptSegment).where(
+                TranscriptSegment.source_id == src.id, TranscriptSegment.end_sec >= clip.trim_start_sec,
+                TranscriptSegment.start_sec <= clip.trim_end_sec).order_by(TranscriptSegment.segment_index))
+            words = [w for seg in segments for w in json.loads(seg.words_json or "[]")]
+            keeps, remapped = compute_keep_segments(
+                words, Path(src.audio_wav_path) if src.audio_wav_path else None,
+                clip.trim_start_sec, clip.trim_end_sec, remove_silence=clip.remove_silence,
+                min_silence_ms=tpl.min_silence_ms if tpl else 750,
+                silence_threshold_db=tpl.silence_threshold_db if tpl else -38,
+                pad_ms=tpl.silence_pad_ms if tpl else 160)
+            if clip.captions_override_json:
+                remapped = json.loads(clip.captions_override_json)
+            return GraphicsTimeline(
+                source_ranges=[(k.src_start,k.src_end) for k in keeps],
+                plate_duration_sec=keeps[-1].out_end,
+                captions_override=[{key:w[key] for key in ("word","start","end")} for w in remapped
+                                   if w["end"] > w["start"]] if not tpl or tpl.subtitle_enabled else [],
+                hook_text=vis["hook_text"] if vis["hook_style"] != "none" else "",
+                hook_duration_sec=vis["hook_duration_sec"], subtitle_position_y_pct=vis["subtitle_position_y_pct"])
 
     def render_clip(
         self,
@@ -1884,6 +1919,7 @@ class EditorService:
     def _render(self, clip_id: int, quality: str, progress_cb, resources: ExitStack):
         import time as _time
         _t_render_start = _time.perf_counter()
+        child_env = render_environment(resources.enter_context(TemporaryDirectory(prefix="clipflow-media-")))
         with self.db.session() as session:
             clip = session.get(Clip, clip_id)
             if not clip:
@@ -2099,7 +2135,7 @@ class EditorService:
                 "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le",
                 str(tmp_audio),
             ]
-            aproc = subprocess.run(audio_cmd, capture_output=True, text=True, timeout=300)
+            aproc = subprocess.run(audio_cmd, env=child_env, capture_output=True, text=True, timeout=300)
             if aproc.returncode != 0:
                 raise RuntimeError(f"FFmpeg audio trim/norm failed: {aproc.stderr[-600:]}")
 
@@ -2289,16 +2325,39 @@ class EditorService:
             "-r", f"{out_fps:.3f}",
             "-i", "pipe:0",
         ]
-        if has_audio and tmp_audio.exists():
-            encode_cmd.extend(["-i", str(tmp_audio), "-c:a", "aac", "-b:a", "192k", "-shortest"])
+        total_expected_out_frames = max(1, int(round(out_duration * out_fps)))
+        browser_layer = None
+        graphics_warning = None
+        if vis["graphics_renderer"] == "browser" and (chunks or (hook_text and hook_style != "none")):
+            try:
+                layer = resources.enter_context(staged_file(self.settings.renders_dir, ".mov"))
+                timeline = GraphicsTimeline(
+                    captions_override=[], hook_text=hook_text if hook_style != "none" else "",
+                    hook_duration_sec=hook_duration_sec, subtitle_position_y_pct=(sub_y0+sub_strip_h/2)/target_h,
+                )
+                alpha_movie(layer, ffmpeg, timeline, chunks, target_w, target_h, out_fps, total_expected_out_frames)
+                browser_layer = layer
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                graphics_warning = f"Browser graphics unavailable; used editorial captions. {exc}"
+                logger.warning("%s", graphics_warning)
+
+        if browser_layer:
+            encode_cmd.extend(["-i", str(browser_layer)])
+        has_output_audio = has_audio and tmp_audio.exists()
+        if has_output_audio:
+            encode_cmd.extend(["-i", str(tmp_audio)])
+        color_filter = ("scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+                        "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv")
+        if browser_layer:
+            encode_cmd.extend(["-filter_complex", f"[0:v][1:v]overlay=repeatlast=0,{color_filter}[v]", "-map", "[v]"])
+        else:
+            encode_cmd.extend(["-vf", color_filter, "-map", "0:v:0"])
+        if has_output_audio:
+            encode_cmd.extend(["-map", f"{2 if browser_layer else 1}:a:0", "-c:a", "aac", "-b:a", "192k", "-shortest"])
         else:
             encode_cmd.append("-an")
-
         encode_cmd.extend(
             [
-                "-vf",
-                "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,"
-                "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
                 *enc_args,
                 "-movflags", "+faststart",
                 str(tmp_mp4),
@@ -2307,7 +2366,7 @@ class EditorService:
 
         def start_process(cmd, **pipes):
             diagnostics = resources.enter_context(TemporaryFile())
-            proc = subprocess.Popen([cmd[0], "-v", "error", "-nostats", *cmd[1:]], stderr=diagnostics, **pipes)
+            proc = subprocess.Popen([cmd[0], "-v", "error", "-nostats", *cmd[1:]], stderr=diagnostics, env=child_env, **pipes)
 
             def close_process():
                 if proc.poll() is None:
@@ -2351,7 +2410,6 @@ class EditorService:
         keep_index = 0
         src_frame_idx = 0
         out_frame_idx = 0
-        total_expected_out_frames = max(1, int(round(out_duration * out_fps)))
 
         try:
             assert dec_proc.stdout is not None
@@ -2412,7 +2470,7 @@ class EditorService:
                         is_transition_burst=is_burst,
                     )
 
-                hook_ov = _get_hook_overlay(t_out)
+                hook_ov = None if browser_layer else _get_hook_overlay(t_out)
                 if hook_ov is not None:
                     _blend(canvas, hook_ov, 0)
 
@@ -2427,7 +2485,7 @@ class EditorService:
                         scaled_sz.left_px,
                         max(scaled_sz.left_px + 40, target_w - scaled_sz.right_px),
                     )
-                sub_ov = _get_subtitle_overlay(t_out, last_bg_luma)
+                sub_ov = None if browser_layer else _get_subtitle_overlay(t_out, last_bg_luma)
                 if sub_ov is not None:
                     _blend(canvas, sub_ov, sub_y0)
 
@@ -2469,7 +2527,7 @@ class EditorService:
                 str(thumb_path),
             ],
             capture_output=True,
-            timeout=20,
+            env=child_env, timeout=20,
         )
 
         with self.db.session() as session:
@@ -2517,6 +2575,8 @@ class EditorService:
                 else ("split_screen" if use_split_screen else "single_speaker")
             ),
             "frames_rendered": out_frame_idx,
+            "graphics_renderer": "browser" if browser_layer else "editorial",
+            "graphics_warning": graphics_warning,
         }
 
     @staticmethod
@@ -2591,9 +2651,18 @@ class EditorService:
             video_path = verify_source_file(src)
             trim_start = max(0.0, float(clip.trim_start_sec))
             trim_end = min(float(src.duration_sec or clip.trim_end_sec), float(clip.trim_end_sec))
-            dur = max(0.5, trim_end - trim_start)
+            words = [word for seg in segments for word in json.loads(seg.words_json or "[]")]
+            keeps, remapped = compute_keep_segments(
+                words, Path(src.audio_wav_path) if src.audio_wav_path else None, trim_start, trim_end,
+                remove_silence=clip.remove_silence, min_silence_ms=tpl.min_silence_ms if tpl else 750,
+                silence_threshold_db=tpl.silence_threshold_db if tpl else -38.0,
+                pad_ms=tpl.silence_pad_ms if tpl else 160,
+            )
+            dur = keeps[-1].out_end
             t_off = float(time_offset_sec) if time_offset_sec is not None else min(1.4, dur * 0.25)
-            t_off = max(0.0, min(dur, t_off))
+            t_off = max(0.0, min(max(0.0, dur - 1 / max(1, src.fps or 30)), t_off))
+            keep = next((part for part in keeps if t_off < part.out_end), keeps[-1])
+            source_time = keep.src_start + t_off - keep.out_start
             crop_mode = clip.crop_mode
             crop_x_bias = float(clip.crop_x_bias or 0.0)
             merged_ov = dict(style_overrides or {})
@@ -2601,7 +2670,7 @@ class EditorService:
                 merged_ov["subtitle_style"] = subtitle_style
             vis = self._resolve_clip_visual_config(tpl, clip, campaign, override_dict=merged_ov)
             eff_hook_text = (hook_text if hook_text is not None else vis["hook_text"] or "").strip()
-            eff_hook_style = hook_style or vis["hook_style"]
+            eff_hook_style = (hook_style or vis["hook_style"]) if vis["overlay_allowed"] else "none"
             eff_hook_dur = float(hook_duration_sec) if hook_duration_sec is not None else vis["hook_duration_sec"]
             disclosure_text = clip.disclosure_text_override
             if disclosure_text is None and campaign and campaign.disclosure_required:
@@ -2624,12 +2693,12 @@ class EditorService:
 
         cap = cv2.VideoCapture(str(video_path))
         try:
-            cap.set(cv2.CAP_PROP_POS_MSEC, (trim_start + t_off) * 1000.0)
+            cap.set(cv2.CAP_PROP_POS_MSEC, source_time * 1000.0)
             ok, frame = cap.read()
         finally:
             cap.release()
         if not ok or frame is None:
-            frame = np.zeros((target_h, target_w, 3), dtype=np.uint8)
+            raise ValueError("Could not decode this preview frame. Check the source file.")
 
         dec_h, dec_w = frame.shape[:2]
         if crop_mode == "gaming_facecam_top":
@@ -2650,14 +2719,42 @@ class EditorService:
         safe_zone = get_platform_safe_zone(platform_target)
         scaled_sz = _scale_safe_zone(safe_zone, scale_factor)
 
-        if eff_hook_text and eff_hook_style != "none" and eff_hook_dur > 0.0 and (t_off <= eff_hook_dur or hook_text is not None):
+        browser_preview = False
+        if vis["graphics_renderer"] == "browser":
+            words = captions_override if captions_override is not None else remapped
+            if preview_text and preview_text.strip():
+                words = [{"word": word, "start": t_off+i*.35, "end": t_off+(i+1)*.35}
+                         for i, word in enumerate(preview_text.split())]
+            groups = _group_word_chunks(words, max_words=vis["max_words_per_line"], style=vis["subtitle_style"])
+            sub_strip_h = max(110, round(320*scale_factor))
+            min_y = scaled_sz.top_px + round(120*scale_factor)
+            max_y = max(min_y, target_h-scaled_sz.bottom_px-sub_strip_h)
+            y = vis["subtitle_position_y_pct"]
+            if crop_mode == "gaming_facecam_top":
+                y = max(y, .72)
+            y = (max(min_y, min(max_y, int(target_h*y)-sub_strip_h//2))+sub_strip_h/2)/target_h
+            fps = min(24., max(15., float(src.fps or 30.)))
+            spec = dict(width=target_w, height=target_h, fps=fps, frames=[int(t_off*fps)],
+                        hook_text=eff_hook_text if eff_hook_style != "none" else "", hook_duration_sec=eff_hook_dur,
+                        subtitle_position_y_pct=y, groups=groups if not tpl or tpl.subtitle_enabled else [])
+            try:
+                with TemporaryDirectory(prefix="clipflow-preview-") as scratch, TemporaryFile() as png:
+                    browser_frames(spec, png, scratch)
+                    png.seek(0)
+                    with Image.open(png) as overlay:
+                        _blend(canvas, _prepare_cached_overlay(overlay.convert("RGBA")))
+                browser_preview = True
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                logger.warning("Browser preview unavailable; using editorial captions: %s", exc)
+
+        if not browser_preview and eff_hook_text and eff_hook_style != "none" and eff_hook_dur > 0.0 and t_off < eff_hook_dur:
             rgba_hook = render_hook_overlay(
                 target_w,
                 target_h,
                 eff_hook_text,
                 eff_hook_style,
-                t_out=min(0.65, t_off if t_off > 0.1 else 0.65),
-                hook_duration_sec=max(0.5, eff_hook_dur),
+                t_out=t_off,
+                hook_duration_sec=eff_hook_dur,
                 safe_left=scaled_sz.left_px,
                 safe_right=max(scaled_sz.left_px + 120, target_w - scaled_sz.right_px),
                 safe_top=scaled_sz.top_px + int(round(44 * scale_factor)),
@@ -2682,7 +2779,7 @@ class EditorService:
         if top_overlay is not None:
             _blend(canvas, top_overlay)
 
-        # Resolve sample subtitle phrase near t_off (fallback sample phrase if no speech at timestamp)
+        # Show an explicit preview phrase or the caption active on the edited timeline.
         if preview_text and preview_text.strip():
             custom_words = [
                 {"word": w, "start": i * 0.35, "end": (i + 1) * 0.35}
@@ -2694,72 +2791,48 @@ class EditorService:
                 "words": custom_words,
             }
         else:
-            words = captions_override
-            if words is None:
-                raw_words = [w for s in segments for w in json.loads(s.words_json or "[]")]
-                words = [
-                    {
-                        "word": str(w.get("word", "")),
-                        "start": round(float(w["start"]) - trim_start, 3),
-                        "end": round(float(w["end"]) - trim_start, 3),
-                    }
-                    for w in raw_words
-                    if float(w.get("end", 0.0)) >= trim_start and float(w.get("start", 0.0)) <= trim_end
-                ]
-            chunks = _group_word_chunks(words or [], max_words=vis["max_words_per_line"], style=vis["subtitle_style"])
-            chosen_chunk = next((c for c in chunks if c["start"] - 0.15 <= t_off <= c["end"] + 0.35), None)
-            if chosen_chunk is None and chunks:
-                chosen_chunk = chunks[0]
-            if chosen_chunk is None:
-                chosen_chunk = {
-                    "start": 0.0,
-                    "end": 2.0,
-                    "words": [
-                        {"word": "Nobody", "start": 0.0, "end": 0.4},
-                        {"word": "tells", "start": 0.4, "end": 0.8},
-                        {"word": "you", "start": 0.8, "end": 1.1},
-                        {"word": "THIS", "start": 1.1, "end": 1.5},
-                        {"word": "PART.", "start": 1.5, "end": 2.0},
-                    ],
-                }
+            words = captions_override if captions_override is not None else remapped
+            chunks = _group_word_chunks(words, max_words=vis["max_words_per_line"], style=vis["subtitle_style"])
+            chosen_chunk = next((c for c in chunks if c["start"] - 0.08 <= t_off <= c["end"] + 0.12), None)
 
-        sub_strip_h = max(90, int(round(300 * scale_factor)))
-        min_sub_top = scaled_sz.top_px + int(round(120 * scale_factor))
-        max_safe_sub_y0 = max(min_sub_top, target_h - scaled_sz.bottom_px - sub_strip_h)
-        sub_y0 = max(min_sub_top, min(max_safe_sub_y0, int(target_h * vis["subtitle_position_y_pct"]) - sub_strip_h // 2))
-        bg_luma = sample_region_luminance(
-            canvas,
-            sub_y0,
-            min(target_h, sub_y0 + sub_strip_h),
-            scaled_sz.left_px,
-            max(scaled_sz.left_px + 40, target_w - scaled_sz.right_px),
-        )
-        w_idx = 0
-        for wi, w in enumerate(chosen_chunk["words"]):
-            if t_off >= float(w.get("start", 0.0)):
-                w_idx = wi
-        sub_ov = _render_subtitle_strip(
-            target_w,
-            sub_strip_h,
-            chosen_chunk["words"],
-            w_idx,
-            vis["subtitle_style"],
-            vis["subtitle_font_size"],
-            vis["subtitle_primary_color"],
-            vis["subtitle_highlight_color"],
-            safe_zone=safe_zone,
-            scale_factor=scale_factor,
-            font_family=vis["font_family"],
-            secondary_font_family=vis["secondary_font_family"],
-            font_weight=vis["font_weight"],
-            letter_spacing=vis["letter_spacing"],
-            line_spacing=vis["line_spacing"],
-            subtitle_animation=vis["subtitle_animation"],
-            anim_progress=1.0,
-            bg_luminance=bg_luma,
-            auto_contrast=vis["caption_auto_contrast"],
-        )
-        _blend(canvas, sub_ov, sub_y0)
+        if not browser_preview and chosen_chunk and (tpl is None or tpl.subtitle_enabled):
+            sub_strip_h = max(90, int(round(300 * scale_factor)))
+            min_sub_top = scaled_sz.top_px + int(round(120 * scale_factor))
+            max_safe_sub_y0 = max(min_sub_top, target_h - scaled_sz.bottom_px - sub_strip_h)
+            sub_y0 = max(min_sub_top, min(max_safe_sub_y0, int(target_h * vis["subtitle_position_y_pct"]) - sub_strip_h // 2))
+            bg_luma = sample_region_luminance(
+                canvas,
+                sub_y0,
+                min(target_h, sub_y0 + sub_strip_h),
+                scaled_sz.left_px,
+                max(scaled_sz.left_px + 40, target_w - scaled_sz.right_px),
+            )
+            w_idx = 0
+            for wi, w in enumerate(chosen_chunk["words"]):
+                if t_off >= float(w.get("start", 0.0)):
+                    w_idx = wi
+            sub_ov = _render_subtitle_strip(
+                target_w,
+                sub_strip_h,
+                chosen_chunk["words"],
+                w_idx,
+                vis["subtitle_style"],
+                vis["subtitle_font_size"],
+                vis["subtitle_primary_color"],
+                vis["subtitle_highlight_color"],
+                safe_zone=safe_zone,
+                scale_factor=scale_factor,
+                font_family=vis["font_family"],
+                secondary_font_family=vis["secondary_font_family"],
+                font_weight=vis["font_weight"],
+                letter_spacing=vis["letter_spacing"],
+                line_spacing=vis["line_spacing"],
+                subtitle_animation=vis["subtitle_animation"],
+                anim_progress=1.0,
+                bg_luminance=bg_luma,
+                auto_contrast=vis["caption_auto_contrast"],
+            )
+            _blend(canvas, sub_ov, sub_y0)
 
         ok_enc, buf = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
         if not ok_enc:

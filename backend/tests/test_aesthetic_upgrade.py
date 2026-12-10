@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -335,3 +336,52 @@ def test_live_preview_frame_batch_template_font_route_and_gaming_render(tmp_path
     assert Path(r_out["output_video_path"]).exists()
     assert r_out["width"] == 540 and r_out["height"] == 960
     assert r_out["layout_used"] in {"gaming_facecam_split", "single_speaker"}
+
+
+def test_style_preview_respects_silence_hook_window_and_campaign(container, sample_video_path):
+    import cv2
+    import numpy as np
+
+    source = container.ingestion.ingest_local_file(sample_video_path)["source"]
+    clip = container.editor.create_clip_from_moment(source_id=source["id"])
+    preview = container.editor.render_preview_frame
+    options = {"time_offset_sec": 3, "hook_duration_sec": 1, "hook_style": "title_card"}
+    baseline = preview(clip["id"], hook_text="", **options)
+    assert preview(clip["id"], hook_text="Expired hook", **options) == baseline
+    assert preview(clip["id"], preview_text="Explicit sample", **options) != baseline
+
+    # Without speech the flat-color fixture should have no rendered caption glyphs.
+    frame = cv2.imdecode(np.frombuffer(baseline, np.uint8), cv2.IMREAD_COLOR)
+    assert frame[500:800].std(axis=(0, 1)).max() < 2
+
+    campaign = container.campaigns.create_campaign({"title": "Plain footage", "overlay_logo_allowed": False})
+    restricted = container.editor.create_clip_from_moment(source_id=source["id"], campaign_id=campaign["id"])
+    options["time_offset_sec"] = .5
+    assert preview(restricted["id"], hook_text="Blocked hook", **options) == preview(
+        restricted["id"], hook_text="", **options
+    )
+
+
+def test_preview_seeks_in_edited_time_after_silence_cut(container, sample_video_path):
+    import cv2
+    import numpy as np
+    from clipflow.db.models import TranscriptSegment
+
+    sid = container.ingestion.ingest_local_file(sample_video_path)["source"]["id"]
+    container.ingestion.ensure_audio_cached(sid)
+    words = [{"word": "first", "start": .2, "end": 1.4},
+             {"word": "second", "start": 3.3, "end": 4.5}]
+    with container.db.session() as db:
+        db.add(TranscriptSegment(source_id=sid, segment_index=0, start_sec=.2, end_sec=4.5,
+                                 text="first second", words_json=json.dumps(words)))
+    clip = container.editor.create_clip_from_moment(source_id=sid)
+    preview = container.editor.render_preview_frame
+    def pixel():
+        jpg = preview(clip["id"], time_offset_sec=2.9)
+        return cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)[320, 220]
+    # Scene cut is at source time 3.5. Removing the silent gap moves it ahead of 2.9.
+    blue, _, red = pixel()
+    assert red > blue
+    container.review.update_clip(clip["id"], {"remove_silence": False})
+    blue, _, red = pixel()
+    assert blue > red
