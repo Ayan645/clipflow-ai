@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import { ClipItem, EditingTemplate, EffectsProfile } from "../types";
 
@@ -272,7 +272,12 @@ export function StyleStudioPanel({
 
   const clipDur = Math.max(1.0, clip.trim_end_sec - clip.trim_start_sec);
 
+  const activePreview = useRef<AbortController | null>(null);
+
   async function refreshPreviewFrame(targetState: StyleDraftState, timeSec: number) {
+    activePreview.current?.abort();
+    const request = new AbortController();
+    activePreview.current = request;
     setPreviewing(true);
     try {
       const url = await api.previewClipFrame(clip.id, {
@@ -292,12 +297,13 @@ export function StyleStudioPanel({
         hook_style: targetState.hookStyle,
         hook_duration_sec: targetState.hookDurationSec,
         effects: targetState.effects,
-      });
-      onPreviewReady(url);
+      }, request.signal);
+      if (request.signal.aborted) URL.revokeObjectURL(url);
+      else onPreviewReady(url);
     } catch (err: any) {
-      setStudioMsg(err.message);
+      if (!request.signal.aborted) setStudioMsg(err.message);
     } finally {
-      setPreviewing(false);
+      if (!request.signal.aborted) setPreviewing(false);
     }
   }
 
@@ -305,7 +311,7 @@ export function StyleStudioPanel({
     const timer = setTimeout(() => {
       refreshPreviewFrame(state, previewTime);
     }, 240);
-    return () => clearTimeout(timer);
+    return () => { clearTimeout(timer); activePreview.current?.abort(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     clip.id,

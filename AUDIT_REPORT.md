@@ -37,7 +37,7 @@ Three defects in the new automation and financial paths were corrected.
 
 ### Remaining priorities
 
-1. **High.** Autopilot can create an extra clip if a multi-clip job stops after one render and is retried. Persist a per-job manifest with completed candidate IDs before extending unattended batch use.
+1. **Resolved in follow-up.** Queued Autopilot jobs retain their selected candidates. Each newly created clip and its retry checkpoint now commit in the same SQLite transaction.
 2. **High.** Provider credentials, publication confirmation and platform-specific approval requirements still require authorized live verification. TikTok processing can require manual reconciliation. Keep manual export available.
 3. **Medium.** Campaign-wide payout allocation across multiple clips and verification of partner-reported budgets remain open. Financial records in fixture tests are synthetic. No actual earnings or revenue lift were measured.
 4. **Medium.** Draft eviction, long voiced passages across chunk boundaries, overlapping speakers and multilingual word alignment need representative creator footage. Static moving portraits test crop placement only.

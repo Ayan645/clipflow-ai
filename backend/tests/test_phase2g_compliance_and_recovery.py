@@ -445,6 +445,19 @@ def test_autopilot_retry_reuses_manifest_without_duplicate_clips(container, samp
         lambda *_a, **_kw: {"analysis_method": "local_heuristic", "created_moment_ids": mids},
     )
 
+    real_save = container.autopilot._save_job_manifest
+    def interrupted_save(job_id, manifest, session):
+        if manifest.get("completed_clips"):
+            raise RuntimeError("Interrupted checkpoint")
+        real_save(job_id, manifest, session)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(container.autopilot, "_save_job_manifest", interrupted_save)
+        with pytest.raises(RuntimeError, match="Interrupted checkpoint"):
+            container.autopilot.run_production_pipeline(source_id=src_id, campaign_id=camp["id"],
+                                                       top_n=2, use_gemini=False, job_id=job_id)
+    assert container.review.list_clips(campaign_id=camp["id"]) == []
+
     real_render = container.editor.render_clip
     call_count = 0
 

@@ -65,14 +65,14 @@ class AutopilotService:
                 return {}
         return {}
 
-    def _save_job_manifest(self, job_id: int | None, manifest: dict[str, Any]) -> None:
+    def _save_job_manifest(self, job_id: int | None, manifest: dict[str, Any], session) -> None:
         if not job_id:
             return
         payload = {"_autopilot_manifest": True, **manifest}
-        with self.db.session(immediate=True) as session:
-            job = session.get(BackgroundJob, job_id)
-            if job is not None:
-                job.result_json = json.dumps(payload, ensure_ascii=False)
+        job = session.get(BackgroundJob, job_id)
+        if job is None:
+            raise KeyError(f"Production job {job_id} no longer exists.")
+        job.result_json = json.dumps(payload, ensure_ascii=False)
 
     def run_production_pipeline(
         self,
@@ -201,7 +201,9 @@ class AutopilotService:
                 "selected_moment_ids": [int(m["id"]) for m in selected_moments],
                 "completed_clips": completed_clips,
             }
-            self._save_job_manifest(job_id, manifest)
+            if job_id:
+                with self.db.session(immediate=True) as session:
+                    self._save_job_manifest(job_id, manifest, session)
 
         # Steps 5-11: Create clips (idempotent across retries), reframe, captions, render previews, validate
         eff_quality = "final" if preview_quality == "final" else "draft"
@@ -277,19 +279,21 @@ class AutopilotService:
                             "effects": decision.effects.to_dict(),
                         },
                     }
-                clip = self.editor.create_clip_from_moment(
-                    source_id=source_id,
-                    moment_id=mid,
-                    campaign_id=campaign_id,
-                    template_id=eff_tpl_id,
-                    render_quality=eff_quality,
-                    social_account_label=social_account_label,
-                    **dir_kwargs,
-                )
-                target_clip_id = int(clip["id"])
-                completed_clips[str(mid)] = target_clip_id
-                manifest["completed_clips"] = completed_clips
-                self._save_job_manifest(job_id, manifest)
+                with self.db.session(immediate=True) as session:
+                    clip = self.editor.create_clip_from_moment(
+                        source_id=source_id,
+                        moment_id=mid,
+                        campaign_id=campaign_id,
+                        template_id=eff_tpl_id,
+                        render_quality=eff_quality,
+                        social_account_label=social_account_label,
+                        transaction=session,
+                        **dir_kwargs,
+                    )
+                    target_clip_id = int(clip["id"])
+                    completed_clips[str(mid)] = target_clip_id
+                    manifest["completed_clips"] = completed_clips
+                    self._save_job_manifest(job_id, manifest, session)
 
             if not reused_rendered:
                 render_info = self.editor.render_clip(target_clip_id, quality=eff_quality)

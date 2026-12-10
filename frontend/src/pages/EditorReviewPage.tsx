@@ -62,7 +62,11 @@ export function EditorReviewPage({
   const [checkedClipIds, setCheckedClipIds] = useState<number[]>([]);
   const [batchPresetId, setBatchPresetId] = useState<string>("");
   const [exportRes, setExportRes] = useState<any>(null);
-  const [liveFrameUrl, setLiveFrameUrl] = useState<string | null>(null);
+  const [liveFrame, setLiveFrame] = useState<{ clipId: number; url: string } | null>(null);
+  const liveFrameUrl = liveFrame && liveFrame.clipId === detail?.id ? liveFrame.url : null;
+  useEffect(() => () => {
+    if (liveFrame) URL.revokeObjectURL(liveFrame.url);
+  }, [liveFrame]);
   const [previewMode, setPreviewMode] = useState<"video" | "live_frame">("live_frame");
   const [styleDraft, setStyleDraft] = useState<StyleDraftState>({
     templateId: "",
@@ -778,12 +782,7 @@ export function EditorReviewPage({
                   setStyleDraft(next);
                   setTemplateId(next.templateId);
                 }}
-                onPreviewReady={(url) => {
-                  setLiveFrameUrl((prev) => {
-                    if (prev) URL.revokeObjectURL(prev);
-                    return url;
-                  });
-                }}
+                onPreviewReady={(url) => setLiveFrame({ clipId: detail.id, url })}
                 onPresetSaved={onRefresh}
               />
 

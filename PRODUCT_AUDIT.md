@@ -44,7 +44,7 @@
 
 ## 3. Known Limitations & Unresolved Priorities
 
-1. **Multi-Clip Partial Autopilot Retry**: Re-running an interrupted multi-clip `autopilot_produce` job after partial clip creation can create an additional clip row if no per-job candidate completion manifest exists (noted in [AUDIT_REPORT.md](AUDIT_REPORT.md)).
+1. **Style Studio preview fidelity.** The JPEG follows silence removal, subtitle timing, the hook window and campaign overlay permissions. It still uses approximate crop positions for automatic tracking. Review the rendered MP4 for final framing, B-roll and motion.
 2. **Real-World Creator Footage Validation**: Static geometric portraits, synthetic B-roll cutaways, and macOS TTS verify sync, color tags, typography, and memory bounds, but do not prove visual speaker-switching accuracy on multi-guest noisy podcasts or Hindi/Hinglish code-mixed conversational Whisper word alignment.
 3. **Live External Integrations**: Real YouTube/TikTok/Instagram uploads, authenticated partner feeds, live Gemini 2.5 Flash extraction on long videos, and live marketplace submission portals (`Whop`, `Vyro`, `Musubi`, `ClipGrow`, `Clipster`) remain unverified until creator credentials and approved accounts are connected.
 4. **Editorial Judgment Still Requires Human Review**: Virality/hook scores (`moments.py`) remain heuristics/estimates (`score_is_estimate = true`), so human review of hooks, context, disclosure placement, and campaign terms remains mandatory before uploading.
@@ -61,3 +61,8 @@
 | **Content-Aware Editing Director & Campaign Guardrails** (`services/director.py`, `review.py`) | **Implemented** | **Unit Tested + Enforced at Render** | Auto-preserves rapid-cut letterboxed promotional videos; disables B-roll, filters, or overlays when campaign rules (`footage_rules`, `editing_rules`, `overlay_logo_allowed`) forbid them. |
 | **Gaming VOD Layout & Streamer Reaction Scoring** (`editor.py`, `moments.py`) | **Implemented** | **Tested on Synthetic VOD Fixtures** | WAV crest/burst reaction scoring (`analyze_audio_dynamics`), corner webcam detection, `34%/66%` facecam+gameplay vertical stack. Synthetic HUD fixtures prove geometry & sync—real cluttered game streams remain to be validated on actual game recordings. |
 | **Visual Style Studio & Long-Form Filters** (`StyleStudioPanel.tsx`, `DailyOpportunitiesPage.tsx`) | **Implemented** | **API Tested + Production Built (`vite build`)** | Live `23–116 ms` single-frame JPEG preview endpoint (`POST /api/clips/{id}/preview-frame`), expandable FX drawer, save custom preset, batch `apply_template`, and long-form opportunity filters (`podcast`, `streamer_vod`, `interview`, `gaming`, `youtube_longform`, `storytelling`). |
+
+
+## December 10 follow-up
+
+The Autopilot retry regression now interrupts the checkpoint write itself, checks that the clip insert rolled back, and retries a failure during the second render. The preview regressions decode real JPEGs to check silent frames and verify that trimming a silent gap shifts the visible scene cut. The frontend cancels superseded frame requests and releases preview object URLs when replaced or unmounted.

@@ -133,8 +133,9 @@ export const api = {
     rejection_reason?: string;
     attestations?: Record<string, boolean>;
   }) => apiFetch<any>("/api/clips/batch", { method: "POST", body: JSON.stringify(body) }),
-  previewClipFrame: async (clipId: number, body: Record<string, any>): Promise<string> => {
+  previewClipFrame: async (clipId: number, body: Record<string, any>, signal?: AbortSignal): Promise<string> => {
     const res = await fetch(`/api/clips/${clipId}/preview-frame`, {
+      signal,
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from tempfile import TemporaryDirectory, TemporaryFile
 from functools import lru_cache
 import gc
@@ -1562,6 +1562,7 @@ class EditorService:
         self,
         *,
         source_id: int,
+        transaction=None,
         moment_id: int | None = None,
         campaign_id: int | None = None,
         template_id: int | None = None,
@@ -1579,7 +1580,7 @@ class EditorService:
         hook_duration_sec: float | None = None,
         style_overrides: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        with self.db.session() as session:
+        with (nullcontext(transaction) if transaction is not None else self.db.session()) as session:
             src = session.get(SourceMedia, source_id)
             if not src:
                 raise KeyError(f"Source {source_id} not found.")
