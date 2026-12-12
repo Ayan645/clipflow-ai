@@ -2943,7 +2943,9 @@ class EditorService:
                         scaled_sz.left_px,
                         max(scaled_sz.left_px + 40, target_w - scaled_sz.right_px),
                     )
-                sub_ov = None if browser_layer else _get_subtitle_overlay(t_out, last_bg_luma, on_paper)
+                # Resolve single-word visibility at the center of the presented frame.
+                caption_time = t_out + .5 / out_fps if sub_style == "studio_podcast" else t_out
+                sub_ov = None if browser_layer else _get_subtitle_overlay(caption_time, last_bg_luma, on_paper)
                 if sub_ov is not None:
                     if sub_style in clean_single_styles and not on_paper:
                         shade_behind_glyphs(canvas, sub_ov, caption_y)
