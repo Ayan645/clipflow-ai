@@ -583,10 +583,10 @@ TIMESTAMPED TRANSCRIPT WINDOW:
             "kyunki", "kyun", "kaise", "matlab", "sach", "galti", "raaz", "lakh", "crore",
         )
         debate_cues = ("disagree", "wrong", "problem", "versus", "argue", "myth", "debate", "but ", "lekin", "galat")
-        story_cues = ("remember", "happened", "story", "years ago", "when i", "started", "finally", "kahani", "jab")
-        emotion_cues = ("crazy", "insane", "heartbreaking", "proud", "terrified", "love", "hate", "honestly", "dil", "emotional")
-        reaction_cues = ("bro", "what", "no way", "oh my god", "wait", "chat", "haha", "lmao", "what the", "arre", "bhai", "kya")
-        gaming_cues = ("clutch", "headshot", "ace", "squad", "respawn", "boss", "win", "match", "lobby", "level", "damage", "rank")
+        story_cues = ("remember", "happened", "story", "years ago", "when i", "started", "finally", "kahani", "jab", "experienced", "childhood")
+        emotion_cues = ("crazy", "insane", "heartbreaking", "proud", "terrified", "love", "hate", "honestly", "dil", "emotional", "worst thing", "cried", "tears", "family", "children")
+        reaction_cues = ("no way", "oh my god", "haha", "lmao", "what the", "arre", "bhai")
+        gaming_cues = ("clutch", "headshot", "respawn", "lobby", "valorant", "fortnite", "minecraft", "elden ring", "killstreak", "kda", "ranked match")
         revelation_cues = (
             "turns out", "plot twist", "nobody knew", "unexpected", "what happened next",
             "wait until", "revealed", "asli sach", "sabse bada",
@@ -631,9 +631,9 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                 num_hits = len(re.findall(r"\b\d+(?:\.\d+)?%?\b", full_text))
                 debate_hits = sum(1 for cue in debate_cues if cue in lower_text)
                 story_hits = sum(1 for cue in story_cues if cue in lower_text)
-                emotion_hits = sum(1 for cue in emotion_cues if cue in lower_text)
-                reaction_hits = sum(1 for cue in reaction_cues if cue in lower_text)
-                gaming_hits = sum(1 for cue in gaming_cues if cue in lower_text)
+                emotion_hits = sum(1 for cue in emotion_cues if re.search(rf"\b{re.escape(cue)}\b", lower_text))
+                reaction_hits = sum(1 for cue in reaction_cues if re.search(rf"\b{re.escape(cue)}\b", lower_text))
+                gaming_hits = sum(1 for cue in gaming_cues if re.search(rf"\b{re.escape(cue)}\b", lower_text))
                 rev_hits = sum(1 for cue in revelation_cues if cue in lower_text)
                 promo_hits = sum(1 for cue in promo_ad_cues if cue in lower_text)
 
@@ -666,14 +666,14 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                 category = "hook"
                 if gaming_hits >= 1 or (campaign_cat == "gaming" and (crest_ratio >= 1.8 or cuts_inside >= 2)):
                     category = "gaming"
-                elif reaction_hits >= 1 or crest_ratio >= 2.2 or (burst_count >= 2 and emotion_hits >= 1):
+                elif emotion_hits >= max(debate_hits, story_hits, 1):
+                    category = "emotional"
+                elif reaction_hits >= 1 or (crest_ratio >= 2.35 and "!" in full_text and burst_count >= 2):
                     category = "streamer_reaction"
                 elif debate_hits >= max(story_hits, emotion_hits, 1):
                     category = "debate"
                 elif story_hits >= max(emotion_hits, 1):
                     category = "story"
-                elif emotion_hits >= 1:
-                    category = "emotional"
                 elif num_hits >= 2:
                     category = "surprising_fact"
 

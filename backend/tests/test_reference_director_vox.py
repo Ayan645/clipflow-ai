@@ -292,3 +292,130 @@ def test_studio_podcast_autopilot_end_to_end_and_preview_frame(tmp_path: Path):
     exp = client.post(f"/api/clips/{clip_id}/export")
     assert exp.status_code == 200, exp.text
     assert Path(exp.json()["bundle_zip_path"]).exists()
+
+
+def test_ronaldo_lab_tightened_categories_and_director_routing(container):
+    from types import SimpleNamespace
+    from clipflow.services.director import EditingDirector
+
+    svc = container.moments
+    segs = [
+        SimpleNamespace(
+            segment_index=0,
+            start_sec=0.0,
+            end_sec=26.0,
+            text=(
+                "How do you win another match at this level when people doubt what happened? "
+                "The boss knows my heart and my family experienced difficult times."
+            ),
+            words_json="[]",
+        )
+    ]
+    cands = svc._analyze_local_heuristic(segs, [0.2] * 52, [], None, min_dur=15, max_dur=45, max_candidates=3)
+    assert cands
+    assert all(c["category"] != "gaming" for c in cands)
+    assert all(c["category"] != "streamer_reaction" for c in cands)
+
+    director = EditingDirector()
+    camp = SimpleNamespace(
+        title="Sports Interview Clips",
+        brand_name="Media",
+        footage_rules="",
+        editing_rules="",
+        content_category="interview",
+        overlay_logo_allowed=True,
+        allow_broll=False,
+        music_policy="",
+    )
+    moment = SimpleNamespace(
+        category=cands[0]["category"],
+        verbatim_transcript=segs[0].text,
+        duration_sec=26.0,
+        start_sec=0.0,
+        end_sec=26.0,
+        scene_boundaries_json="[]",
+        hook_line="Doubt never stopped me",
+        suggested_title="Facing doubt",
+    )
+    dec = director.direct_clip(campaign=camp, moment=moment, energy_bins=[0.2] * 60)
+    assert dec.framing_mode == "auto_podcast_director"
+    assert dec.subtitle_style in {"emotional_storytelling", "cinematic_editorial", "studio_podcast"}
+    assert dec.effects.fade_transition_sec == 0.0
+
+
+def test_ronaldo_lab_compose_podcast_wide_fallback_and_banner_safety(tmp_path: Path):
+    import cv2
+    import numpy as np
+    from clipflow.core.podcast_canvas import apply_behind_subject_title, compose_podcast, shade_behind_glyphs
+    from clipflow.core.podcast_director import PodcastShot
+    from clipflow.core.reference_dna import detect_persistent_lower_banner
+
+    # Compose must NOT crop onto closeup face coords when live speaker_samples is empty on a wide shot
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    frame[:, 40:140] = (40, 120, 220)   # left speaker area
+    frame[:, 500:600] = (220, 120, 40)  # right speaker area
+    plan = {
+        "banner": {"detected": False, "banner_top_pct": 1.0},
+        "face_centers": [(0.5, 0.4, 0.35)],
+        "speaker_samples": [(1.0, False, [])],
+    }
+    shot = PodcastShot(0.0, 4.0, "single_closeup", 0.5, 1.0, 1.0, 1.0, "test")
+    canvas = compose_podcast(frame, plan, shot, 270, 480, t_out=1.0)
+    # Clean wide letterbox keeps both edge colors visible rather than blank black center crop
+    assert int(canvas.max()) > 100
+
+    # Moving/inconsistent horizontal edge across wide frames should NOT trigger persistent lower banner
+    p_banner = tmp_path / "var_edge.mp4"
+    vw = cv2.VideoWriter(str(p_banner), cv2.VideoWriter_fourcc(*"mp4v"), 5.0, (320, 180))
+    for i in range(6):
+        img = np.zeros((180, 320, 3), dtype=np.uint8)
+        row = 135 + i * 6
+        img[row:, :] = 200
+        vw.write(img)
+    vw.release()
+    res = detect_persistent_lower_banner(p_banner, [0.1, 0.3, 0.6, 0.9])
+    assert res["detected"] is False
+
+    # Behind-subject depth title composite preserves canvas shape safely
+    title = np.zeros((480, 270, 4), dtype=np.uint8)
+    title[40:90, 50:220] = (240, 230, 200, 230)
+    comp = apply_behind_subject_title(canvas, title)
+    assert comp.shape == (480, 270, 3)
+
+    # Localized shade_behind_glyphs reduces bright patch without failing
+    white_shirt = np.full((480, 270, 3), 235, dtype=np.uint8)
+    inv = np.full((60, 120, 4), 255, dtype=np.uint8)
+    inv[:, :, 0] = 0
+    shade_behind_glyphs(white_shirt, (75, 10, 120, inv), 300)
+    assert int(white_shirt[320:340, 110:150].mean()) < 235
+
+
+def test_ronaldo_lab_vox_quantitative_and_effects_fade_lift():
+    import numpy as np
+    from clipflow.core.effects import EffectsConfig, EffectsProcessor
+    from clipflow.core.vox_graphics import plan_vox_callouts, render_vox_callout_overlay
+
+    words = [
+        {"word": "He", "start": 0.2, "end": 0.4},
+        {"word": "got", "start": 0.5, "end": 0.8},
+        {"word": "offered", "start": 1.0, "end": 1.4},
+        {"word": "350", "start": 2.2, "end": 2.6},
+        {"word": "million", "start": 2.6, "end": 3.0},
+        {"word": "for", "start": 8.6, "end": 8.9},
+        {"word": "two", "start": 9.0, "end": 9.3},
+        {"word": "years.", "start": 9.3, "end": 9.8},
+    ]
+    evs = plan_vox_callouts(words, out_duration=14.0, hook_duration_sec=0.0)
+    kinds = {ev.kind for ev in evs}
+    assert "stat_bar" in kinds
+    assert "timeline_node" in kinds
+    for ev in evs:
+        rgba = render_vox_callout_overlay(540, 960, ev, ev.start_sec + 0.5, scale_factor=0.5)
+        assert rgba is not None and rgba.size == (540, 960)
+
+    cfg = EffectsConfig(fade_transition_sec=0.5, film_burn_intensity=0.35)
+    proc = EffectsProcessor(270, 480, 24.0, 6.0, cfg, beat_times=[2.0])
+    src = np.full((480, 270, 3), 180, dtype=np.uint8)
+    f0 = proc.apply_to_frame(src.copy(), 0, 0.0)
+    assert float(f0.mean()) >= 110.0  # warm 0.68 opening lift instead of pitch-black 5%
+

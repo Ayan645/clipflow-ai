@@ -412,9 +412,9 @@ class EffectsProcessor:
         if not config.preserve_original_edit and config.light_leak_intensity > 0.0:
             self._light_leak_maps = self._build_light_leak_maps()
 
-        self._film_burn_map: np.ndarray | None = None
+        self._film_burn_maps: tuple[np.ndarray, np.ndarray] | None = None
         if not config.preserve_original_edit and config.film_burn_intensity > 0.0:
-            self._film_burn_map = self._build_film_burn_map()
+            self._film_burn_maps = self._build_film_burn_maps()
 
     def _init_grain_bank(self, style: str) -> None:
         """Build 6 tileable monochrome grain overlays (stored as int8/int16 at half res -> ~6 MB)."""
@@ -464,40 +464,53 @@ class EffectsProcessor:
         leak_b = cv2.GaussianBlur(leak_b, (0, 0), sigmaX=max(4.0, self.qw * 0.06))
         return leak_a, leak_b
 
-    def _build_film_burn_map(self) -> np.ndarray:
-        """Create organic deep-crimson -> molten amber -> white-hot celluloid burn frame."""
+    def _build_film_burn_maps(self) -> tuple[np.ndarray, np.ndarray]:
+        """Create two asymmetric celluloid burn plates (right edge ember + sweeping core flash)."""
         y = np.linspace(-1.0, 1.0, self.qh, dtype=np.float32)[:, None]
         x = np.linspace(-1.0, 1.0, self.qw, dtype=np.float32)[None, :]
 
-        # Asymmetric flare blooming from right & left perforations
-        r_glow = np.exp(-(((x - 0.95) / 0.42) ** 2 + ((y - 0.12) / 0.72) ** 2))
-        l_glow = np.exp(-(((x + 0.96) / 0.34) ** 2 + ((y + 0.18) / 0.65) ** 2)) * 0.82
-        core_hot = np.exp(-(((x - 0.92) / 0.18) ** 2 + ((y - 0.08) / 0.35) ** 2))
+        fibers = self.rng.uniform(0.75, 1.22, size=(self.qh, self.qw)).astype(np.float32)
+        fibers = cv2.GaussianBlur(fibers, (0, 0), sigmaX=2.4)
+        sprocket = 0.85 + 0.15 * np.sin(y * 14.0 + 0.6)
 
-        # Organic emulsion grain variation along burn border
-        fibers = self.rng.uniform(0.78, 1.15, size=(self.qh, self.qw)).astype(np.float32)
-        fibers = cv2.GaussianBlur(fibers, (0, 0), sigmaX=2.2)
+        # Phase A: Deep burgundy-crimson edge bleed + warm amber side corona
+        r_lobe = np.exp(-(((x - 0.92) / 0.44) ** 2 + ((y + 0.18) / 0.68) ** 2))
+        l_lobe = np.exp(-(((x + 0.95) / 0.34) ** 2 + ((y - 0.22) / 0.58) ** 2)) * 0.78
+        burn_a = np.zeros((self.qh, self.qw, 3), dtype=np.float32)
+        e_a = (r_lobe + l_lobe) * fibers * sprocket
+        burn_a[:, :, 0] = np.clip(e_a * 0.05, 0.0, 1.0)
+        burn_a[:, :, 1] = np.clip(e_a * 0.28, 0.0, 1.0)
+        burn_a[:, :, 2] = np.clip(e_a * 1.10, 0.0, 1.0)
 
-        burn = np.zeros((self.qh, self.qw, 3), dtype=np.float32)
-        energy = (r_glow + l_glow) * fibers
-        # BGR: deep red edge transitioning to orange-amber and creamy hot core
-        burn[:, :, 0] = np.clip(core_hot * 0.72 + energy * 0.08, 0.0, 1.0)
-        burn[:, :, 1] = np.clip(core_hot * 0.90 + energy * 0.34, 0.0, 1.0)
-        burn[:, :, 2] = np.clip(core_hot * 1.0 + energy * 1.15, 0.0, 1.0)
-        return cv2.GaussianBlur(burn, (0, 0), sigmaX=max(5.0, self.qw * 0.06))
+        # Phase B: Travelling white-hot / golden halide sweep across frame diagonal
+        core = np.exp(-(((x - 0.35) / 0.48) ** 2 + ((y - 0.10) / 0.52) ** 2))
+        edge_streak = np.exp(-(((x + 0.78) / 0.28) ** 2 + ((y + 0.35) / 0.75) ** 2)) * 0.90
+        burn_b = np.zeros((self.qh, self.qw, 3), dtype=np.float32)
+        burn_b[:, :, 0] = np.clip(core * 0.58 + edge_streak * 0.08, 0.0, 1.0)
+        burn_b[:, :, 1] = np.clip(core * 0.86 + edge_streak * 0.42, 0.0, 1.0)
+        burn_b[:, :, 2] = np.clip(core * 1.00 + edge_streak * 1.15, 0.0, 1.0)
 
-    def _burn_envelope_at(self, t_out: float, *, force_preview: bool = False) -> float:
+        s_x = max(5.5, self.qw * 0.065)
+        return (
+            cv2.GaussianBlur(burn_a, (0, 0), sigmaX=s_x),
+            cv2.GaussianBlur(burn_b, (0, 0), sigmaX=s_x),
+        )
+
+    def _burn_envelope_at(self, t_out: float, *, force_preview: bool = False) -> tuple[float, float]:
         if self.config.film_burn_intensity <= 0.0:
-            return 0.0
+            return 0.0, 0.5
         if force_preview:
-            return 0.85 * self.config.film_burn_intensity
+            return 0.85 * self.config.film_burn_intensity, 0.65
         peak = 0.0
+        best_phase = 0.5
         for bt in self.beat_times:
             dist = abs(t_out - bt)
             if dist <= 0.42:
-                env = 0.5 * (1.0 + math.cos(math.pi * dist / 0.42))
-                peak = max(peak, env)
-        return peak * self.config.film_burn_intensity
+                env = (0.5 * (1.0 + math.cos(math.pi * dist / 0.42))) ** 1.3
+                if env > peak:
+                    peak = env
+                    best_phase = max(0.0, min(1.0, (t_out - (bt - 0.42)) / 0.84))
+        return peak * self.config.film_burn_intensity, best_phase
 
     def apply_to_frame(
         self,
@@ -596,10 +609,15 @@ class EffectsProcessor:
             leak_mix = (leak_a * phase + leak_b * (1.0 - phase)) * (0.48 * cfg.light_leak_intensity)
             overlay_q = leak_mix
 
-        burn_env = self._burn_envelope_at(t_out, force_preview=force_burn_preview)
-        if self._film_burn_map is not None and burn_env > 0.02:
-            burn_scaled = self._film_burn_map * (0.88 * burn_env)
-            overlay_q = burn_scaled if overlay_q is None else (overlay_q + burn_scaled)
+        burn_env, burn_phase = self._burn_envelope_at(t_out, force_preview=force_burn_preview)
+        if self._film_burn_maps is not None and burn_env > 0.02:
+            burn_a, burn_b = self._film_burn_maps
+            pulse_mix = math.sin(burn_phase * math.pi)
+            burn_dyn = (burn_a * (1.0 - 0.75 * pulse_mix) + burn_b * (0.85 * pulse_mix)) * (0.92 * burn_env)
+            # Flip horizontally on alternating burns for organic celluloid variety
+            if int(round(t_out / 3.0)) % 2 == 1:
+                burn_dyn = burn_dyn[:, ::-1, :]
+            overlay_q = burn_dyn if overlay_q is None else (overlay_q + burn_dyn)
 
         if overlay_q is not None:
             over_full = cv2.resize(np.clip(overlay_q, 0.0, 0.95), (self.width, self.height), interpolation=cv2.INTER_LINEAR)
@@ -615,10 +633,11 @@ class EffectsProcessor:
                 gain *= 1.0 + 0.22 * cfg.exposure_ramp_intensity * (1.0 - t_out / 0.55)
         if cfg.fade_transition_sec > 0.0:
             fsec = cfg.fade_transition_sec
-            if t_out < fsec:
-                gain *= max(0.05, t_out / fsec)
+            in_sec = min(0.16, fsec)
+            if t_out < in_sec:
+                gain *= 0.68 + 0.32 * (t_out / max(0.01, in_sec))
             elif self.duration_sec - t_out < fsec:
-                gain *= max(0.05, (self.duration_sec - t_out) / fsec)
+                gain *= max(0.08, (self.duration_sec - t_out) / fsec)
 
         if self._vignette_mask is not None or abs(gain - 1.0) > 1e-3:
             out_f = out.astype(np.float32) * gain

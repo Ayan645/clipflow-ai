@@ -57,28 +57,46 @@ def plan_vox_callouts(
     min_start = max(1.8, hook_duration_sec + 0.4)
     min_gap = 6.0
 
-    # Priority 1: Real spoken statistics / percentages / prices from transcript
+    # Priority 1: Real spoken statistics, currencies, multi-token figures, percentages, or timelines
     for idx, w in enumerate(words_remapped):
         t = float(w.get("start", 0.0))
         if t < min_start or t > out_duration - 2.4:
             continue
         raw = str(w.get("word", "")).strip()
-        if re.search(r"(\d+(?:\.\d+)?%|\$\d+)", raw):
-            if all(abs(t - ev.start_sec) >= min_gap for ev in events):
-                ctx_words = [
-                    str(words_remapped[k].get("word", "")).strip()
-                    for k in range(max(0, idx), min(len(words_remapped), idx + 4))
-                ]
-                sub = " ".join(ctx_words).strip(" ,.;:!?")
-                events.append(
-                    VoxCalloutEvent(
-                        kind="stat_card",
-                        headline=raw.strip(",.;!?"),
-                        sublabel=sub[:40],
-                        start_sec=round(t, 2),
-                        end_sec=round(min(out_duration - 0.3, t + 3.2), 2),
-                    )
-                )
+        clean_raw = raw.strip(",.;!?")
+        num_words = {"two": "2", "three": "3", "four": "4", "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10"}
+        norm_num = num_words.get(clean_raw.lower(), clean_raw)
+        next_word = str(words_remapped[idx + 1].get("word", "")).strip(" ,.;!?").lower() if idx + 1 < len(words_remapped) else ""
+        is_money_or_pct = bool(re.search(r"(\d+(?:\.\d+)?%|[\$\£\€]\d+)", raw))
+        is_scaled_stat = bool(
+            re.fullmatch(r"[\$\£\€]?\d+(?:[.,]\d+)?", norm_num)
+            and next_word in {"million", "billion", "thousand", "percent", "goals", "trophies"}
+        )
+        is_timeline = bool(
+            re.fullmatch(r"\d+(?:\.\d+)?", norm_num)
+            and next_word in {"years", "year", "months", "season", "seasons"}
+            and float(norm_num) >= 2.0
+        )
+        if not (is_money_or_pct or is_scaled_stat or is_timeline):
+            continue
+        if not all(abs(t - ev.start_sec) >= min_gap for ev in events):
+            continue
+        headline = f"{norm_num} {next_word.upper()}" if (is_scaled_stat or is_timeline) else clean_raw
+        ctx_words = [
+            str(words_remapped[k].get("word", "")).strip()
+            for k in range(max(0, idx - 2), min(len(words_remapped), idx + 4))
+        ]
+        sub = " ".join(ctx_words).strip(" ,.;:!?")
+        kind = "timeline_node" if is_timeline else ("stat_bar" if is_scaled_stat else "stat_card")
+        events.append(
+            VoxCalloutEvent(
+                kind=kind,
+                headline=headline[:24],
+                sublabel=sub[:40],
+                start_sec=round(t, 2),
+                end_sec=round(min(out_duration - 0.3, t + 3.4), 2),
+            )
+        )
 
     # Illustrate containment only when the speaker links an entry to a folder.
     terms = [str(w["word"]).strip(" ,.!?:;").casefold() for w in words_remapped]
@@ -169,8 +187,9 @@ def render_vox_callout_overlay(
 
     pad_x = max(18, int(round(32 * scale_factor)))
     pad_y = max(12, int(round(22 * scale_factor)))
-    card_w = min(int(width * 0.78), max(sw, hw) + pad_x * 2)
-    card_h = sh + hh + pad_y * 2 + int(round(16 * scale_factor))
+    extra_bar_h = int(round(26 * scale_factor)) if event.kind in {"stat_bar", "timeline_node"} else 0
+    card_w = min(int(width * 0.78), max(sw, hw, int(round(280 * scale_factor))) + pad_x * 2)
+    card_h = sh + hh + pad_y * 2 + int(round(16 * scale_factor)) + extra_bar_h
 
     # Position cleanly in upper clear space above speaker's forehead / top HUD safe zone
     slide_px = int(round((1.0 - in_p) * 18.0 * scale_factor))
@@ -229,4 +248,22 @@ def render_vox_callout_overlay(
         (24, 24, 27, alpha),
         letter_spacing=0.8 * scale_factor,
     )
+    if event.kind == "stat_bar":
+        bx0 = x0 + pad_x
+        bx1 = x1 - pad_x
+        by = hl_y1 + int(round(12 * scale_factor))
+        bh = max(4, int(round(7 * scale_factor)))
+        draw.rectangle([(bx0, by), (bx1, by + bh)], fill=(214, 206, 192, alpha))
+        fill_w = int(round((bx1 - bx0) * min(1.0, in_p * 1.1) * 0.84))
+        draw.rectangle([(bx0, by), (bx0 + fill_w, by + bh)], fill=(220, 38, 38, alpha))
+    elif event.kind == "timeline_node":
+        tx0 = x0 + pad_x
+        tx1 = x1 - pad_x
+        ty = hl_y1 + int(round(15 * scale_factor))
+        r = max(4, int(round(6 * scale_factor)))
+        draw.line([(tx0, ty), (tx1, ty)], fill=(120, 113, 102, alpha), width=max(1, int(round(2 * scale_factor))))
+        for frac, active_dot in ((0.0, False), (0.5, False), (min(1.0, in_p), True)):
+            nx = tx0 + int(round((tx1 - tx0) * frac))
+            col = (220, 38, 38, alpha) if active_dot else (68, 64, 60, alpha)
+            draw.ellipse([(nx - r, ty - r), (nx + r, ty + r)], fill=col)
     return canvas

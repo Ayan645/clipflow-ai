@@ -108,9 +108,11 @@ def plan_podcast_camera_shots(
     start = 0.
     shots = []
     def append(end):
-        reason = ("Insufficient unique voiced mouth evidence; retain both subjects" if state=="wide_twoshot"
+        reason = ("Insufficient unique voiced mouth evidence; retain both subjects" if state == "wide_twoshot"
                   else "Sustained lip activity during audible speech")
-        shots.append(PodcastShot(start,end,state,cx,1.,1.,1.,reason))
+        # Gentle 1.0 -> 1.045 push on long closeups (> 6.5s) keeps eye engagement alive without jitter
+        z_end = 1.045 if (state != "wide_twoshot" and (end - start) >= 6.5) else 1.0
+        shots.append(PodcastShot(start, end, state, cx, 1.0, z_end, 1.0, reason))
     for idx,(t,_,_) in enumerate(samples):
         new_state,new_cx = classify(idx)
         if state==new_state or t-start<2.8 or out_duration-t<1.4:
@@ -126,6 +128,7 @@ def plan_podcast_camera_shots(
     append(out_duration)
     faces = [f for _,_,group in samples for f in group]
     return {"banner":banner_info,"crop_bottom_limit":1.0,"shots":shots,
+            "speaker_samples":samples,
             "face_centers":[(float(np.median([f[0] for f in group])),float(np.median([f[1] for f in group])),
                              float(np.median([f[2] for f in group]))) for group in
                             ([f for f in faces if f[0]<.5],[f for f in faces if f[0]>=.5]) if group],

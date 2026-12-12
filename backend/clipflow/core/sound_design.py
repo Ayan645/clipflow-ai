@@ -243,19 +243,26 @@ def plan_sfx_events(
         return 0.0 <= t <= max(0.0, duration_sec - 0.2) and all(abs(t - ev["t"]) >= min_gap for ev in events)
 
     if cfg.impact_on_hooks and has_hook:
-        events.append({"t": 0.04, "name": "swoosh", "gain_db": round(-14.0 + gain_offset, 1)})
+        events.append({"t": 0.04, "name": "impact", "gain_db": round(-16.5 + gain_offset, 1)})
 
     if cfg.film_burn_sfx:
         for bt in sorted(beat_times):
             t_ev = max(0.0, round(bt - 0.14, 3))
             if _can_place(t_ev):
-                events.append({"t": t_ev, "name": "film_burn", "gain_db": round(-13.0 + gain_offset, 1)})
+                events.append({"t": t_ev, "name": "film_burn", "gain_db": round(-14.5 + gain_offset, 1)})
+
+    # Add a subtle pre-payoff riser leading into a major transition / closing beat (never overlapping speech climax)
+    late_beats = [bt for bt in sorted(set(cut_times) | set(beat_times)) if duration_sec * 0.45 <= bt <= duration_sec - 1.5]
+    if late_beats and cfg.sfx_intensity >= 0.35:
+        riser_t = max(0.2, round(late_beats[0] - 1.20, 3))
+        if _can_place(riser_t):
+            events.append({"t": riser_t, "name": "riser", "gain_db": round(-21.5 + gain_offset, 1)})
 
     if cfg.whoosh_on_cuts:
         for ct in sorted(cut_times):
             t_ev = max(0.0, round(ct - 0.22, 3))
             if _can_place(t_ev):
-                events.append({"t": t_ev, "name": "whoosh", "gain_db": round(-17.0 + gain_offset, 1)})
+                events.append({"t": t_ev, "name": "swoosh", "gain_db": round(-18.0 + gain_offset, 1)})
 
     return sorted(events[:8], key=lambda ev: ev["t"])
 

@@ -266,7 +266,17 @@ def group_semantic_phrases(
     if not words:
         return []
 
-    single_word_styles = {"modern_podcast", "studio_podcast", "streamer_reaction", "gaming", "kinetic_typography"}
+    single_word_styles = {
+        "modern_podcast",
+        "studio_podcast",
+        "streamer_reaction",
+        "gaming",
+        "kinetic_typography",
+        "cinematic_editorial",
+        "emotional_storytelling",
+        "luxury_editorial",
+        "documentary",
+    }
     eff_mode = caption_mode.lower().strip() if caption_mode else "auto"
     if eff_mode == "single_word" or max_words == 1 or (eff_mode == "auto" and style in single_word_styles):
         cues: list[dict[str, Any]] = []
@@ -437,18 +447,106 @@ def render_editorial_subtitle_strip(
     if not chunk_words:
         return img, 0
 
-    if style == "studio_podcast" and len(chunk_words)==1:
-        text = str(chunk_words[0]["word"]).strip()
-        p = min(1., max(0., anim_progress)*2.8)
-        size = max(16, round(font_size*scale_factor*(.985+.015*p)))
-        font = load_editorial_font(font_family, size, weight=font_weight, devanagari=contains_devanagari(text))
-        width_px = max(1., font.getlength(text))
-        if width_px > safe_right-safe_left:
-            font = load_editorial_font(font_family, max(12,int(size*(safe_right-safe_left)/width_px)),
-                                       weight=font_weight, devanagari=contains_devanagari(text))
-        draw.text(((safe_left+safe_right)/2, strip_h*.5),text,font=font,anchor="mm",
-                  fill=(252,251,248,round(220+35*p)),stroke_width=max(1,round(size*.032)),stroke_fill=(12,14,18,230))
-        return img,0
+    if len(chunk_words) == 1 and style in {
+        "studio_podcast",
+        "cinematic_editorial",
+        "emotional_storytelling",
+        "luxury_editorial",
+        "documentary",
+        "kinetic_typography",
+        "minimalist",
+    }:
+        tok = chunk_words[0]
+        text = str(tok["word"]).strip()
+        if not text:
+            return img, 0
+        p = min(1.0, max(0.0, anim_progress) * 2.8)
+        eased = ease_out_cubic(p)
+        has_dev = contains_devanagari(text)
+        is_emph = is_emphasis_token(text, emphasis_terms)
+        max_w = max(80, safe_right - safe_left)
+
+        if style in {"cinematic_editorial", "emotional_storytelling"}:
+            fam_u = secondary_font_family if secondary_font_family in {"Playfair Display", "Cormorant Garamond"} else "Cormorant Garamond"
+            if is_emph and any(ch.isdigit() or ch in "%$£€" for ch in text):
+                fam_u = "Montserrat"
+                italic_u, weight_u, scale_u = False, 800, 1.18
+            else:
+                italic_u, weight_u, scale_u = True, 600, 1.24
+            col_u = (250, 245, 235, round(215 + 40 * eased))
+            size = max(24, round(font_size * scale_factor * scale_u * (0.97 + 0.03 * eased)))
+            stroke_u = max(1, round(size * 0.024))
+            underline_u = False
+        elif style == "luxury_editorial":
+            fam_u = secondary_font_family if secondary_font_family in {"Playfair Display", "Cormorant Garamond"} else "Playfair Display"
+            italic_u, weight_u = True, 700
+            col_u = (250, 247, 240, round(220 + 35 * eased))
+            size = max(24, round(font_size * scale_factor * 1.22))
+            stroke_u = max(1, round(size * 0.022))
+            underline_u = is_emph
+        elif style == "kinetic_typography":
+            fam_u = font_family if font_family in {"Bebas Neue", "Montserrat"} else "Montserrat"
+            text = text.upper() if not has_dev else text
+            italic_u, weight_u = False, 800
+            col_u = (245, 196, 81, 255) if (is_emph and highlight_color.upper() != "#FFFFFF") else (255, 255, 255, 255)
+            pop_s = 1.0 + 0.06 * (1.0 - eased) if anim_progress < 0.35 else 1.0
+            size = max(28, round(font_size * scale_factor * 1.32 * pop_s))
+            stroke_u = max(1, round(size * 0.030))
+            underline_u = False
+        elif style in {"documentary", "minimalist"}:
+            fam_u = "DM Sans" if style == "documentary" else "Inter"
+            italic_u, weight_u = False, 600 if style == "documentary" else 500
+            col_u = (244, 244, 245, round(215 + 40 * eased))
+            size = max(22, round(font_size * scale_factor * 1.12))
+            stroke_u = max(1, round(size * 0.022))
+            underline_u = False
+        else:  # flagship studio_podcast
+            fam_u = font_family if font_family in FONT_FAMILIES else "Montserrat"
+            italic_u, weight_u = False, max(700, font_weight)
+            col_u = (252, 251, 248, round(220 + 35 * p))
+            size = max(24, round(font_size * scale_factor * (0.985 + 0.015 * p)))
+            stroke_u = max(1, round(size * 0.032))
+            underline_u = False
+
+        font = load_editorial_font(fam_u, size, weight=weight_u, italic=italic_u, devanagari=has_dev)
+        width_px = max(1.0, font.getlength(text))
+        if width_px > max_w:
+            fit_sz = max(14, int(size * max_w / width_px))
+            font = load_editorial_font(fam_u, fit_sz, weight=weight_u, italic=italic_u, devanagari=has_dev)
+            width_px = max(1.0, font.getlength(text))
+            stroke_u = max(1, round(fit_sz * 0.028))
+
+        cx_p = (safe_left + safe_right) / 2.0
+        cy_p = strip_h * 0.5
+        # Soft drop shadow pass for legibility over crisp white collars/shirts
+        draw.text(
+            (cx_p + max(1, round(2 * scale_factor)), cy_p + max(2, round(4 * scale_factor))),
+            text,
+            font=font,
+            anchor="mm",
+            fill=(6, 8, 12, 165),
+        )
+        draw.text(
+            (cx_p, cy_p),
+            text,
+            font=font,
+            anchor="mm",
+            fill=col_u,
+            stroke_width=stroke_u,
+            stroke_fill=(10, 12, 16, 235),
+        )
+        if underline_u:
+            ux0 = cx_p - width_px * 0.5
+            _draw_tapered_underline(
+                draw,
+                ux0,
+                ux0 + width_px,
+                cy_p + size * 0.62,
+                (198, 68, 52, 240),
+                progress=ease_out_cubic(min(1.0, p * 1.15)),
+                scale=scale_factor,
+            )
+        return img, 0
 
     full_text = " ".join(str(w.get("word", "")) for w in chunk_words)
     has_dev = contains_devanagari(full_text)
@@ -843,9 +941,9 @@ def render_hook_overlay(
         tracking = 0.2 * scale_factor
         stroke_w = 0
     else:
-        head_font = load_editorial_font(font_family, int(round(44 * scale_factor)), weight=700, devanagari=has_dev)
+        head_font = load_editorial_font(font_family, int(round(52 * scale_factor)), weight=800, devanagari=has_dev)
         head_col = safe_head_col
-        tracking = 0.5 * scale_factor
+        tracking = 0.8 * scale_factor
         stroke_w = max(1, int(round(1.5 * scale_factor)))
 
     words = text.split()
@@ -879,7 +977,7 @@ def render_hook_overlay(
         draw.rounded_rectangle(
             [bx0, y_cur - pad_top, bx0 + block_w + pad_x * 2, y_cur + total_h + pad_bot],
             radius=max(10, int(round(16 * scale_factor))),
-            fill=(10, 14, 22, 188),
+            fill=(10, 14, 22, 150),
         )
 
     last_ink_bottom = float(y_cur)

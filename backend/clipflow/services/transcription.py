@@ -341,7 +341,13 @@ class TranscriptionService:
                             item[start_key], item[end_key] = round(offset + lo, 3), round(offset + hi, 3)
                         segment["segment_index"] = len(segments)
                         segments.append(segment)
-                    detected_language = detected_language or result.get("language")
+                    word_count = sum(len(seg.get("words") or []) for seg in result["segments"])
+                    has_word_ts = any(bool(seg.get("words")) for seg in result["segments"])
+                    if result.get("language") and (
+                        (has_word_ts and word_count >= 12)
+                        or (not has_word_ts and any(str(seg.get("text") or "").strip() for seg in result["segments"]))
+                    ):
+                        detected_language = detected_language or result.get("language")
                 start += len(samples)
         return {"language": detected_language or language or "none", "segments": segments}
 

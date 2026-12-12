@@ -62,7 +62,9 @@ def detect_persistent_lower_banner(video_path: Path, sample_times: list[float]) 
         if best_y is not None:
             hit_rows.append(best_y)
 
-    if len(hit_rows) < max(2, len(frames) // 2):
+    if len(hit_rows) < max(3, int(len(frames) * 0.75)):
+        return {"detected": False, "banner_top_pct": 1.0}
+    if max(hit_rows) - min(hit_rows) > 5:
         return {"detected": False, "banner_top_pct": 1.0}
     med_y = int(np.median(hit_rows))
     return {

@@ -26,7 +26,7 @@ from clipflow.core.graphics_qc import caption_position, sample_faces
 from clipflow.core.graphics_timeline import EditorialEvent, GraphicsTimeline
 from clipflow.core.effects import EffectsConfig, EffectsProcessor, build_default_effects_for_style
 from clipflow.core.hardware import build_ffmpeg_encoder_args, detect_hardware
-from clipflow.core.podcast_canvas import caption_lanes, compose_podcast, shade_behind_glyphs
+from clipflow.core.podcast_canvas import apply_behind_subject_title, caption_lanes, compose_podcast, shade_behind_glyphs
 from clipflow.core.podcast_director import PodcastShot, plan_podcast_camera_shots
 from clipflow.core.sound_design import (
     SoundDesignConfig,
@@ -1289,6 +1289,7 @@ def analyze_framing_timeline(
     prev_src_t = raw_targets[0][0] if raw_targets else 0.0
     max_step = max(0.03, 0.22 * dt)
 
+    has_any_face = any(cx is not None for _, cx, _ in raw_targets)
     for src_t, target_cx, pair in raw_targets:
         crossed_cut = any(prev_src_t < cut <= src_t for cut in scene_cuts)
         if target_cx is not None:
@@ -1298,7 +1299,7 @@ def analyze_framing_timeline(
                 delta = smoothing_alpha * (target_cx - current_cx)
                 delta = max(-max_step, min(max_step, delta))
                 current_cx = current_cx + delta
-        else:
+        elif not has_any_face:
             current_cx = current_cx + (smoothing_alpha * 0.25) * (default_cx - current_cx)
 
         if pair is not None:
@@ -1893,10 +1894,13 @@ class EditorService:
             if "caption_auto_contrast" in style_ov
             else (getattr(tpl, "caption_auto_contrast", True) if tpl else True)
         )
+        raw_fs = style_ov.get("subtitle_font_size")
         sub_font_size = int(
-            style_ov.get("subtitle_font_size")
+            raw_fs
             or (tpl.subtitle_font_size if tpl else 56)
         )
+        if not raw_fs and sub_style in {"studio_podcast", "cinematic_editorial", "emotional_storytelling", "luxury_editorial", "documentary", "kinetic_typography"}:
+            sub_font_size = max(sub_font_size, 70)
         sub_primary = str(
             style_ov.get("subtitle_primary_color")
             or (tpl.subtitle_primary_color if tpl else "#F8FAFC")
@@ -1985,6 +1989,11 @@ class EditorService:
             "hook_text": hook_text,
             "hook_style": hook_style,
             "hook_duration_sec": max(0.0, hook_dur),
+            "behind_subject_text": str(style_ov.get("behind_subject_text") or "").strip(),
+            "behind_subject_duration_sec": max(0.0, min(8.0, float(style_ov.get("behind_subject_duration_sec") or 3.6))),
+            "vox_callouts_enabled": bool(
+                style_ov.get("vox_callouts_enabled", sub_style in {"vox_editorial", "studio_podcast"})
+            ),
             "campaign_overrides": comp_overrides,
         }
 
@@ -2461,7 +2470,7 @@ class EditorService:
             else []
         )
         vox_events: list[VoxCalloutEvent] = []
-        if sub_style in {"vox_editorial","studio_podcast"} and vis["overlay_allowed"] and not effects_cfg.preserve_original_edit:
+        if vis["vox_callouts_enabled"] and vis["overlay_allowed"] and not effects_cfg.preserve_original_edit:
             vox_events = plan_vox_callouts(
                 words_for_captions,
                 out_duration,
@@ -2494,12 +2503,61 @@ class EditorService:
             sub_y0 = max(min_sub_top, min(max_safe_sub_y0, int(target_h * eff_sub_y_pct) - sub_strip_h // 2))
 
         lanes = {}
-        if sub_style == "studio_podcast" and podcast_plan and not vis.get("has_explicit_sub_y"):
+        clean_single_styles = {
+            "studio_podcast",
+            "cinematic_editorial",
+            "emotional_storytelling",
+            "luxury_editorial",
+            "documentary",
+            "kinetic_typography",
+            "minimalist",
+        }
+        if sub_style in clean_single_styles and podcast_plan and not vis.get("has_explicit_sub_y"):
             lanes = caption_lanes(video_path, podcast_plan, keep_segments)
             for group in chunks:
                 shot = next((shot for shot in podcast_shots if shot.out_start <= group["start"] < shot.out_end), None)
                 if shot in lanes:
                     group["anchor_y"] = lanes[shot]
+
+        behind_title_rgba: np.ndarray | None = None
+        behind_dur = float(vis.get("behind_subject_duration_sec") or 0.0)
+        behind_text = str(vis.get("behind_subject_text") or "").strip()
+        if behind_text and vis["overlay_allowed"] and not effects_cfg.preserve_original_edit and behind_dur > 0.1:
+            from clipflow.core.typography import load_editorial_font, measure_tracked_text, draw_tracked_text
+            b_img = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
+            b_draw = ImageDraw.Draw(b_img)
+            b_label = behind_text.upper()
+            b_lines = b_label.split(" ", 1) if (len(b_label) > 7 and " " in b_label) else [b_label]
+            b_size = max(44, int(round((102 if len(b_lines) == 2 else 128) * scale_factor)))
+            b_font = load_editorial_font("Bebas Neue", b_size, weight=800)
+            while b_size > int(40 * scale_factor):
+                max_bw = max(measure_tracked_text(b_draw, ln, b_font, letter_spacing=3.5 * scale_factor)[0] for ln in b_lines)
+                if max_bw <= int(target_w * 0.90):
+                    break
+                b_size = int(b_size * 0.88)
+                b_font = load_editorial_font("Bebas Neue", b_size, weight=800)
+            by_cur = max(scaled_sz.top_px + int(round(12 * scale_factor)), int(round(target_h * 0.082)))
+            for ln in b_lines:
+                btw, bth = measure_tracked_text(b_draw, ln, b_font, letter_spacing=3.5 * scale_factor)
+                bx = (target_w - btw) // 2
+                draw_tracked_text(
+                    b_draw,
+                    (bx + int(round(4 * scale_factor)), by_cur + int(round(6 * scale_factor))),
+                    ln,
+                    b_font,
+                    (10, 12, 16, 145),
+                    letter_spacing=3.5 * scale_factor,
+                )
+                draw_tracked_text(
+                    b_draw,
+                    (bx, by_cur),
+                    ln,
+                    b_font,
+                    (244, 232, 204, 240),
+                    letter_spacing=3.5 * scale_factor,
+                )
+                by_cur += int(round(bth * 0.96))
+            behind_title_rgba = np.array(b_img, dtype=np.uint8)
 
         top_overlay = _render_top_overlay_strip(
             target_w,
@@ -2760,7 +2818,7 @@ class EditorService:
                         if sh_cand.out_start <= t_out <= sh_cand.out_end:
                             active_shot = sh_cand
                             break
-                    canvas = compose_podcast(frame,podcast_plan,active_shot,target_w,target_h)
+                    canvas = compose_podcast(frame, podcast_plan, active_shot, target_w, target_h, t_out=t_out)
                     if active_shot in lanes:
                         sub_y0 = max(min_sub_top, min(max_safe_sub_y0, round(target_h*lanes[active_shot])-sub_strip_h//2))
                 else:
@@ -2784,8 +2842,18 @@ class EditorService:
                         elif fade > 0.01:
                             cv2.addWeighted(bframe, fade, canvas, 1.0 - fade, 0.0, dst=canvas)
 
+                if behind_title_rgba is not None and 0.05 <= t_out <= behind_dur:
+                    b_fade = max(0.0, min(1.0, (t_out - 0.05) / 0.25, (behind_dur - t_out) / 0.28))
+                    if b_fade > 0.02:
+                        step_title = behind_title_rgba if b_fade >= 0.99 else np.stack(
+                            [behind_title_rgba[:, :, 0], behind_title_rgba[:, :, 1], behind_title_rgba[:, :, 2],
+                             np.clip(behind_title_rgba[:, :, 3].astype(np.float32) * b_fade, 0, 255).astype(np.uint8)],
+                            axis=-1,
+                        )
+                        canvas = apply_behind_subject_title(canvas, step_title)
+
                 if effects_cfg.has_any_effect():
-                    is_burst = any(abs(t_out - ct) <= 0.14 for ct in cut_out_times)
+                    is_burst = any(abs(t_out - ct) <= 0.26 for ct in cut_out_times)
                     canvas = effects_proc.apply_to_frame(
                         canvas,
                         out_frame_idx,
@@ -2834,8 +2902,8 @@ class EditorService:
                     )
                 sub_ov = None if browser_layer else _get_subtitle_overlay(t_out, last_bg_luma)
                 if sub_ov is not None:
-                    if sub_style == "studio_podcast":
-                        shade_behind_glyphs(canvas,sub_ov,sub_y0)
+                    if sub_style in clean_single_styles:
+                        shade_behind_glyphs(canvas, sub_ov, sub_y0)
                     _blend(canvas, sub_ov, sub_y0)
 
                 enc_proc.stdin.write(memoryview(canvas).cast("B"))

@@ -306,7 +306,7 @@ class EditingDirector:
             hook_dur = 0.0
             effects = EffectsConfig(preserve_original_edit=True)
             notes.append(f"Preservation mode active: {promo_reason}")
-        elif m_cat == "gaming" or cat == "gaming":
+        elif (m_cat == "gaming" and cat not in {"podcast", "interview", "storytelling"}) or cat == "gaming":
             style = "gaming"
             framing = "gaming_facecam_top"
             punch = crest_ratio >= 1.9
@@ -314,7 +314,7 @@ class EditingDirector:
             hook_dur = 2.4
             effects = build_default_effects_for_style("gaming")
             notes.append("Gaming layout: HUD-safe captions + facecam/gameplay framing")
-        elif m_cat == "streamer_reaction" or cat == "streamer_vod" or crest_ratio >= 2.2:
+        elif (m_cat == "streamer_reaction" and cat not in {"podcast", "interview"}) or cat == "streamer_vod" or (crest_ratio >= 2.2 and cat not in {"podcast", "interview"}):
             style = "streamer_reaction"
             framing = "single_speaker"
             punch = True
@@ -329,11 +329,12 @@ class EditingDirector:
                 style = "emotional_storytelling"
             else:
                 style = "cinematic_editorial"
-            framing = "single_speaker"
+            framing = "auto_podcast_director" if cat in {"podcast", "interview"} else "single_speaker"
             punch = wps >= 2.8
             hook_style = "title_card" if m_cat == "story" else "animated_headline"
             hook_dur = 2.8
             effects = build_default_effects_for_style(style)
+            effects.fade_transition_sec = 0.0
             notes.append(f"Storytelling/emotional direction ({style}) with restrained film texture")
         elif cat == "interview" and "split" in ((template.framing_mode if template else "") + (campaign.title if campaign else "")).lower():
             style = "modern_podcast"

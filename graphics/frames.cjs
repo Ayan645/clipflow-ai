@@ -213,7 +213,21 @@ async function main() {
         if (s.subtitle_style === 'luxury_editorial' || s.subtitle_style === 'kinetic_typography') {
           wrap.classList.add('has-underline');
         }
-        if (s.caption_mode === 'single_word' || (s.caption_mode === 'auto' && ['modern_podcast', 'studio_podcast', 'streamer_reaction', 'gaming', 'kinetic_typography'].includes(s.subtitle_style))) {
+        if (
+          s.caption_mode === 'single_word' ||
+          (s.caption_mode === 'auto' &&
+            [
+              'modern_podcast',
+              'studio_podcast',
+              'cinematic_editorial',
+              'emotional_storytelling',
+              'luxury_editorial',
+              'documentary',
+              'streamer_reaction',
+              'gaming',
+              'kinetic_typography',
+            ].includes(s.subtitle_style))
+        ) {
           wrap.classList.add('single-word-mode');
         }
         const captions = document.querySelector('#captions');
@@ -311,12 +325,27 @@ async function main() {
               span.textContent = word.word;
               span.classList.add('word');
               const isActive = time >= word.start && time < word.end;
-              if (styleName === 'studio_podcast') {
-                const phase = Math.min(1, Math.max(0, (time-word.start) / Math.max(.001, Math.min(.075, (word.end-word.start)/3))));
-                span.style.opacity = String(.84 + .16 * phase);
+              if (['studio_podcast', 'cinematic_editorial', 'emotional_storytelling', 'luxury_editorial', 'documentary'].includes(styleName)) {
+                const phase = Math.min(1, Math.max(0, (time - word.start) / Math.max(.001, Math.min(.085, (word.end - word.start) / 3))));
+                span.style.opacity = String(.86 + .14 * phase);
                 span.style.transform = `scale(${.985 + .015 * phase})`;
-                span.style.color = 'white';
-                span.style.fontWeight = '800';
+                if (styleName === 'cinematic_editorial' || styleName === 'emotional_storytelling') {
+                  span.style.fontFamily = 'ClipFont1, "Cormorant Garamond", Georgia, serif';
+                  span.style.fontStyle = 'italic';
+                  span.style.color = '#FAF6EE';
+                  span.style.fontWeight = '700';
+                } else if (styleName === 'luxury_editorial') {
+                  span.style.fontFamily = 'ClipFont1, "Playfair Display", Georgia, serif';
+                  span.style.fontStyle = 'italic';
+                  span.style.color = '#FFFDF9';
+                  span.style.fontWeight = '700';
+                } else if (styleName === 'documentary') {
+                  span.style.color = '#F8FAFC';
+                  span.style.fontWeight = '700';
+                } else {
+                  span.style.color = 'white';
+                  span.style.fontWeight = '800';
+                }
                 captions.append(span);
                 return;
               }
