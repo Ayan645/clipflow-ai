@@ -95,3 +95,7 @@ The second all-motion pass runs on a local Three.js stage. A perspective camera 
 Run `npm ci --prefix graphics`, then use `PYTHONPATH=backend python scripts/render_dialogue_depth.py <authorized-dialogue-mp4> <matching-clipflow-json> <output-mp4> --attribution 'Source credit'`. The worker serves only trusted local files to sandboxed Chromium. Audio is muxed outside the browser. This is an optional render script and does not route production projects automatically. Three.js is distributed under its MIT license. [Three.js license](https://github.com/mrdoob/three.js/blob/dev/LICENSE)
 
 The reference-led choices were the independent typography and picture layers observed in the two tutorials, and time-seekable scene playback from the HyperFrames implementation. See [the reference notes](REFERENCE_LIBRARY_REVIEW.md) for timestamped observations. The new 3D frames and comparisons remain under `data/reference-cut`. The held-out render test sampled real dialogue from the grief passage. Cross-domain scene selection and auditory review remain open.
+
+### People-first follow-up
+
+The user clarified that graphics should support live interview footage. A source-clock reframe keeps both people readable during the observed wide shot, and the offer graphic animates below them and clears before the reply. See [the podcast and link-to-shorts research](LINK_TO_SHORTS_RESEARCH.md). The `person-led-offer` passage renders through ClipFlow's normal editor. The resulting footage remains local under `data/person-led`.
