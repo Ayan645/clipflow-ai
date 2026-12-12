@@ -45,3 +45,5 @@ The comparison uses the same overlapping source interval from Antigravity’s Ro
 PYTHONPATH=backend .venv/bin/python scripts/render_ronaldo_overhaul.py \
   /absolute/path/to/data/ronaldo-lab data/reference-cut reference-offer --quality final
 ```
+
+The first draft dissolved the portrait over the inset and briefly doubled the face. The next review moved to a spatial wipe and tied the ink color to the wipe’s coverage. Cue visibility is sampled at the center of each frame, using the original cached timings. This exposes a 20 ms country-name cue that the earlier frame-edge sampling skipped. The local phone export is 360×640. The full export uses VideoToolbox at 1080×1920 and retains source dialogue with no added soundtrack.
