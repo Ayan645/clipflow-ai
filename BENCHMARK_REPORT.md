@@ -131,3 +131,14 @@ Measured on Apple M1 (`arm64`, `8.0 GB` unified RAM) across 10 `1080x1920` `4.0 
 | Process Peak RSS (`RUSAGE_SELF` across full 10-render sequence) | `580.7 – 676.4 MB` | Bounded cleanly on 8 GB M1 |
 | Full Regression Suite (`.venv/bin/pytest -v`, Phases 1–2G + Aesthetic Upgrade) | `65 passed in 132.75 s` | Zero skips; includes `test_aesthetic_upgrade.py` |
 | Frontend Production Build (`tsc -b && vite build`) | `894 ms` | `269.64 kB` (`dist/assets/index-C3LTxYjs.js`), SIL OFL fonts served at `/api/system/fonts/*` |
+
+## Ronaldo editing overhaul on M1
+
+Native arm64 on an Apple M1 with 8 GiB of unified memory. Audio, transcript and scene analysis came from the existing local lab. Both runs below rendered the same 21.53 s source span to 540×960 with VideoToolbox. Timing includes process startup. These are individual runs, so the result shows an observed range across the two editing treatments.
+
+| Run | Wall time | Python process peak RSS |
+| --- | ---: | ---: |
+| Original Round 3 motivational treatment | 22.61 s | 394.6 MiB |
+| First Studio Podcast draft | 16.89 s | 392.0 MiB |
+
+Different effects and typography execute in the two runs. This comparison measures the whole edit and does not isolate the savings of one operation. RSS excludes FFmpeg child processes and GPU allocations. See [the visual review](PROFESSIONAL_EDITING_REVIEW.md) for the final output checks.

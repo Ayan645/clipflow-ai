@@ -14,10 +14,11 @@ The review uses the authorized local 91-minute interview and the lab's cached wo
 | Round 4, final and mobile | 13.49 s and 38.01 s | The italic word sits just under the mouth. A later wide shot spends most of the viewport on blurred room texture. |
 | Round 5, held-out H2 / H3 | 9.09 s / 12.84 s | Both show the same undersized wide treatment. H1 at 16.02 s displays “SKA,” a cached transcript token that needs a human transcription check. |
 
-The existing Round 1–4 comparison uses different source in-points. The new comparisons replay the same source span with the old style on the left and Studio Podcast on the right. Full-stream decode and frame sampling are separate from watching a video with sound. The local audio extraction tool returned audio, but this review session lacked audio perception.
+The existing Round 1–4 comparison uses different source in-points. It also runs out of video frames before the container duration reported by FFprobe. The new comparisons replay the same source span with the old style on the left and Studio Podcast on the right. Full-stream decode and frame sampling are separate from watching a video with sound. The local audio extraction tool returned audio, but this review session lacked audio perception.
 
 ## What changed in the engine
 
+- At 18 seconds in the new documentary cut, both guests and the source logo are visible. An earlier draft cropped onto the coffee table at the same timestamp. A limited number of landmarks near a camera cut had dominated an otherwise empty observation window.
 - The portrait compositor bounds the subject lookup by actual source cuts. Studio Podcast uses a robust face layout for each cut, removing frame-to-frame resizing caused by sparse face detections. Small or missing faces retain the wide camera in a designed matte. This preserves the source edges on wide shots. Tests exercise a camera cut and the lower graphic strip.
 - Single-word captions occupy disjoint intervals. Studio Podcast now uses a fixed optical baseline, metric-based word fitting, ivory display type and a glyph-local shadow sampled against the picture. A drop in the caption track leaves the frame clear. The browser remains a separate caption implementation with its fixed HTML and isolated environment.
 - The existing GraphicsTimeline now supports bounded, deterministic reveal and opacity tracks for its opening title. Trim revisions carry the original animation phase. The native renderer uses the same authored title for live still preview and video render. Full camera and caption placement parity with still preview remains open.
@@ -55,3 +56,9 @@ Use `emotional`, `editorial` or `holdout` for the other source spans. The source
 - The low-confidence wide layout still occupies a short landscape band. Angle recognition and stabilization need evaluation on sources with fast edits, moving cameras and absent or unreliable scene metadata.
 - Match live preview to the full computed camera plan. Add temporal person mattes and validated contrast, face obstruction and jitter checks on decoded frames. Detailed reference timing and optical flow are estimates from sparse samples.
 - A full general-purpose compositor, content-aware effects beyond the illustrated cases, native person segmentation and a professional auditory review remain open. Artistic approval belongs to the user.
+
+## Verification
+
+The initial full run completed with 92 passing tests and two failures. The new title regression caught a shadow beyond the bottom safe zone. The new worktree also lacked the installed Playwright dependency, so the browser integration fell back to native rendering. The title now clips its entire alpha layer to the safe area, and the locked Playwright dependency was made available locally. The final targeted rerun passed all 18 tests in the reference, camera, graphics, sound and QC modules, including both original failures. A second full-suite run was outside this review cycle.
+
+The three 1080×1920 exports were encoded with VideoToolbox. On the motivational export, the re-encoded dialogue measured −14.1 LUFS and −1.5 dBTP. The preceding version reached 0.0 dBTP because FFmpeg’s limiter restored gain after normalization. The three voiced waveform windows in the final motivational export aligned to within 0.1 ms of the corresponding source audio. This verifies the audio cut clock separately from word recognition and visual lip sync.
