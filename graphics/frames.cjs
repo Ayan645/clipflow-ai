@@ -162,6 +162,9 @@ async function main() {
           padding: 0 0.14em;
         }
         .single-word-mode #captions {
+          display: inline-flex;
+          align-items: baseline;
+          justify-content: center;
           font-size: 1.24em;
           font-weight: 800;
           letter-spacing: 0.01em;
@@ -223,6 +226,7 @@ async function main() {
               'emotional_storytelling',
               'luxury_editorial',
               'documentary',
+              'minimalist',
               'streamer_reaction',
               'gaming',
               'kinetic_typography',
@@ -293,12 +297,16 @@ async function main() {
 
     for (const frame of spec.frames) {
       const time = frame / spec.fps;
-      while (cursor < spec.groups.length && time >= spec.groups[cursor].end) cursor++;
+      while (cursor < spec.groups.length) {
+        const gEnd = Math.max(spec.groups[cursor].end, spec.groups[cursor].start + 0.12);
+        if (time >= gEnd) cursor++;
+        else break;
+      }
       const group = spec.groups[cursor];
       const visible = Boolean(group && time >= group.start);
       const titleVisible = Boolean(spec.hook_text) && time < spec.hook_duration_sec;
       const moving = (visible && time - group.start < 0.24) || (titleVisible && time < 0.34);
-      const active = visible ? group.words.map((w) => time >= w.start && time < w.end) : [];
+      const active = visible ? group.words.map((w) => time >= w.start && time < Math.max(w.end, w.start + 0.12)) : [];
       const state = JSON.stringify([visible ? cursor : -1, active, titleVisible, moving ? frame : null]);
       if (state === previousState) {
         if (!process.stdout.write(lastPng)) await once(process.stdout, 'drain');
@@ -324,11 +332,12 @@ async function main() {
               const span = document.createElement('span');
               span.textContent = word.word;
               span.classList.add('word');
-              const isActive = time >= word.start && time < word.end;
-              if (['studio_podcast', 'cinematic_editorial', 'emotional_storytelling', 'luxury_editorial', 'documentary'].includes(styleName)) {
-                const phase = Math.min(1, Math.max(0, (time - word.start) / Math.max(.001, Math.min(.085, (word.end - word.start) / 3))));
-                span.style.opacity = String(.86 + .14 * phase);
-                span.style.transform = `scale(${.985 + .015 * phase})`;
+              const wEnd = Math.max(word.end, word.start + 0.12);
+              const isActive = time >= word.start && time < wEnd;
+              if (nWords === 1 && ['studio_podcast', 'modern_podcast', 'minimalist', 'cinematic_editorial', 'emotional_storytelling', 'luxury_editorial', 'documentary'].includes(styleName)) {
+                const phase = Math.min(1, Math.max(0, (time - word.start) / Math.max(.001, Math.min(.085, (wEnd - word.start) / 3))));
+                span.style.opacity = String(.88 + .12 * phase);
+                span.style.whiteSpace = 'nowrap';
                 if (styleName === 'cinematic_editorial' || styleName === 'emotional_storytelling') {
                   span.style.fontFamily = 'ClipFont1, "Cormorant Garamond", Georgia, serif';
                   span.style.fontStyle = 'italic';
@@ -340,17 +349,24 @@ async function main() {
                   span.style.color = '#FFFDF9';
                   span.style.fontWeight = '700';
                 } else if (styleName === 'documentary') {
-                  span.style.color = '#F8FAFC';
+                  span.style.color = '#F8F6F0';
                   span.style.fontWeight = '700';
+                } else if (styleName === 'minimalist') {
+                  span.style.color = '#F8F6F0';
+                  span.style.fontWeight = '600';
+                  span.style.transform = `translateY(${(1-phase)*.02}em)`;
+                } else if (styleName === 'modern_podcast') {
+                  span.style.color = '#F8F6F0';
+                  span.style.fontWeight = '700';
+                  span.style.transform = `translateY(${(1-phase)*.02}em)`;
                 } else {
                   span.style.color = '#FBF7EE';
                   span.style.fontWeight = '800';
                   span.style.opacity = String(.93 + .07 * phase);
                   span.style.transform = `translateY(${(1-phase)*.025}em)`;
-                  span.style.whiteSpace = 'nowrap';
                 }
                 captions.append(span);
-                if (styleName === 'studio_podcast' && span.scrollWidth > wrap.clientWidth) {
+                if (span.scrollWidth > wrap.clientWidth) {
                   const size = parseFloat(getComputedStyle(span).fontSize);
                   span.style.fontSize = `${size * (wrap.clientWidth - 2) / span.scrollWidth}px`;
                 }

@@ -10,6 +10,7 @@ from typing import Any
 import cv2
 import numpy as np
 
+from clipflow.core.graphics_timeline import EditorialEvent, MotionKeyframe, MotionTrack
 from clipflow.core.reference_dna import detect_persistent_lower_banner
 
 
@@ -23,6 +24,7 @@ class PodcastShot:
     zoom_end: float
     crop_bottom_limit: float
     reason: str
+    wide_framing_mode: str = "auto"
 
 
 def _snap_to_word_pause(
@@ -54,6 +56,96 @@ def _snap_to_word_pause(
     return round(max(min_t, min(max_t, best_t)), 3)
 
 
+def _plan_camera_events(
+    shots: list[PodcastShot],
+    samples: list[Any],
+    wide_framing_mode: str,
+) -> list[EditorialEvent]:
+    """Build generic speaker-driven MotionTrack camera events for wide shots without idle drift."""
+    events: list[EditorialEvent] = []
+    for shot in shots:
+        dur = max(0.05, shot.out_end - shot.out_start)
+        if shot.shot_type != "wide_twoshot":
+            continue
+        shot_samples = [
+            (float(t), bool(voiced), faces)
+            for t, voiced, faces in samples
+            if shot.out_start <= float(t) < shot.out_end and faces
+        ]
+        # Compute neutral midpoint between visible faces
+        all_two = [faces for _, _, faces in shot_samples if len(faces) >= 2]
+        if all_two:
+            mid_x = float(np.median([0.5 * (f[0][0] + f[-1][0]) for f in all_two]))
+        else:
+            mid_x = float(shot.cx)
+        mid_x = max(0.25, min(0.75, round(mid_x, 4)))
+
+        x_keys: list[MotionKeyframe] = [MotionKeyframe(time=0.0, value=mid_x)]
+        blur_keys: list[MotionKeyframe] = [MotionKeyframe(time=0.0, value=0.0)]
+        cur_x = mid_x
+        last_rack_rel = -1.0
+
+        if wide_framing_mode == "kinetic_rack" and dur >= 1.4:
+            for t, voiced, faces in shot_samples:
+                rel_t = t - shot.out_start
+                if rel_t < 0.35 or rel_t > dur - 0.85 or (rel_t - last_rack_rel) < 1.25:
+                    continue
+                if not voiced:
+                    continue
+                if len(faces) >= 2:
+                    left_f, right_f = faces[0], faces[-1]
+                    dom = left_f if left_f[3] >= right_f[3] else right_f
+                    if dom[3] < 0.025:
+                        continue
+                    target_x = float(dom[0])
+                else:
+                    target_x = float(faces[0][0])
+                target_x = max(0.24, min(0.76, round(target_x, 4)))
+                if abs(target_x - cur_x) < 0.14:
+                    continue
+
+                hold_t = round(max(x_keys[-1].time + 0.01, rel_t), 4)
+                settle_t = round(min(dur, hold_t + 0.55), 4)
+                if settle_t <= hold_t + 0.15:
+                    continue
+                peak_t = round(hold_t + (settle_t - hold_t) * 0.50, 4)
+                blur_peak = round(min(9.0, max(3.0, abs(target_x - cur_x) * 14.0)), 2)
+
+                if hold_t > x_keys[-1].time + 0.005:
+                    x_keys.append(MotionKeyframe(time=hold_t, value=cur_x))
+                x_keys.append(MotionKeyframe(time=settle_t, value=target_x, easing="in_out_cubic"))
+
+                if hold_t > blur_keys[-1].time + 0.005:
+                    blur_keys.append(MotionKeyframe(time=hold_t, value=0.0))
+                blur_keys.append(MotionKeyframe(time=peak_t, value=blur_peak, easing="out_cubic"))
+                blur_keys.append(MotionKeyframe(time=settle_t, value=0.0, easing="out_cubic"))
+
+                cur_x = target_x
+                last_rack_rel = rel_t
+
+        scale_keys: list[MotionKeyframe] = [MotionKeyframe(time=0.0, value=1.0)]
+        if wide_framing_mode in {"kinetic_rack", "editorial_stage"} and dur >= 5.5:
+            scale_keys.append(MotionKeyframe(time=round(dur * 0.85, 4), value=1.04, easing="in_out_cubic"))
+
+        tracks = [
+            MotionTrack(property="x", keys=x_keys),
+            MotionTrack(property="scale", keys=scale_keys),
+            MotionTrack(property="blur_px", keys=blur_keys),
+        ]
+        events.append(
+            EditorialEvent(
+                kind="camera",
+                start=shot.out_start,
+                end=shot.out_end,
+                decision=f"{wide_framing_mode}:{shot.shot_type}",
+                reason=shot.reason,
+                motion=tracks,
+                payload={"wide_mode": wide_framing_mode},
+            )
+        )
+    return events
+
+
 def plan_podcast_camera_shots(
     video_path: Path,
     keep_segments: list[Any],
@@ -62,6 +154,7 @@ def plan_podcast_camera_shots(
     *,
     crop_mode: str = "auto_podcast_director",
     out_duration: float,
+    wide_framing_mode: str = "auto",
 ) -> dict[str, Any]:
     """Generate a motivated, pause-snapped shot EDL and persistent banner metadata."""
     dt = float(framing.get("dt", 0.333))
@@ -106,7 +199,7 @@ def plan_podcast_camera_shots(
     def append(end):
         reason = ("Insufficient unique voiced mouth evidence; retain both subjects" if state == "wide_twoshot"
                   else "Sustained lip activity during audible speech")
-        shots.append(PodcastShot(start, end, state, cx, 1.0, 1.0, 1.0, reason))
+        shots.append(PodcastShot(start, end, state, cx, 1.0, 1.0, 1.0, reason, wide_framing_mode=wide_framing_mode))
     for idx,(t,_,_) in enumerate(samples):
         new_state,new_cx = classify(idx)
         if state==new_state or t-start<2.8 or out_duration-t<1.4:
@@ -121,9 +214,22 @@ def plan_podcast_camera_shots(
         start,state,cx=cut,new_state,new_cx
     append(out_duration)
     faces = [f for _,_,group in samples for f in group]
-    return {"banner":banner_info,"crop_bottom_limit":1.0,"shots":shots,
-            "speaker_samples":samples,
-            "face_centers":[(float(np.median([f[0] for f in group])),float(np.median([f[1] for f in group])),
-                             float(np.median([f[2] for f in group]))) for group in
-                            ([f for f in faces if f[0]<.5],[f for f in faces if f[0]>=.5]) if group],
-            "mode_used":"auto_podcast_director"}
+    camera_events = _plan_camera_events(shots, samples, wide_framing_mode)
+    return {
+        "banner": banner_info,
+        "crop_bottom_limit": 1.0,
+        "shots": shots,
+        "speaker_samples": samples,
+        "face_centers": [
+            (
+                float(np.median([f[0] for f in group])),
+                float(np.median([f[1] for f in group])),
+                float(np.median([f[2] for f in group])),
+            )
+            for group in ([f for f in faces if f[0] < 0.5], [f for f in faces if f[0] >= 0.5])
+            if group
+        ],
+        "wide_framing_mode": wide_framing_mode,
+        "camera_events": camera_events,
+        "mode_used": "auto_podcast_director",
+    }

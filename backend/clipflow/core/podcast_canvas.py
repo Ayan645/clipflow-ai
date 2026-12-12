@@ -4,7 +4,17 @@ import cv2
 import numpy as np
 
 
-def subject_panel(frame, face, width, height, banner_top, face_fraction, zoom: float = 1.0):
+def subject_panel(
+    frame,
+    face,
+    width,
+    height,
+    banner_top,
+    face_fraction,
+    zoom: float = 1.0,
+    *,
+    cy_anchor: float = 0.395,
+):
     h, w = frame.shape[:2]
     cx, cy, fh = face[:3]
     usable = max(1, round(h * banner_top))
@@ -15,7 +25,7 @@ def subject_panel(frame, face, width, height, banner_top, face_fraction, zoom: f
     # Preserve looking room when an existing camera places the subject to one side.
     anchor_x = max(.44, min(.56, .5 + (cx-.5)*.22))
     x = max(0, min(w - cw, round(cx * w - cw * anchor_x)))
-    y = max(0, min(usable - ch, round(cy * h - ch * 0.385)))
+    y = max(0, min(usable - ch, round(cy * h - ch * cy_anchor)))
     return cv2.resize(frame[y : y + ch, x : x + cw], (width, height), interpolation=cv2.INTER_LINEAR)
 
 
@@ -63,7 +73,37 @@ def lock_camera_composition(plan, cuts, duration):
     plan["camera_faces"] = compositions
 
 
-def compose_podcast(frame, plan, shot, width, height, *, t_out: float | None = None):
+def _eval_camera_rack(plan, shot, t_out: float | None, default_zoom: float) -> tuple[float, float, float]:
+    """Evaluate active camera MotionTracks (x, scale, blur_px) at t_out - event.start + event.motion_offset."""
+    cx = float(getattr(shot, "cx", 0.5))
+    scale = default_zoom
+    blur_px = 0.0
+    if t_out is None:
+        return cx, scale, blur_px
+    for ev in plan.get("camera_events") or ():
+        if getattr(ev, "kind", None) == "camera" and ev.start <= t_out < ev.end:
+            local_t = t_out - ev.start + getattr(ev, "motion_offset", 0.0)
+            for track in getattr(ev, "motion", ()):
+                if track.property == "x":
+                    cx = float(track.at(local_t))
+                elif track.property == "scale":
+                    scale = float(track.at(local_t))
+                elif track.property == "blur_px":
+                    blur_px = float(track.at(local_t))
+            break
+    return cx, scale, blur_px
+
+
+def compose_podcast(
+    frame,
+    plan,
+    shot,
+    width,
+    height,
+    *,
+    t_out: float | None = None,
+    wide_framing_mode: str = "auto",
+):
     h, w = frame.shape[:2]
     banner = plan["banner"]
     top = max(0.5, banner["banner_top_pct"] - 0.015) if banner["detected"] else 1.0
@@ -73,25 +113,78 @@ def compose_podcast(frame, plan, shot, width, height, *, t_out: float | None = N
     clip_faces = plan.get("face_centers") or []
     live_faces = _live_faces_at(plan, t_out)
     canvas = np.zeros((height, width, 3), np.uint8)
+    eff_mode = wide_framing_mode if wide_framing_mode != "auto" else plan.get("wide_framing_mode", "auto")
 
     sh_dur = max(0.2, float(getattr(shot, "out_end", 1.0)) - float(getattr(shot, "out_start", 0.0)))
     sh_prog = 0.0 if t_out is None else max(0.0, min(1.0, (t_out - float(shot.out_start)) / sh_dur))
     sh_zoom = float(getattr(shot, "zoom_start", 1.0)) + (float(getattr(shot, "zoom_end", 1.0)) - float(getattr(shot, "zoom_start", 1.0))) * sh_prog
 
+    has_two_live = (
+        live_faces is not None
+        and len(live_faces) >= 2
+        and min(face[2] for face in live_faces) >= 0.12
+        and (live_faces[-1][0] - live_faces[0][0]) >= 0.20
+    )
+    has_two_clip = live_faces is None and len(clip_faces) == 2
+
     # Multi-cam awareness: never slice a 1-person shot 50/50 or fallback to closeup coords on an empty wide frame
     if live_faces is not None and len(live_faces) == 1 and live_faces[0][2] >= 0.14:
-        canvas[:main_h] = subject_panel(frame, live_faces[0], width, main_h, top, 0.29, zoom=sh_zoom)
-    elif shot.shot_type == "wide_twoshot" and live_faces is not None and len(live_faces) >= 2 and min(face[2] for face in live_faces) >= .12 and (live_faces[-1][0] - live_faces[0][0]) >= 0.20:
-        split = main_h // 2
-        canvas[:split] = subject_panel(frame, live_faces[0], width, split, top, 0.36)
-        canvas[split:main_h] = subject_panel(frame, live_faces[-1], width, main_h - split, top, 0.36)
-    elif shot.shot_type == "wide_twoshot" and live_faces is None and len(clip_faces) == 2:
-        split = main_h // 2
-        canvas[:split] = subject_panel(frame, clip_faces[0], width, split, top, 0.38)
-        canvas[split:main_h] = subject_panel(frame, clip_faces[1], width, main_h - split, top, 0.38)
+        canvas[:main_h] = subject_panel(frame, live_faces[0], width, main_h, top, 0.275, zoom=sh_zoom, cy_anchor=0.395)
+    elif shot.shot_type == "wide_twoshot" and eff_mode == "editorial_stage":
+        # Deep warm charcoal canvas (#111214 = BGR 20,18,17): 19% top / 51% stage / 30% bottom
+        canvas[:main_h] = (20, 18, 17)
+        stage_y0 = round(main_h * 0.19)
+        stage_h = max(2, round(main_h * 0.51))
+        stage_y1 = min(main_h, stage_y0 + stage_h)
+        stage_h = max(2, stage_y1 - stage_y0)
+        usable_src_h = max(1, round(h * top))
+        faces_ref = live_faces if (live_faces and len(live_faces) >= 1) else clip_faces
+        if len(faces_ref) >= 2:
+            mid_cx = 0.5 * (faces_ref[0][0] + faces_ref[-1][0])
+        elif len(faces_ref) == 1:
+            mid_cx = max(0.41, min(0.59, faces_ref[0][0]))
+        else:
+            mid_cx = 0.5
+        crop_w = max(2, min(w, round(0.82 * w)))
+        crop_h = max(2, round(crop_w * (stage_h / max(1, width))))
+        if crop_h > usable_src_h:
+            crop_h = usable_src_h
+            crop_w = max(2, min(w, round(crop_h * width / max(1, stage_h))))
+        cx0 = max(0, min(w - crop_w, round(mid_cx * w - crop_w * 0.5)))
+        cy0 = max(0, min(usable_src_h - crop_h, round(0.04 * h)))
+        stage_crop = frame[cy0 : cy0 + crop_h, cx0 : cx0 + crop_w]
+        canvas[stage_y0:stage_y1] = cv2.resize(stage_crop, (width, stage_h), interpolation=cv2.INTER_AREA)
+        # 2px hairline champagne rules (#C8B89A @ 35% alpha over #111214)
+        line_h = max(1, round(2 * height / 1920))
+        canvas[max(0, stage_y0 - line_h) : stage_y0] = (67, 76, 81)
+        canvas[stage_y1 : min(main_h, stage_y1 + line_h)] = (67, 76, 81)
+    elif shot.shot_type == "wide_twoshot" and eff_mode == "kinetic_rack":
+        rack_x, rack_scale, blur_px = _eval_camera_rack(plan, shot, t_out, sh_zoom)
+        usable_src_h = max(1, round(h * top))
+        scale_eff = max(0.5, min(2.5, rack_scale))
+        crop_h = max(2, min(usable_src_h, round(usable_src_h / scale_eff)))
+        crop_w = max(2, min(w, round(crop_h * width / max(1, main_h))))
+        cx_px = round(max(0.0, min(1.0, rack_x)) * w)
+        x0 = max(0, min(w - crop_w, cx_px - crop_w // 2))
+        y0 = max(0, min(usable_src_h - crop_h, round((usable_src_h - crop_h) * 0.25)))
+        crop_img = frame[y0 : y0 + crop_h, x0 : x0 + crop_w]
+        if blur_px > 0.25:
+            ksize = max(3, min(31, int(round(blur_px)) | 1))
+            kernel = np.zeros((1, ksize), dtype=np.float32)
+            kernel[0, :] = 1.0 / ksize
+            crop_img = cv2.filter2D(crop_img, -1, kernel)
+        canvas[:main_h] = cv2.resize(crop_img, (width, main_h), interpolation=cv2.INTER_LINEAR)
+    elif shot.shot_type == "wide_twoshot" and eff_mode in {"auto", "dual_stack"} and (has_two_live or has_two_clip):
+        pair = (live_faces[0], live_faces[-1]) if has_two_live else (clip_faces[0], clip_faces[1])
+        div_h = max(2, round(4 * height / 1920))
+        top_h = (main_h - div_h) // 2
+        bot_h = main_h - div_h - top_h
+        canvas[:top_h] = subject_panel(frame, pair[0], width, top_h, top, 0.30, cy_anchor=0.44)
+        canvas[top_h : top_h + div_h] = (32, 29, 26)
+        canvas[top_h + div_h : main_h] = subject_panel(frame, pair[1], width, bot_h, top, 0.31, cy_anchor=0.41)
     elif live_faces is None and shot.shot_type != "wide_twoshot" and clip_faces:
         face = min(clip_faces, key=lambda f: abs(f[0] - shot.cx))
-        canvas[:main_h] = subject_panel(frame, face, width, main_h, top, 0.28, zoom=sh_zoom)
+        canvas[:main_h] = subject_panel(frame, face, width, main_h, top, 0.275, zoom=sh_zoom, cy_anchor=0.395)
     else:
         # Place the original wide camera deliberately inside a matte, including any edge branding.
         picture = frame[:int(h * top)]
@@ -113,17 +206,33 @@ def apply_behind_subject_title(
     title_rgba: np.ndarray,
     *,
     face_box: tuple[float, float, float] | None = None,
+    state: dict | None = None,
+    cut_reset: bool = False,
 ) -> np.ndarray:
-    """Style F experimental AE depth layer: place bold display typography cleanly BEHIND head/shoulders matte."""
+    """Place bold display typography cleanly BEHIND head/shoulders matte with EMA stability & R3 occlusion guard."""
     if title_rgba is None or canvas is None:
         return canvas
     ch, cw = canvas.shape[:2]
+    t_alpha = title_rgba[:, :, 3].astype(np.float32) / 255.0
+    glyph_cols = np.where(np.any(t_alpha > 0.08, axis=0))[0]
+    if glyph_cols.size == 0:
+        return canvas
+    text_w = int(glyph_cols[-1] - glyph_cols[0] + 1)
+
+    if face_box is not None:
+        fcx, fcy, ffh = face_box[:3]
+        face_w = ffh * 0.78
+        face_w_ratio = (face_w * cw) / max(1, text_w)
+        if face_w_ratio > 0.40:
+            return canvas
+    else:
+        fcx, fcy, ffh = (0.5, 0.34, 0.28)
+
     # Work cleanly at quarter-res for fast M1 GrabCut matting (~6-9ms per frame)
     qw, qh = max(96, cw // 4), max(160, ch // 4)
     small = cv2.resize(canvas, (qw, qh), interpolation=cv2.INTER_AREA)
     mask = np.full((qh, qw), cv2.GC_PR_BGD, dtype=np.uint8)
 
-    fcx, fcy, ffh = face_box if face_box is not None else (0.5, 0.34, 0.28)
     # Center-column face & shoulders prior
     fx0 = max(2, int(qw * max(0.18, fcx - ffh * 0.42)))
     fx1 = min(qw - 2, int(qw * min(0.82, fcx + ffh * 0.42)))
@@ -151,12 +260,39 @@ def apply_behind_subject_title(
 
     fg_bin = np.where((mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
     fg_bin = cv2.morphologyEx(fg_bin, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
-    fg_bin = cv2.GaussianBlur(fg_bin, (5, 5), 1.4)
-    fg_alpha = cv2.resize(fg_bin, (cw, ch), interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255.0
+    fg_bin = cv2.GaussianBlur(fg_bin, (5, 5), 1.6)
+    q_raw_alpha = fg_bin.astype(np.float32) / 255.0
+
+    if state is not None:
+        if cut_reset:
+            state.pop("prev_alpha", None)
+        prev_alpha = state.get("prev_alpha")
+        if prev_alpha is not None and prev_alpha.shape == q_raw_alpha.shape:
+            cur_b = q_raw_alpha > 0.5
+            prev_b = prev_alpha > 0.5
+            union = int(np.count_nonzero(cur_b | prev_b))
+            iou = (int(np.count_nonzero(cur_b & prev_b)) / union) if union > 0 else 1.0
+            if iou < 0.85:
+                state["prev_alpha"] = q_raw_alpha
+                return canvas
+            q_fg_alpha = 0.65 * q_raw_alpha + 0.35 * prev_alpha
+        else:
+            q_fg_alpha = q_raw_alpha
+        state["prev_alpha"] = q_fg_alpha
+    else:
+        q_fg_alpha = q_raw_alpha
+
+    fg_alpha = cv2.resize(q_fg_alpha, (cw, ch), interpolation=cv2.INTER_LINEAR)
+
+    # R3 occlusion guard: ensure >= 58% of display glyph pixels remain unoccluded outside matte
+    glyph_mask = t_alpha > 0.15
+    if np.any(glyph_mask):
+        unoccluded_frac = float(np.mean(fg_alpha[glyph_mask] < 0.45))
+        if unoccluded_frac < 0.58:
+            return canvas
 
     # Composite title onto background, then restore masked foreground subject on top
     title_rgb = title_rgba[:, :, :3][:, :, ::-1].astype(np.float32)
-    t_alpha = title_rgba[:, :, 3].astype(np.float32) / 255.0
     vis_alpha = (t_alpha * (1.0 - fg_alpha * 0.96))[..., None]
     out = canvas.astype(np.float32) * (1.0 - vis_alpha) + title_rgb * vis_alpha
     return np.clip(out, 0, 255).astype(np.uint8)
@@ -174,20 +310,38 @@ def shade_behind_glyphs(canvas, overlay, y_offset):
     if not np.any(ink):
         return
     bright = float(np.percentile(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)[ink], 75)) / 255.0
-    radius = max(4, h // 4)
-    x0, y0 = max(0, x - 2 * radius), max(0, y - 2 * radius)
-    x1, y1 = min(canvas.shape[1], x + w + 2 * radius), min(canvas.shape[0], y + h + 2 * radius)
+
+    # Wide elliptical soft Gaussian scrim centered on glyph ink centroid (<= 40% max darkening)
+    ys_ink, xs_ink = np.where(ink)
+    cx_local = int(round(float(np.mean(xs_ink))))
+    cy_local = int(round(float(np.mean(ys_ink))))
+    cx_c = x + cx_local
+    cy_c = y + cy_local
+
+    rx = max(18, int(round(w * 0.68)))
+    ry = max(14, int(round(h * 0.95)))
+    pad_x = max(rx * 2, int(round(rx * 2.2)))
+    pad_y = max(ry * 2, int(round(ry * 2.2)))
+    x0 = max(0, cx_c - pad_x)
+    y0 = max(0, cy_c - pad_y)
+    x1 = min(canvas.shape[1], cx_c + pad_x)
+    y1 = min(canvas.shape[0], cy_c + pad_y)
+    if x1 <= x0 or y1 <= y0:
+        return
+
     field = np.zeros((y1 - y0, x1 - x0), np.uint8)
-    field[y - y0 : y - y0 + h, x - x0 : x - x0 + w] = mask
-    halo = cv2.GaussianBlur(cv2.dilate(field, np.ones((radius, radius), np.uint8)), (0, 0), radius * 0.65)
+    cv2.ellipse(field, (cx_c - x0, cy_c - y0), (rx, ry), 0, 0, 360, 255, -1)
+    halo = cv2.GaussianBlur(field, (0, 0), sigmaX=max(1.0, rx * 0.42), sigmaY=max(1.0, ry * 0.48))
+    strength = min(0.40, 0.16 + 0.24 * bright)
     region = canvas[y0:y1, x0:x1]
-    region[:] = region * (1.0 - (0.20 + 0.66 * bright) * halo[:, :, None].astype(np.float32) / 255.0)
+    region[:] = region * (1.0 - strength * halo[:, :, None].astype(np.float32) / 255.0)
 
 
-def caption_lanes(path, plan, segments):
-    """Choose a stable band per composition from sampled luminance and edge density."""
+def caption_lanes(path, plan, segments, *, wide_framing_mode: str = "auto"):
+    """Choose a stable, chin-safe band per composition and wide framing mode."""
     cap = cv2.VideoCapture(str(path))
     lanes = {}
+    eff_mode = wide_framing_mode if wide_framing_mode != "auto" else plan.get("wide_framing_mode", "auto")
     try:
         for shot in plan["shots"]:
             mid_t = 0.5 * (shot.out_start + shot.out_end)
@@ -198,9 +352,23 @@ def caption_lanes(path, plan, segments):
                 and len(live_mid) >= 2
                 and (live_mid[-1][0] - live_mid[0][0]) >= 0.20
             )
-            candidates = (.46, .48, .50) if is_true_split else (.645, .675, .705, .735)
+            if is_true_split and eff_mode in {"auto", "dual_stack"}:
+                candidates = (0.46, 0.48, 0.50)
+            elif shot.shot_type == "wide_twoshot" and eff_mode == "editorial_stage":
+                lanes[shot] = 0.740
+                continue
+            else:
+                shot_faces = live_mid if live_mid else (plan.get("face_centers") or [])
+                if shot_faces:
+                    face_bottom_y = max(f[1] + f[2] * 0.62 for f in shot_faces)
+                    min_lane_y = min(0.748, max(0.68, face_bottom_y + 0.085))
+                else:
+                    min_lane_y = 0.68
+                base_cands = (0.68, 0.70, 0.72, 0.74, 0.748)
+                candidates = tuple(c for c in base_cands if c >= min_lane_y - 1e-6) or (round(min_lane_y, 3),)
+
             costs = np.zeros(len(candidates))
-            for fraction in (.25, .75):
+            for fraction in (0.25, 0.75):
                 t = shot.out_start + fraction * (shot.out_end - shot.out_start)
                 seg = next((s for s in segments if s.out_start <= t <= s.out_end), None)
                 if seg is None:
@@ -209,7 +377,7 @@ def caption_lanes(path, plan, segments):
                 ok, frame = cap.read()
                 if not ok:
                     continue
-                portrait = compose_podcast(frame, plan, shot, 180, 320, t_out=t)
+                portrait = compose_podcast(frame, plan, shot, 180, 320, t_out=t, wide_framing_mode=eff_mode)
                 gray = cv2.cvtColor(portrait, cv2.COLOR_BGR2GRAY)
                 edges = cv2.Canny(gray, 60, 150)
                 for index, y in enumerate(candidates):

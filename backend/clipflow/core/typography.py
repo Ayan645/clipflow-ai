@@ -168,17 +168,21 @@ def measure_tracked_text(
     font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
     letter_spacing: float = 0.0,
     stroke_width: int = 0,
+    anchor: str | None = None,
 ) -> tuple[int, int]:
     if not text:
         return 0, 0
     if abs(letter_spacing) < 0.25 or len(text) <= 1 or contains_devanagari(text):
-        bb = draw.textbbox((0, 0), text, font=font, stroke_width=stroke_width)
+        kwargs = {"anchor": anchor} if anchor is not None else {}
+        bb = draw.textbbox((0, 0), text, font=font, stroke_width=stroke_width, **kwargs)
         return max(1, bb[2] - bb[0]), max(1, bb[3] - bb[1])
 
+    char_anchor = ("l" + anchor[1]) if (anchor and len(anchor) == 2) else None
+    char_kwargs = {"anchor": char_anchor} if char_anchor is not None else {}
     total_w = 0.0
     max_h = 0
     for idx, ch in enumerate(text):
-        bb = draw.textbbox((0, 0), ch, font=font, stroke_width=stroke_width)
+        bb = draw.textbbox((0, 0), ch, font=font, stroke_width=stroke_width, **char_kwargs)
         max_h = max(max_h, bb[3] - bb[1])
         try:
             adv = float(font.getlength(ch))
@@ -202,6 +206,7 @@ def draw_tracked_text(
     stroke_fill: tuple[int, int, int, int] = (0, 0, 0, 200),
     shadow_offset: tuple[int, int] = (0, 0),
     shadow_fill: tuple[int, int, int, int] = (0, 0, 0, 145),
+    anchor: str | None = None,
 ) -> None:
     if not text:
         return
@@ -209,6 +214,7 @@ def draw_tracked_text(
     use_native = abs(letter_spacing) < 0.25 or len(text) <= 1 or contains_devanagari(text)
 
     if use_native:
+        kwargs = {"anchor": anchor} if anchor is not None else {}
         if shadow_offset != (0, 0):
             draw.text(
                 (x + shadow_offset[0], y + shadow_offset[1]),
@@ -217,6 +223,7 @@ def draw_tracked_text(
                 fill=shadow_fill,
                 stroke_width=stroke_width,
                 stroke_fill=shadow_fill,
+                **kwargs,
             )
         draw.text(
             (x, y),
@@ -225,10 +232,25 @@ def draw_tracked_text(
             fill=fill,
             stroke_width=stroke_width,
             stroke_fill=stroke_fill if stroke_width > 0 else None,
+            **kwargs,
         )
         return
 
+    char_anchor = ("l" + anchor[1]) if (anchor and len(anchor) == 2) else None
+    char_kwargs = {"anchor": char_anchor} if char_anchor is not None else {}
+    h_align = anchor[0] if (anchor and len(anchor) == 2) else "l"
     cursor_x = float(x)
+    if h_align in ("m", "r"):
+        total_w = 0.0
+        for idx, ch in enumerate(text):
+            try:
+                adv = float(font.getlength(ch))
+            except Exception:
+                bb = draw.textbbox((0, 0), ch, font=font, stroke_width=stroke_width, **char_kwargs)
+                adv = float(bb[2] - bb[0])
+            total_w += adv + (letter_spacing if idx < len(text) - 1 else 0.0)
+        cursor_x = float(x) - (total_w * 0.5 if h_align == "m" else total_w)
+
     for ch in text:
         if shadow_offset != (0, 0):
             draw.text(
@@ -238,6 +260,7 @@ def draw_tracked_text(
                 fill=shadow_fill,
                 stroke_width=stroke_width,
                 stroke_fill=shadow_fill,
+                **char_kwargs,
             )
         draw.text(
             (cursor_x, y),
@@ -246,13 +269,97 @@ def draw_tracked_text(
             fill=fill,
             stroke_width=stroke_width,
             stroke_fill=stroke_fill if stroke_width > 0 else None,
+            **char_kwargs,
         )
         try:
             adv = float(font.getlength(ch))
         except Exception:
-            bb = draw.textbbox((0, 0), ch, font=font, stroke_width=stroke_width)
+            bb = draw.textbbox((0, 0), ch, font=font, stroke_width=stroke_width, **char_kwargs)
             adv = float(bb[2] - bb[0])
         cursor_x += adv + letter_spacing
+
+
+def repair_word_timings(
+    words: list[dict[str, Any]],
+    *,
+    min_duration_sec: float = 0.12,
+    max_end_sec: float | None = None,
+) -> list[dict[str, Any]]:
+    """Monotonic single-pass repair for 0ms (end <= start) and ultra-short ASR word timings."""
+    if not words:
+        return []
+    indexed = [
+        (max(0.0, float(w.get("start", 0.0))), idx, {**w, "word": str(w.get("word", "")).strip()})
+        for idx, w in enumerate(words)
+        if str(w.get("word", "")).strip()
+    ]
+    if not indexed:
+        return []
+    indexed.sort(key=lambda item: (item[0], item[1]))
+    items = [item[2] for item in indexed]
+    min_dur = max(0.01, float(min_duration_sec))
+
+    out: list[dict[str, Any]] = []
+    prev_end = 0.0
+    n = len(items)
+    i = 0
+    while i < n:
+        item = items[i]
+        raw_s = max(0.0, float(item.get("start", 0.0)))
+        raw_e = float(item.get("end", raw_s))
+        s_i = round(max(prev_end, raw_s), 4)
+        next_s = max(0.0, float(items[i + 1].get("start", 0.0))) if i + 1 < n else None
+
+        if raw_e > s_i and (raw_e - s_i) >= min_dur and (next_s is None or next_s > s_i + 0.045):
+            e_i = raw_e
+            if next_s is not None:
+                e_i = min(e_i, next_s)
+            if max_end_sec is not None and max_end_sec > s_i + 0.001:
+                e_i = min(e_i, max_end_sec)
+            e_i = round(max(s_i + 0.001, e_i), 4)
+            out.append({**item, "start": s_i, "end": e_i})
+            prev_end = e_i
+            i += 1
+            continue
+
+        if next_s is None or next_s > s_i + 0.045:
+            target_e = max(raw_e, s_i + min_dur)
+            if next_s is not None:
+                target_e = min(target_e, next_s)
+            if max_end_sec is not None and max_end_sec > s_i + 0.001:
+                target_e = min(target_e, max_end_sec)
+            e_i = round(max(s_i + 0.001, target_e), 4)
+            out.append({**item, "start": s_i, "end": e_i})
+            prev_end = e_i
+            i += 1
+            continue
+
+        # Cluster of k >= 2 tokens within <= 45ms of each other
+        j = i + 1
+        last_cluster_s = raw_s
+        max_raw_e = raw_e
+        while j < n:
+            cand_s = max(0.0, float(items[j].get("start", 0.0)))
+            if cand_s <= max(s_i, last_cluster_s) + 0.045:
+                max_raw_e = max(max_raw_e, float(items[j].get("end", cand_s)))
+                last_cluster_s = cand_s
+                j += 1
+            else:
+                break
+        k = j - i
+        next_non_cluster_s = max(0.0, float(items[j].get("start", 0.0))) if j < n else 0.0
+        cluster_end = max(next_non_cluster_s, max_raw_e, s_i + k * min_dur)
+        if max_end_sec is not None and max_end_sec > s_i + k * 0.001:
+            cluster_end = min(cluster_end, max_end_sec)
+        avail = max(k * 0.001, cluster_end - s_i)
+        step = (avail / k) if avail < k * 0.045 else max(0.045, avail / k)
+        for idx_c in range(i, j):
+            cs = round(prev_end if idx_c > i else s_i, 4)
+            ce = round(max(cs + 0.001, cs + step), 4)
+            out.append({**items[idx_c], "start": cs, "end": ce})
+            prev_end = ce
+        i = j
+    return out
 
 
 def group_semantic_phrases(
@@ -261,8 +368,9 @@ def group_semantic_phrases(
     style: str = "modern_podcast",
     max_words: int = 4,
     caption_mode: str = "auto",
+    min_word_duration_sec: float = 0.0,
 ) -> list[dict[str, Any]]:
-    """Group timed words into single-word cues (default for podcast/streamer) or editorial phrases."""
+    """Group timed words into single-word cues (default for podcast/editorial) or phrases."""
     if not words:
         return []
 
@@ -276,22 +384,33 @@ def group_semantic_phrases(
         "emotional_storytelling",
         "luxury_editorial",
         "documentary",
+        "minimalist",
     }
     eff_mode = caption_mode.lower().strip() if caption_mode else "auto"
     if eff_mode == "single_word" or max_words == 1 or (eff_mode == "auto" and style in single_word_styles):
-        cues: list[dict[str, Any]] = []
-        valid = [
-            {"word": str(w.get("word", "")).strip(), "start": float(w["start"]), "end": float(w["end"])}
+        non_empty = [
+            {**w, "word": str(w.get("word", "")).strip(), "start": float(w["start"]), "end": float(w["end"])}
             for w in words
-            if str(w.get("word", "")).strip() and float(w.get("end", 0.0)) > float(w.get("start", 0.0))
+            if str(w.get("word", "")).strip()
         ]
+        if not non_empty:
+            return []
+        has_zero_dur = any(w["end"] <= w["start"] for w in non_empty)
+        if min_word_duration_sec > 0.0:
+            valid = repair_word_timings(non_empty, min_duration_sec=min_word_duration_sec)
+        elif has_zero_dur:
+            # Repair zero-duration tokens without altering unrelated positive intervals
+            valid = repair_word_timings(non_empty, min_duration_sec=0.12)
+        else:
+            valid = non_empty
+        cues: list[dict[str, Any]] = []
         for idx, item in enumerate(valid):
             s = item["start"]
             e = item["end"]
             if idx + 1 < len(valid):
-                e = min(e, valid[idx+1]["start"])
-            if e>s:
-                cues.append({"start": s, "end": e, "single": True, "words": [dict(item,end=e)]})
+                e = min(e, valid[idx + 1]["start"])
+            if e > s:
+                cues.append({"start": s, "end": e, "single": True, "words": [dict(item, end=e)]})
         return cues
 
     long_editorial_styles = {
@@ -447,118 +566,189 @@ def render_editorial_subtitle_strip(
     if not chunk_words:
         return img, 0
 
-    if len(chunk_words) == 1 and style in {
+    single_word_render_styles = {
         "studio_podcast",
+        "modern_podcast",
         "cinematic_editorial",
         "emotional_storytelling",
         "luxury_editorial",
         "documentary",
         "kinetic_typography",
         "minimalist",
-    }:
+        "vox_editorial",
+    }
+    if len(chunk_words) == 1 and style in single_word_render_styles:
         tok = chunk_words[0]
         text = str(tok["word"]).strip()
         if not text:
             return img, 0
-        p = min(1.0, max(0.0, anim_progress) * 2.8)
+        p_raw = max(0.0, min(1.0, float(anim_progress)))
+        p = min(1.0, p_raw * 2.8)
         eased = ease_out_cubic(p)
         has_dev = contains_devanagari(text)
         is_emph = is_emphasis_token(text, emphasis_terms)
         max_w = max(80, safe_right - safe_left)
+        trk_u = letter_spacing * scale_factor
+        underline_u = False
 
         if style in {"cinematic_editorial", "emotional_storytelling"}:
-            fam_u = secondary_font_family if secondary_font_family in {"Playfair Display", "Cormorant Garamond"} else "Cormorant Garamond"
-            if is_emph and any(ch.isdigit() or ch in "%$£€" for ch in text):
-                fam_u = "Montserrat"
-                italic_u, weight_u, scale_u = False, 800, 1.18
+            if style == "cinematic_editorial" and font_family in {"DM Sans", "Inter", "Manrope"} and font_family == "DM Sans":
+                fam_u = "DM Sans"
+                italic_u = False
+                weight_u = min(900, max(700, font_weight) + (100 if is_emph else 0))
+                scale_u = 1.16
+                col_u = (244, 233, 210, round(222 + 33 * eased)) if is_emph else (250, 247, 240, round(222 + 33 * eased))
             else:
-                italic_u, weight_u, scale_u = True, 600, 1.24
-            col_u = (250, 245, 235, round(215 + 40 * eased))
-            size = max(24, round(font_size * scale_factor * scale_u * (0.97 + 0.03 * eased)))
-            stroke_u = max(1, round(size * 0.024))
-            underline_u = False
+                fam_u = secondary_font_family if secondary_font_family in {"Playfair Display", "Cormorant Garamond"} else "Cormorant Garamond"
+                if is_emph and any(ch.isdigit() or ch in "%$£€" for ch in text):
+                    fam_u = "Montserrat"
+                    italic_u, weight_u, scale_u = False, 800, 1.18
+                else:
+                    italic_u, weight_u, scale_u = True, 600, 1.24
+                col_u = (250, 245, 235, round(215 + 40 * eased))
+            size = max(24, round(font_size * scale_factor * scale_u))
         elif style == "luxury_editorial":
             fam_u = secondary_font_family if secondary_font_family in {"Playfair Display", "Cormorant Garamond"} else "Playfair Display"
             italic_u, weight_u = True, 700
             col_u = (250, 247, 240, round(220 + 35 * eased))
             size = max(24, round(font_size * scale_factor * 1.22))
-            stroke_u = max(1, round(size * 0.022))
             underline_u = is_emph
         elif style == "kinetic_typography":
-            fam_u = font_family if font_family in {"Bebas Neue", "Montserrat"} else "Montserrat"
-            text = text.upper() if not has_dev else text
+            fam_u = font_family if font_family in FONT_FAMILIES else "Manrope"
+            if fam_u == "Bebas Neue" and not has_dev:
+                text = text.upper()
             italic_u, weight_u = False, 800
-            col_u = (245, 196, 81, 255) if (is_emph and highlight_color.upper() != "#FFFFFF") else (255, 255, 255, 255)
-            pop_s = 1.0 + 0.06 * (1.0 - eased) if anim_progress < 0.35 else 1.0
-            size = max(28, round(font_size * scale_factor * 1.32 * pop_s))
-            stroke_u = max(1, round(size * 0.030))
-            underline_u = False
+            col_u = (250, 248, 242, round(235 + 20 * eased))
+            pop_s = 1.0 + (0.06 * (1.0 - eased) if (is_emph and p_raw < 0.45) else (0.04 if is_emph else 0.0))
+            size = max(24, round(font_size * scale_factor * 1.24 * pop_s))
         elif style in {"documentary", "minimalist"}:
-            fam_u = "DM Sans" if style == "documentary" else "Inter"
-            italic_u, weight_u = False, 600 if style == "documentary" else 500
-            col_u = (244, 244, 245, round(215 + 40 * eased))
-            size = max(22, round(font_size * scale_factor * 1.12))
-            stroke_u = max(1, round(size * 0.022))
-            underline_u = False
+            fam_u = font_family if font_family in FONT_FAMILIES else ("DM Sans" if style == "documentary" else "Inter")
+            italic_u = False
+            base_w = 600 if style == "documentary" else max(500, font_weight)
+            weight_u = min(900, base_w + (100 if is_emph else 0))
+            raw_c = hex_to_rgba(primary_color)
+            rgb_u = (248, 246, 240) if (raw_c[0] + raw_c[1] + raw_c[2]) / 3.0 < 140.0 else raw_c[:3]
+            col_u = (*rgb_u, round(220 + 35 * eased))
+            size = max(22, round(font_size * scale_factor * 1.14))
+        elif style == "vox_editorial":
+            fam_u = font_family if font_family in FONT_FAMILIES else "DM Sans"
+            italic_u = False
+            weight_u = min(900, max(700, font_weight) + (100 if is_emph else 0))
+            raw_c = hex_to_rgba(primary_color)
+            rgb_u = (248, 246, 240) if (raw_c[0] + raw_c[1] + raw_c[2]) / 3.0 < 140.0 else raw_c[:3]
+            col_u = (*rgb_u, round(225 + 30 * eased))
+            size = max(20, round(font_size * scale_factor * 1.16))
+        elif style == "modern_podcast":
+            fam_u = font_family if font_family in FONT_FAMILIES else "Inter"
+            italic_u = False
+            weight_u = min(900, max(700, font_weight) + (100 if is_emph else 0))
+            raw_c = hex_to_rgba(primary_color)
+            rgb_u = (248, 246, 240) if (raw_c[0] + raw_c[1] + raw_c[2]) / 3.0 < 140.0 else (248, 246, 240) if primary_color.upper() in {"#FFFFFF", "#F8FAFC", "#F8F6F0"} else raw_c[:3]
+            col_u = (*rgb_u, round(225 + 30 * eased))
+            size = max(20, round(font_size * scale_factor * 1.15))
+            if abs(letter_spacing) < 0.05:
+                trk_u = -0.8 * scale_factor
         else:  # flagship studio_podcast
-            fam_u = font_family if font_family in FONT_FAMILIES else "Montserrat"
-            italic_u, weight_u = False, max(700, font_weight)
+            fam_u = font_family if font_family in FONT_FAMILIES else "Inter"
+            italic_u = False
+            weight_u = min(900, max(700, font_weight) + (100 if is_emph else 0))
             col_u = (*hex_to_rgba(primary_color)[:3], round(238 + 17 * eased))
             size = max(16, round(font_size * scale_factor))
-            stroke_u = max(1, round(size * 0.019))
-            underline_u = False
 
+        stroke_u = max(1, round(1.0 * scale_factor)) if (auto_contrast and bg_luminance > 155.0) else 0
+        stroke_col = (10, 12, 16, 90)
         font = load_editorial_font(fam_u, size, weight=weight_u, italic=italic_u, devanagari=has_dev)
-        width_px = max(1.0, font.getlength(text))
+        width_px, _ = measure_tracked_text(draw, text, font, letter_spacing=trk_u, stroke_width=stroke_u, anchor="ms")
         if width_px > max_w:
-            fit_sz = max(14, int(size * max_w / width_px))
+            min_fit = max(14, round(28 * scale_factor))
+            fit_sz = max(min_fit, int(size * max_w / max(1, width_px)))
             font = load_editorial_font(fam_u, fit_sz, weight=weight_u, italic=italic_u, devanagari=has_dev)
-            width_px = max(1.0, font.getlength(text))
-            stroke_u = max(1, round(fit_sz * 0.028))
+            width_px, _ = measure_tracked_text(draw, text, font, letter_spacing=trk_u, stroke_width=stroke_u, anchor="ms")
+            size = fit_sz
 
         cx_p = (safe_left + safe_right) / 2.0
-        cy_p = strip_h * 0.5
-        anchor = "mm"
-        if style == "studio_podcast":
-            # Keep ascenders, punctuation and descenders on the same optical baseline.
-            anchor = "ms"
-            cap_height = -font.getbbox("H", anchor="ls")[1]
-            cy_p = round(cy_p + cap_height * .48)
-            # The glyph moves behind a fixed baseline matte. Retain at least 87% of its ink on entry.
-            travel = round((1-eased)*cap_height*.13)
-            face = Image.new("L", img.size)
-            ImageDraw.Draw(face).text((cx_p, cy_p+travel), text, font=font, anchor=anchor, fill=col_u[3])
-            ink_box = font.getbbox(text, anchor=anchor)
-            matte_bottom = min(strip_h, round(cy_p+ink_box[3]))
-            face.paste(0,(0,matte_bottom,width,strip_h))
-            img = Image.new("RGBA",img.size,(*col_u[:3],0))
-            img.putalpha(face)
-            return img,0
+        anchor = "ms"
+        try:
+            cap_height = max(10, -font.getbbox("H", anchor="ls")[1])
+        except Exception:
+            cap_height = max(10, round(size * 0.72))
+        cy_p = round(strip_h * 0.5 + cap_height * 0.46)
 
-        # Soft drop shadow pass for legibility over crisp white collars/shirts
-        draw.text(
-            (cx_p + max(1, round(2 * scale_factor)), cy_p + max(2, round(4 * scale_factor))),
+        # Clean baseline clip-mask reveal: retain >= 88% glyph ink on entry frame
+        max_travel = 14.0 if subtitle_animation == "kinetic_slice_blur" else 10.0
+        travel = round((1.0 - eased) * min(cap_height * 0.11, max_travel * scale_factor))
+        try:
+            ink_box = font.getbbox(text, anchor=anchor)
+            desc_bot = max(2, ink_box[3])
+        except Exception:
+            desc_bot = max(2, round(size * 0.22))
+        matte_bottom = min(strip_h, round(cy_p + desc_bot))
+
+        # Crisp drop shadow pass (offset (0, 3px @ 1080p), soft blur)
+        shadow_layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+        shadow_draw = ImageDraw.Draw(shadow_layer)
+        sh_y = cy_p + travel + max(1, round(3.0 * scale_factor))
+        draw_tracked_text(
+            shadow_draw,
+            (cx_p, sh_y),
             text,
-            font=font,
-            anchor=anchor,
-            fill=(6, 8, 12, 165),
-        )
-        draw.text(
-            (cx_p, cy_p),
-            text,
-            font=font,
-            anchor=anchor,
-            fill=col_u,
+            font,
+            (8, 10, 14, round(148 * (0.75 + 0.25 * eased))),
+            letter_spacing=trk_u,
             stroke_width=stroke_u,
-            stroke_fill=(10, 12, 16, 235),
+            stroke_fill=(8, 10, 14, 148),
+            anchor=anchor,
         )
+        shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(max(1.0, 2.6 * scale_factor)))
+        sh_arr = np.array(shadow_layer, dtype=np.uint8)
+        sh_arr[min(strip_h, matte_bottom + max(2, round(5 * scale_factor))):, :, 3] = 0
+        shadow_layer = Image.fromarray(sh_arr, mode="RGBA")
+
+        # Main crisp glyph layer clipped cleanly at the optical baseline matte
+        glyph_layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+        glyph_draw = ImageDraw.Draw(glyph_layer)
+        draw_tracked_text(
+            glyph_draw,
+            (cx_p, cy_p + travel),
+            text,
+            font,
+            col_u,
+            letter_spacing=trk_u,
+            stroke_width=stroke_u,
+            stroke_fill=stroke_col,
+            anchor=anchor,
+        )
+        g_arr = np.array(glyph_layer, dtype=np.uint8)
+        g_arr[matte_bottom:, :, 3] = 0
+        glyph_layer = Image.fromarray(g_arr, mode="RGBA")
+
+        # Optional <= 2px directional vertical onset blur strictly on entry frames of emphasis tokens
+        if subtitle_animation == "kinetic_slice_blur" and is_emph and p_raw < 0.35:
+            blur_px = max(1, min(2, round(2.0 * scale_factor)))
+            gf = np.array(glyph_layer, dtype=np.float32)
+            if blur_px == 1:
+                pad = np.pad(gf, ((1, 1), (0, 0), (0, 0)), mode="constant")
+                gf = 0.25 * pad[:-2] + 0.50 * pad[1:-1] + 0.25 * pad[2:]
+            else:
+                pad = np.pad(gf, ((2, 2), (0, 0), (0, 0)), mode="constant")
+                gf = (
+                    0.15 * pad[:-4]
+                    + 0.20 * pad[1:-3]
+                    + 0.30 * pad[2:-2]
+                    + 0.20 * pad[3:-1]
+                    + 0.15 * pad[4:]
+                )
+            glyph_layer = Image.fromarray(np.clip(gf, 0, 255).astype(np.uint8), mode="RGBA")
+
+        img = Image.alpha_composite(shadow_layer, glyph_layer)
         if underline_u:
+            draw_u = ImageDraw.Draw(img)
             ux0 = cx_p - width_px * 0.5
             _draw_tapered_underline(
-                draw,
+                draw_u,
                 ux0,
                 ux0 + width_px,
-                cy_p + size * 0.62,
+                cy_p + max(6, round(10 * scale_factor)),
                 (198, 68, 52, 240),
                 progress=ease_out_cubic(min(1.0, p * 1.15)),
                 scale=scale_factor,

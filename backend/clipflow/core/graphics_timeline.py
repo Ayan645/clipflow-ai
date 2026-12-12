@@ -1,9 +1,9 @@
 """Versioned graphics decisions on the output clock of a clean Style Studio render."""
 from __future__ import annotations
 
-import re
-from typing import Literal
 import math
+import re
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -18,40 +18,76 @@ class Word(BaseModel):
 class MotionKeyframe(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     time: float = Field(ge=0)
-    value: float = Field(ge=0, le=1)
-    easing: Literal["linear", "out_cubic"] = "linear"
+    value: float
+    easing: Literal["linear", "out_cubic", "in_out_cubic"] = "linear"
+
+
+_TRACK_BOUNDS: dict[str, tuple[float, float]] = {
+    "opacity": (0.0, 1.0),
+    "reveal": (0.0, 1.0),
+    "wipe": (0.0, 1.0),
+    "x": (-0.5, 1.5),
+    "y": (-0.5, 1.5),
+    "scale": (0.5, 2.5),
+    "blur_px": (0.0, 32.0),
+}
 
 
 class MotionTrack(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    property: Literal["opacity", "reveal"]
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    property: Literal["opacity", "reveal", "wipe", "x", "y", "scale", "blur_px"]
     keys: list[MotionKeyframe] = Field(min_length=1, max_length=48)
 
     @model_validator(mode="after")
-    def increasing(self):
-        if any(a.time >= b.time for a,b in zip(self.keys,self.keys[1:])):
+    def validate_track(self):
+        if any(a.time >= b.time for a, b in zip(self.keys, self.keys[1:])):
             raise ValueError("Keyframe times must increase.")
+        lo, hi = _TRACK_BOUNDS[self.property]
+        for k in self.keys:
+            if not (lo <= k.value <= hi):
+                raise ValueError(
+                    f"Keyframe value {k.value} out of bounds [{lo}, {hi}] for property '{self.property}'."
+                )
         return self
 
     def at(self, time: float) -> float:
-        for left,right in zip(self.keys,self.keys[1:]):
+        if time <= self.keys[0].time:
+            return self.keys[0].value
+        for left, right in zip(self.keys, self.keys[1:]):
             if time <= right.time:
-                fraction = max(0., (time-left.time)/(right.time-left.time))
+                fraction = max(0.0, min(1.0, (time - left.time) / (right.time - left.time)))
                 if right.easing == "out_cubic":
-                    fraction = 1-(1-fraction)**3
-                return left.value + (right.value-left.value)*fraction
+                    fraction = 1.0 - (1.0 - fraction) ** 3
+                elif right.easing == "in_out_cubic":
+                    fraction = (
+                        4.0 * fraction ** 3
+                        if fraction < 0.5
+                        else 1.0 - ((-2.0 * fraction + 2.0) ** 3) / 2.0
+                    )
+                return left.value + (right.value - left.value) * fraction
         return self.keys[-1].value
 
 
 class EditorialEvent(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-    kind: Literal["narrative", "camera", "diagram", "color", "sound", "transition", "title"]
+    kind: Literal[
+        "narrative",
+        "camera",
+        "diagram",
+        "color",
+        "sound",
+        "transition",
+        "title",
+        "depth_title",
+        "ledger",
+    ]
     start: float = Field(ge=0)
     end: float = Field(gt=0)
     decision: str = Field(min_length=1)
     reason: str = Field(min_length=1)
-    motion: list[MotionTrack] = Field(default_factory=list, max_length=2)
+    motion: list[MotionTrack] = Field(default_factory=list, max_length=6)
     motion_offset: float = Field(default=0, ge=0)
+    payload: dict[str, Any] = Field(default_factory=dict)
 
 
 class GraphicsTimeline(BaseModel):
@@ -80,6 +116,8 @@ class GraphicsTimeline(BaseModel):
     hook_text: str = Field(default="", max_length=120)
     hook_duration_sec: float = Field(default=1.2, ge=0, le=8)
     subtitle_position_y_pct: float = Field(default=0.70, ge=.2, le=.9)
+    wide_framing_mode: Literal["auto", "dual_stack", "editorial_stage", "kinetic_rack"] = "auto"
+    transition_style: Literal["cut", "mask_wipe"] = "cut"
     strict_qc: bool = False
 
     @model_validator(mode="after")
