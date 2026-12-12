@@ -1,94 +1,90 @@
-"""Source-preserving editorial inserts composited from independent layers."""
+"""Brief transcript-backed typography over the existing live portrait."""
 
+from dataclasses import replace
 from functools import lru_cache
 
-import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
 from clipflow.core.typography import load_editorial_font
+from clipflow.core.vox_graphics import plan_offer_terms
+
+CAPTION_LANE = .628
 
 
-@lru_cache(maxsize=3)
-def _offer_layout(width, height, amount, term, safe_left, safe_right, safe_top):
+def plan_offer_support(words, duration):
+    event=plan_offer_terms(words,duration)
+    if event is None or event.sharing_sec is None:
+        return event
+    # Clear the illustration at a short, isolated reply so the reaction gets the frame.
+    for previous,word in zip(words,words[1:]):
+        token=word["word"].strip().casefold()
+        start=word["start"]
+        if (event.sharing_sec+.6 <= start < event.end_sec
+                and start-previous["end"] >= .22 and token in {"hard.","yes.","no.","exactly."}):
+            return replace(event,end_sec=start)
+    return event
+
+
+def _ease(time, start, duration):
+    progress = max(0., min(1., (time-start)/duration))
+    return progress * progress * (3 - 2 * progress)
+
+
+@lru_cache(maxsize=8)
+def _typeset(width, height, left, right, top, bottom, amount, term):
     scale = width / 1080
-    left = max(safe_left, round(width * .069))
-    right = min(safe_right, round(width * .90))
-    top = max(safe_top, round(height * .118))
+    column = left + round((right-left)*.68)
+    label_font = load_editorial_font("Inter", max(10, round(23*scale)), weight=740)
+    price_font = load_editorial_font("Playfair Display", max(21, round(150*scale)), weight=780)
+    fit = price_font.getlength(amount)
+    max_width = column - left - round(12*scale)
+    if fit > max_width:
+        price_font = load_editorial_font("Playfair Display",
+                                        max(12, round(150*scale*max_width/fit)), weight=780)
+    term_font = load_editorial_font("Inter", max(11, round(62*scale)), weight=750)
+    term_text = term.upper()
+    span = term_font.getlength(term_text)
+    if span > right-column:
+        term_font = load_editorial_font("Inter", max(10, round(62*scale*(right-column)/span)), weight=750)
 
-    # Cached paper, header and registration rules form the backing layer.
-    vellum = Image.new("RGB", (width, height), (237, 226, 209))
-    draw = ImageDraw.Draw(vellum)
-    draw.rectangle((0, 0, width, round(height*.036)), fill=(99, 34, 39))
-    draw.line((left, top, right, top), fill=(99, 34, 39), width=max(1, round(4*scale)))
-    label_font = load_editorial_font("Inter", max(11, round(32*scale)), weight=750)
-    caption_font = load_editorial_font("Inter", max(13, round(59*scale)), weight=700)
-    draw.text((left, top+round(20*scale)), "THE OFFER", font=label_font, fill=(99, 34, 39))
-    draw.line((left, round(height*.769), right, round(height*.769)),
-              fill=(99, 34, 39), width=max(1, round(2*scale)))
+    def layer(x, label, value, font, color):
+        plate = Image.new("RGBA",(width,bottom-top))
+        draw = ImageDraw.Draw(plate)
+        draw.text((x,round(height*.029)),label,font=label_font,fill=(220,185,139,255),anchor="ls")
+        draw.text((x,bottom-top-round(height*.012)),value,font=font,fill=color,anchor="ls")
+        return np.asarray(plate)
 
-    size = max(28, round(238*scale))
-    amount_font = load_editorial_font("Playfair Display", size, weight=755)
-    fit = amount_font.getlength(amount)
-    if fit > right-left:
-        amount_font = load_editorial_font("Playfair Display", round(size*(right-left)/fit), weight=755)
-    title = Image.new("RGBA", (width, round(height*.40)))
-    ImageDraw.Draw(title).text((left, round(height*.302)), amount, font=amount_font,
-                               anchor="ls", fill=(37, 24, 27, 255))
-    detail = Image.new("RGBA", (width, round(height*.40)))
-    ImageDraw.Draw(detail).text((left, round(height*.346)), term.upper(), font=caption_font,
-                                anchor="ls", fill=(99, 34, 39, 255))
-
-    grain = np.random.default_rng(2461).normal(0., 1.45, (height,width,1))
-    paper = np.clip(np.asarray(vellum) + grain, 0, 255).astype(np.uint8)[:,:,::-1].copy()
-    return paper, _ink_region(title), _ink_region(detail)
+    return (layer(left,"OFFER DISCUSSED",amount,price_font,(254,246,225,255)),
+            layer(column,"TERM",term_text,term_font,(254,246,225,255)))
 
 
-def _ink_region(layer):
-    x0,y0,x1,y1 = layer.getbbox()
-    rgba = np.asarray(layer.crop((x0,y0,x1,y1)))
-    return x0,y0,rgba[:,:,:3][:,:,::-1],rgba[:,:,3]
-
-
-def _reveal_ink(canvas, region, progress):
-    x,y,ink,alpha = region
-    width = round(alpha.shape[1]*(1 - (1-progress)**3))
-    if not width:
-        return
-    height = alpha.shape[0]
-    opacity = alpha[:,:width,None].astype(np.float32) / 255
-    target = canvas[y:y+height,x:x+width]
-    target[:] = ink[:,:width]*opacity + target*(1-opacity)
-
-
-def offer_coverage(event, time):
-    """Measure horizontal coverage so captions can follow the plate under their anchor."""
-    phase = max(0., min(1., (time-event.start_sec)/.19, (event.end_sec-time)/.16))
-    return 1 - (1-phase)**3
-
-
-def offer_insert(canvas, original, event, time, *, safe_left, safe_right, safe_top, protected_bottom=0):
-    """Show the whole camera inside a print layout while the two terms are revealed."""
-    height,width = canvas.shape[:2]
-    coverage = offer_coverage(event, time)
-    if coverage <= 0:
+def blend_offer_support(canvas, event, time, *, safe_left, safe_right, safe_bottom, protected_bottom=0):
+    """Use only the lower picture. Faces, the live composition and branding remain in place."""
+    height,width=canvas.shape[:2]
+    entered=_ease(time,event.start_sec,.26)
+    leaving=1-_ease(time,event.end_sec-.21,.21)
+    amount_opacity=entered*leaving
+    if not amount_opacity:
         return canvas
-    paper, amount, term = _offer_layout(width,height,event.headline,event.sublabel,safe_left,safe_right,safe_top)
-    composed = paper.copy()
-    window_width = round(width*.90)
-    window_height = min(round(height*.29), round(original.shape[0]*window_width/original.shape[1]))
-    window_width = min(window_width, round(original.shape[1]*window_height/original.shape[0]))
-    window_x = (width-window_width)//2
-    window_y = round(height*.378)
-    composed[window_y:window_y+window_height,window_x:window_x+window_width] = cv2.resize(
-        original,(window_width,window_height),interpolation=cv2.INTER_AREA)
-    _reveal_ink(composed, amount, min(1., (time-event.start_sec)/.29))
-    if event.sharing_sec is not None and time >= event.sharing_sec:
-        _reveal_ink(composed, term, min(1., (time-event.sharing_sec)/.32))
-    if protected_bottom:
-        composed[-protected_bottom:] = canvas[-protected_bottom:]
-    if coverage < 1:
-        # Reveal the spatial layers through a moving edge, so faces never cross-dissolve.
-        boundary = round(width * coverage)
-        composed[:,boundary:] = canvas[:,boundary:]
-    return composed
+
+    bottom=min(height-safe_bottom,height-protected_bottom)
+    top=max(round(height*.65),bottom-round(height*.13))
+    if bottom-top < height*.083 or safe_right-safe_left < width*.4:
+        return canvas
+    amount, term=_typeset(width,height,safe_left,safe_right,top,bottom,event.headline,event.sublabel)
+    region=canvas[top:bottom]
+    # Gradual backing in the number band, with no opaque card or mask over the speaker.
+    falloff=np.sin(np.linspace(0,np.pi,len(region),dtype=np.float32))[:,None,None]
+    region[:]=region*(1-falloff*amount_opacity*.49)
+    for plate, progress in (
+        (amount, entered),
+        (term, _ease(time,event.sharing_sec,.32) if event.sharing_sec is not None else 0.),
+    ):
+        opacity=plate[:,:,3,None].astype(np.float32)*(progress*leaving/255.)
+        region[:]=plate[:,:,:3][:,:,::-1]*opacity+region*(1-opacity)
+    line_width=round((safe_right-safe_left)*entered)
+    line_y=top+round(height*.007)
+    line=canvas[line_y:line_y+max(1,height//1050),safe_left:safe_left+line_width]
+    line[:]=line*(1-leaving*.88)+np.array((113,158,205))*leaving*.88
+    return canvas

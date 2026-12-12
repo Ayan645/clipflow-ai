@@ -26,16 +26,17 @@ from clipflow.core.graphics_qc import caption_position, sample_faces
 from clipflow.core.graphics_timeline import EditorialEvent, GraphicsTimeline
 from clipflow.core.effects import EffectsConfig, EffectsProcessor, build_default_effects_for_style
 from clipflow.core.hardware import build_ffmpeg_encoder_args, detect_hardware
-from clipflow.core.editorial_insert import offer_coverage, offer_insert
+from clipflow.core.editorial_insert import CAPTION_LANE, blend_offer_support, plan_offer_support
 from clipflow.core.motion_layers import editorial_headline, headline_event
 from clipflow.core.podcast_canvas import apply_behind_subject_title, caption_lanes, compose_podcast, lock_camera_composition, shade_behind_glyphs
+from clipflow.core.portrait_reframe import WidePortrait
 from clipflow.core.podcast_director import PodcastShot, plan_podcast_camera_shots
 from clipflow.core.sound_design import (
     SoundDesignConfig,
     ensure_sfx_wav,
     plan_sfx_events,
 )
-from clipflow.core.vox_graphics import VoxCalloutEvent, plan_offer_terms, plan_vox_callouts, render_vox_callout_overlay
+from clipflow.core.vox_graphics import VoxCalloutEvent, plan_vox_callouts, render_vox_callout_overlay
 from clipflow.core.typography import (
     group_semantic_phrases,
     render_editorial_subtitle_strip,
@@ -1966,7 +1967,12 @@ class EditorService:
         if not overlay_ok:
             hook_style = "none"
 
+        wide_portrait = style_ov.get("wide_portrait")
+        reframing = None
+        if wide_portrait is not None and not eff_cfg.preserve_original_edit:
+            reframing = WidePortrait.model_validate(wide_portrait)
         return {
+            "wide_portrait": reframing,
             "graphics_renderer": style_ov.get("graphics_renderer", "editorial"),
             "subtitle_style": sub_style,
             "caption_mode": str(style_ov.get("caption_mode") or "auto"),
@@ -2483,7 +2489,7 @@ class EditorService:
                 hook_duration_sec=hook_duration_sec if hook_text else 0.0,
             )
         if sub_style == "studio_podcast":
-            offer = plan_offer_terms(words_for_captions,out_duration) if vis["vox_callouts_enabled"] and vis["overlay_allowed"] and not effects_cfg.preserve_original_edit else None
+            offer = plan_offer_support(words_for_captions,out_duration) if vis["vox_callouts_enabled"] and vis["overlay_allowed"] and not effects_cfg.preserve_original_edit else None
             if offer:
                 # Return to the interview on the next source camera cut when it is very close.
                 nearby_cut = next((t for t in cut_out_times if offer.end_sec < t <= offer.end_sec+.35), None)
@@ -2534,7 +2540,7 @@ class EditorService:
         if offer:
             for group in chunks:
                 if offer.start_sec <= group["start"] < offer.end_sec:
-                    group["anchor_y"] = .75
+                    group["anchor_y"] = CAPTION_LANE
 
         behind_title_rgba: np.ndarray | None = None
         behind_dur = float(vis.get("behind_subject_duration_sec") or 0.0)
@@ -2622,7 +2628,7 @@ class EditorService:
                 hook_cache[step_key] = _prepare_cached_overlay(rgba) if rgba is not None else None
             return hook_cache[step_key]
 
-        def _get_subtitle_overlay(t_out: float, bg_luma: float, on_paper: bool = False) -> Overlay | None:
+        def _get_subtitle_overlay(t_out: float, bg_luma: float) -> Overlay | None:
             nonlocal caption_cursor
             while caption_cursor < len(chunks) and t_out >= chunks[caption_cursor]["end"] + (0 if chunks[caption_cursor].get("single") else .12):
                 caption_cursor += 1
@@ -2639,7 +2645,7 @@ class EditorService:
                     # Quantize onset animation into 6 cached steps + dark/bright luma bucket
                     prog_q = round(raw_prog * 5.0) / 5.0
                     luma_bucket = 1 if bg_luma > 138.0 else 0
-                    key = (c_idx, w_idx, prog_q, luma_bucket, on_paper)
+                    key = (c_idx, w_idx, prog_q, luma_bucket)
                     if key not in sub_cache:
                         sub_cache.clear()
                         sub_cache[key] = _render_subtitle_strip(
@@ -2649,7 +2655,7 @@ class EditorService:
                             w_idx,
                             sub_style,
                             sub_font_size,
-                            "#25181B" if on_paper else sub_primary,
+                            sub_primary,
                             sub_highlight,
                             safe_zone=safe_zone,
                             scale_factor=scale_factor,
@@ -2833,7 +2839,13 @@ class EditorService:
                     continue
 
                 frame = np.frombuffer(raw, dtype=np.uint8).reshape((dec_h, dec_w, 3))
-                if use_gaming_split:
+                manual_pair = vis["wide_portrait"]
+                pair_active = manual_pair is not None and manual_pair.includes(wanted)
+                # A manually approved reframe keeps the source camera and its real interaction.
+                # Managed campaign banners take precedence over the custom layout.
+                if pair_active and not (podcast_plan and podcast_plan["banner"]["detected"]):
+                    canvas = manual_pair.compose(frame,target_w,target_h)
+                elif use_gaming_split:
                     gx = interpolate_crop_center(cx_samples, cx_dt, t_out, cut_out_times)
                     canvas = _compose_gaming_split_frame(frame, gaming_facecam_box, gx, target_w, target_h)
                 elif use_split_screen:
@@ -2899,9 +2911,9 @@ class EditorService:
                     if banner and banner["detected"]:
                         usable = int(dec_h * max(.5, banner["banner_top_pct"] - .015))
                         protected_bottom = round((dec_h-usable)*target_w/dec_w)
-                    canvas = offer_insert(
-                        canvas, frame, offer, t_out, safe_left=scaled_sz.left_px,
-                        safe_right=target_w-scaled_sz.right_px, safe_top=scaled_sz.top_px,
+                    canvas = blend_offer_support(
+                        canvas, offer, t_out, safe_left=scaled_sz.left_px,
+                        safe_right=target_w-scaled_sz.right_px, safe_bottom=scaled_sz.bottom_px,
                         protected_bottom=protected_bottom,
                     )
                 elif vox_events:
@@ -2932,9 +2944,9 @@ class EditorService:
                     _blend(canvas, top_overlay)
 
                 caption_y = sub_y0
-                on_paper = offer is not None and offer_coverage(offer, t_out) >= .72
-                if on_paper:
-                    caption_y = min(max_safe_sub_y0, round(target_h * .75) - sub_strip_h//2)
+                offer_active = offer is not None and offer.start_sec <= t_out < offer.end_sec
+                if offer_active or pair_active:
+                    caption_y = min(max_safe_sub_y0, round(target_h * CAPTION_LANE) - sub_strip_h//2)
                 if out_frame_idx % 6 == 0:
                     last_bg_luma = sample_region_luminance(
                         canvas,
@@ -2945,9 +2957,9 @@ class EditorService:
                     )
                 # Resolve single-word visibility at the center of the presented frame.
                 caption_time = t_out + .5 / out_fps if sub_style == "studio_podcast" else t_out
-                sub_ov = None if browser_layer else _get_subtitle_overlay(caption_time, last_bg_luma, on_paper)
+                sub_ov = None if browser_layer else _get_subtitle_overlay(caption_time, last_bg_luma)
                 if sub_ov is not None:
-                    if sub_style in clean_single_styles and not on_paper:
+                    if sub_style in clean_single_styles:
                         shade_behind_glyphs(canvas, sub_ov, caption_y)
                     _blend(canvas, sub_ov, caption_y)
 
@@ -3199,7 +3211,11 @@ class EditorService:
 
         dec_h, dec_w = frame.shape[:2]
         preview_podcast_plan = None
-        if crop_mode == "gaming_facecam_top":
+        manual_pair = vis["wide_portrait"]
+        pair_active = manual_pair is not None and manual_pair.includes(source_time)
+        if pair_active:
+            canvas = manual_pair.compose(frame,target_w,target_h)
+        elif crop_mode == "gaming_facecam_top":
             canvas = _compose_gaming_split_frame(frame, None, 0.5 + crop_x_bias * 0.25, target_w, target_h)
         elif crop_mode == "split_screen":
             canvas = _compose_dual_split_frame(frame, 0.28, 0.72, target_w, target_h)
@@ -3248,17 +3264,17 @@ class EditorService:
         offer = None
         if (vis["subtitle_style"] == "studio_podcast" and vis["vox_callouts_enabled"]
                 and vis["overlay_allowed"] and not effects_cfg.preserve_original_edit):
-            offer = plan_offer_terms(captions_override if captions_override is not None else remapped, dur)
-        on_paper = offer is not None and offer_coverage(offer, t_off) >= .72
-        if offer and offer.start_sec <= t_off < offer.end_sec:
+            offer = plan_offer_support(captions_override if captions_override is not None else remapped, dur)
+        offer_active = offer is not None and offer.start_sec <= t_off < offer.end_sec
+        if offer_active:
             banner = preview_podcast_plan["banner"] if preview_podcast_plan else None
             protected = 0
             if banner and banner["detected"]:
                 usable = int(dec_h * max(.5,banner["banner_top_pct"]-.015))
                 protected = round((dec_h-usable)*target_w/dec_w)
-            canvas = offer_insert(
-                canvas, frame, offer, t_off, safe_left=scaled_sz.left_px,
-                safe_right=target_w-scaled_sz.right_px, safe_top=scaled_sz.top_px,
+            canvas = blend_offer_support(
+                canvas, offer, t_off, safe_left=scaled_sz.left_px,
+                safe_right=target_w-scaled_sz.right_px, safe_bottom=scaled_sz.bottom_px,
                 protected_bottom=protected,
             )
 
@@ -3352,7 +3368,7 @@ class EditorService:
             sub_strip_h = max(110, int(round(320 * scale_factor)))
             min_sub_top = scaled_sz.top_px + int(round(120 * scale_factor))
             max_safe_sub_y0 = max(min_sub_top, target_h - scaled_sz.bottom_px - sub_strip_h)
-            position = .75 if on_paper else vis["subtitle_position_y_pct"]
+            position = CAPTION_LANE if offer_active or pair_active else vis["subtitle_position_y_pct"]
             sub_y0 = max(min_sub_top, min(max_safe_sub_y0, round(target_h * position) - sub_strip_h // 2))
             bg_luma = sample_region_luminance(
                 canvas,
@@ -3372,7 +3388,7 @@ class EditorService:
                 w_idx,
                 vis["subtitle_style"],
                 vis["subtitle_font_size"],
-                "#25181B" if on_paper else vis["subtitle_primary_color"],
+                vis["subtitle_primary_color"],
                 vis["subtitle_highlight_color"],
                 safe_zone=safe_zone,
                 scale_factor=scale_factor,
@@ -3386,7 +3402,7 @@ class EditorService:
                 bg_luminance=bg_luma,
                 auto_contrast=vis["caption_auto_contrast"],
             )
-            if vis["subtitle_style"] == "studio_podcast" and not on_paper:
+            if vis["subtitle_style"] == "studio_podcast":
                 shade_behind_glyphs(canvas, sub_ov, sub_y0)
             _blend(canvas, sub_ov, sub_y0)
 

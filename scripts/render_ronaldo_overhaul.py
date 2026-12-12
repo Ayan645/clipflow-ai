@@ -17,6 +17,7 @@ PASSAGES = {
     "emotional": (1312.320, 1354.730, "", 4),
     "editorial": (4363.650, 4395.470, "", 20),
     "reference-offer": (4363.650, 4379.266, "", 20),
+    "person-led-offer": (4363.650, 4379.266, "", 20),
     "holdout": (4159.150, 4192.480, "", 25),
 }
 
@@ -53,14 +54,16 @@ def main():
         overrides = {
             "caption_mode": "single_word",
             "graphics_renderer": "editorial",
-            "vox_callouts_enabled": args.passage in {"editorial", "reference-offer"},
+            "vox_callouts_enabled": args.passage in {"editorial", "reference-offer", "person-led-offer"},
             "effects": {"color_grade_preset": "none"},
             "sound_design": {"sound_design_enabled": False},
         }
         if args.passage == "emotional":
             overrides["subtitle_font_size"] = 90
-        if args.passage in {"motivation", "editorial", "reference-offer"}:
+        if args.passage in {"motivation", "editorial", "reference-offer", "person-led-offer"}:
             overrides["subtitle_position_y_pct"] = .64
+        if args.passage == "person-led-offer":
+            overrides["wide_portrait"] = dict(start=4367.2, end=4371.24, upper_center=.735, lower_center=.268)
         clip = ctx.editor.create_clip_from_moment(
             source_id=1, template_id=template["id"], trim_start_sec=start, trim_end_sec=end,
             style_overrides=overrides, hook_text=title or None,

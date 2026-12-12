@@ -464,21 +464,18 @@ def test_offer_graph_shows_only_spoken_terms_and_waits_for_duration():
     assert plan_offer_terms(timed("some discussion of 350 million pounds many years ago"),9) is None
 
 
-def test_editorial_offer_insert_reveals_term_and_preserves_live_frame_and_footer():
+def test_offer_graphic_reveals_the_term_without_replacing_the_people():
     import numpy as np
-    from clipflow.core.editorial_insert import offer_insert
+    from clipflow.core.editorial_insert import blend_offer_support
     from clipflow.core.vox_graphics import VoxCalloutEvent
 
-    canvas = np.zeros((640, 360, 3), dtype=np.uint8)
-    canvas[-20:] = (30, 50, 70)
-    original = np.full((180, 320, 3), (12, 120, 235), dtype=np.uint8)
-    event = VoxCalloutEvent("offer_terms", "£350m", "2 years", 1., 5., 3.)
-    args = dict(safe_left=20, safe_right=308, safe_top=45, protected_bottom=20)
-    before_term = offer_insert(canvas, original, event, 2., **args)
-    after_term = offer_insert(canvas, original, event, 4., **args)
-
-    assert np.array_equal(before_term[300, 180], original[80, 120])
-    assert np.array_equal(after_term[-20:], canvas[-20:])
-    assert np.array_equal(before_term[250:380], after_term[250:380])
-    assert np.any(before_term[200:230] != after_term[200:230])
-    assert np.array_equal(offer_insert(canvas, original, event, 5., **args), canvas)
+    canvas = np.full((640,360,3),(30,50,70),dtype=np.uint8)
+    event = VoxCalloutEvent("offer_terms","£350m","2 years",1.,5.,3.)
+    args = dict(safe_left=20,safe_right=308,safe_bottom=140,protected_bottom=20)
+    before = blend_offer_support(canvas.copy(),event,2.,**args)
+    after = blend_offer_support(canvas.copy(),event,4.,**args)
+    assert np.array_equal(after[:416],canvas[:416])
+    assert np.array_equal(after[500:],canvas[500:])
+    assert np.array_equal(before[:,:205],after[:,:205])
+    assert np.any(before[416:500,220:] != after[416:500,220:])
+    assert np.array_equal(blend_offer_support(canvas.copy(),event,5.,**args),canvas)
