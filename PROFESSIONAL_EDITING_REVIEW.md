@@ -62,3 +62,13 @@ Use `emotional`, `editorial` or `holdout` for the other source spans. The source
 The initial full run completed with 92 passing tests and two failures. The new title regression caught a shadow beyond the bottom safe zone. The new worktree also lacked the installed Playwright dependency, so the browser integration fell back to native rendering. The title now clips its entire alpha layer to the safe area, and the locked Playwright dependency was made available locally. The final targeted rerun passed all 18 tests in the reference, camera, graphics, sound and QC modules, including both original failures. A second full-suite run was outside this review cycle.
 
 The three 1080×1920 exports were encoded with VideoToolbox. On the motivational export, the re-encoded dialogue measured −14.1 LUFS and −1.5 dBTP. The preceding version reached 0.0 dBTP because FFmpeg’s limiter restored gain after normalization. The three voiced waveform windows in the final motivational export aligned to within 0.1 ms of the corresponding source audio. This verifies the audio cut clock separately from word recognition and visual lip sync.
+
+| Local export | Frames fully decoded | Render wall time | Dialogue loudness | True peak |
+| --- | ---: | ---: | ---: | ---: |
+| Beyond the game | 538 | 41.02 s | −14.1 LUFS | −1.5 dBTP |
+| Speaking about grief | 1060 | 76.30 s | −14.1 LUFS | −1.4 dBTP |
+| The Saudi offer | 795 | 88.82 s | −14.5 LUFS | −1.5 dBTP |
+
+Final wall times include startup and concurrent regression or render work. Across the three finals, the caption timeline allowed at most one spoken word per video frame. One of 99 offer-clip words fell between The Saudi offer's 25 fps frames. Matching voiced windows in all three exports measured within 0.1 ms of the source audio. Visual inspection used phone-sized samples from across each cut. Transcription accuracy and audio impressions require human review.
+
+The local Samsung product reference produced 16 detected shots in its analysis window. Sparse OCR could not establish a recurring spoken-caption format. The relevant visible reference principle was timing graphics to explain the subject. Its fast product montage does not transfer directly to a quiet interview.
