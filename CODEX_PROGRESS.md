@@ -81,3 +81,9 @@ Forked the Ronaldo lab at `c02223f` into `codex/professional-editing-overhaul`. 
 ### Reference-led follow-up
 
 The user rejected the first overhaul exports. Reviewed the original Short and the two priority tutorials in the browser, then implemented a short offer insert with separate paper, moving camera and text layers, a baseline caption matte and a wipe timed to the source cut. The short benchmark is available through the render script’s `reference-offer` passage. See [the timestamped reference notes](REFERENCE_LIBRARY_REVIEW.md). Review artifacts are local under `data/reference-cut`.
+
+### Full-motion Ronaldo cut
+
+The next revision is an original motion graphics sequence for the same authorized offer audio. The source interview’s picture is never mapped into the render. The sequence uses a type-led opening, a perspective-warped contract, a tactical pitch, timed reaction typography and a closing animation with a short hold after the last spoken word. The locally generated exports are under `data/reference-cut/offer-motion*.mp4`.
+
+Run it with `PYTHONPATH=backend python scripts/render_offer_motion.py <authorized-matching-mp4> <matching-clipflow-json> <output-mp4>`. The scene timings are authored for this excerpt. The script does not change Style Studio defaults.
