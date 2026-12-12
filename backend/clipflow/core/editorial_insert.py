@@ -82,5 +82,7 @@ def offer_insert(canvas, original, event, time, *, safe_left, safe_right, safe_t
     if protected_bottom:
         composed[-protected_bottom:] = canvas[-protected_bottom:]
     if phase < 1:
-        cv2.addWeighted(composed,phase,canvas,1-phase,0,dst=composed)
+        # Reveal the spatial layers through a moving edge, so faces never cross-dissolve.
+        boundary = round(width * (1 - (1-phase)**3))
+        composed[:,boundary:] = canvas[:,boundary:]
     return composed

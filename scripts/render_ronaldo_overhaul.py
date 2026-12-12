@@ -16,6 +16,7 @@ PASSAGES = {
     "motivation": (2238.900, 2260.430, "Beyond the game", 18),
     "emotional": (1312.320, 1354.730, "", 4),
     "editorial": (4363.650, 4395.470, "", 20),
+    "reference-offer": (4363.650, 4379.266, "", 20),
     "holdout": (4159.150, 4192.480, "", 25),
 }
 
@@ -52,13 +53,13 @@ def main():
         overrides = {
             "caption_mode": "single_word",
             "graphics_renderer": "editorial",
-            "vox_callouts_enabled": args.passage == "editorial",
+            "vox_callouts_enabled": args.passage in {"editorial", "reference-offer"},
             "effects": {"color_grade_preset": "none"},
             "sound_design": {"sound_design_enabled": False},
         }
         if args.passage == "emotional":
             overrides["subtitle_font_size"] = 90
-        if args.passage in {"motivation", "editorial"}:
+        if args.passage in {"motivation", "editorial", "reference-offer"}:
             overrides["subtitle_position_y_pct"] = .64
         clip = ctx.editor.create_clip_from_moment(
             source_id=1, template_id=template["id"], trim_start_sec=start, trim_end_sec=end,

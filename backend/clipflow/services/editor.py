@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from contextlib import ExitStack, nullcontext
 from tempfile import TemporaryDirectory, TemporaryFile
 from functools import lru_cache
@@ -2484,6 +2484,11 @@ class EditorService:
             )
         if sub_style == "studio_podcast":
             offer = plan_offer_terms(words_for_captions,out_duration) if vis["vox_callouts_enabled"] and vis["overlay_allowed"] and not effects_cfg.preserve_original_edit else None
+            if offer:
+                # Return to the interview on the next source camera cut when it is very close.
+                nearby_cut = next((t for t in cut_out_times if offer.end_sec < t <= offer.end_sec+.35), None)
+                if nearby_cut is not None:
+                    offer = replace(offer, end_sec=nearby_cut)
             vox_events = [offer] if offer else [e for e in vox_events if e.kind == "folder_diagram"]
         vox_cache: dict[tuple[int, int], Overlay | None] = {}
         sub_strip_h = max(110, int(round(320 * scale_factor)))
