@@ -503,7 +503,7 @@ def render_editorial_subtitle_strip(
         else:  # flagship studio_podcast
             fam_u = font_family if font_family in FONT_FAMILIES else "Montserrat"
             italic_u, weight_u = False, max(700, font_weight)
-            col_u = (251, 247, 238, round(238 + 17 * eased))
+            col_u = (*hex_to_rgba(primary_color)[:3], round(238 + 17 * eased))
             size = max(16, round(font_size * scale_factor))
             stroke_u = max(1, round(size * 0.019))
             underline_u = False
@@ -523,7 +523,17 @@ def render_editorial_subtitle_strip(
             # Keep ascenders, punctuation and descenders on the same optical baseline.
             anchor = "ms"
             cap_height = -font.getbbox("H", anchor="ls")[1]
-            cy_p = round(cy_p + cap_height * .48 + (1-eased)*scale_factor*3)
+            cy_p = round(cy_p + cap_height * .48)
+            # The glyph moves behind a fixed baseline matte. Retain at least 87% of its ink on entry.
+            travel = round((1-eased)*cap_height*.13)
+            face = Image.new("L", img.size)
+            ImageDraw.Draw(face).text((cx_p, cy_p+travel), text, font=font, anchor=anchor, fill=col_u[3])
+            ink_box = font.getbbox(text, anchor=anchor)
+            matte_bottom = min(strip_h, round(cy_p+ink_box[3]))
+            face.paste(0,(0,matte_bottom,width,strip_h))
+            img = Image.new("RGBA",img.size,(*col_u[:3],0))
+            img.putalpha(face)
+            return img,0
 
         # Soft drop shadow pass for legibility over crisp white collars/shirts
         draw.text(

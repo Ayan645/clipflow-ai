@@ -26,6 +26,7 @@ from clipflow.core.graphics_qc import caption_position, sample_faces
 from clipflow.core.graphics_timeline import EditorialEvent, GraphicsTimeline
 from clipflow.core.effects import EffectsConfig, EffectsProcessor, build_default_effects_for_style
 from clipflow.core.hardware import build_ffmpeg_encoder_args, detect_hardware
+from clipflow.core.editorial_insert import offer_insert
 from clipflow.core.motion_layers import editorial_headline, headline_event
 from clipflow.core.podcast_canvas import apply_behind_subject_title, caption_lanes, compose_podcast, lock_camera_composition, shade_behind_glyphs
 from clipflow.core.podcast_director import PodcastShot, plan_podcast_camera_shots
@@ -2474,6 +2475,7 @@ class EditorService:
             else []
         )
         vox_events: list[VoxCalloutEvent] = []
+        offer = None
         if vis["vox_callouts_enabled"] and vis["overlay_allowed"] and not effects_cfg.preserve_original_edit:
             vox_events = plan_vox_callouts(
                 words_for_captions,
@@ -2523,6 +2525,11 @@ class EditorService:
                 shot = next((shot for shot in podcast_shots if shot.out_start <= group["start"] < shot.out_end), None)
                 if shot in lanes:
                     group["anchor_y"] = lanes[shot]
+
+        if offer:
+            for group in chunks:
+                if offer.start_sec <= group["start"] < offer.end_sec:
+                    group["anchor_y"] = .75
 
         behind_title_rgba: np.ndarray | None = None
         behind_dur = float(vis.get("behind_subject_duration_sec") or 0.0)
@@ -2610,7 +2617,7 @@ class EditorService:
                 hook_cache[step_key] = _prepare_cached_overlay(rgba) if rgba is not None else None
             return hook_cache[step_key]
 
-        def _get_subtitle_overlay(t_out: float, bg_luma: float) -> Overlay | None:
+        def _get_subtitle_overlay(t_out: float, bg_luma: float, on_paper: bool = False) -> Overlay | None:
             nonlocal caption_cursor
             while caption_cursor < len(chunks) and t_out >= chunks[caption_cursor]["end"] + (0 if chunks[caption_cursor].get("single") else .12):
                 caption_cursor += 1
@@ -2627,7 +2634,7 @@ class EditorService:
                     # Quantize onset animation into 6 cached steps + dark/bright luma bucket
                     prog_q = round(raw_prog * 5.0) / 5.0
                     luma_bucket = 1 if bg_luma > 138.0 else 0
-                    key = (c_idx, w_idx, prog_q, luma_bucket)
+                    key = (c_idx, w_idx, prog_q, luma_bucket, on_paper)
                     if key not in sub_cache:
                         sub_cache.clear()
                         sub_cache[key] = _render_subtitle_strip(
@@ -2637,7 +2644,7 @@ class EditorService:
                             w_idx,
                             sub_style,
                             sub_font_size,
-                            sub_primary,
+                            "#25181B" if on_paper else sub_primary,
                             sub_highlight,
                             safe_zone=safe_zone,
                             scale_factor=scale_factor,
@@ -2713,7 +2720,9 @@ class EditorService:
                 subtitle_position_y_pct=(sub_y0+sub_strip_h/2)/target_h)
         browser_layer = None
         graphics_warning = None
-        if vis["graphics_renderer"] == "browser" and (chunks or (hook_text and hook_style != "none")):
+        if offer and vis["graphics_renderer"] == "browser":
+            graphics_warning = "The offer insert uses native compositing to place live footage and contrast-aware captions."
+        if not offer and vis["graphics_renderer"] == "browser" and (chunks or (hook_text and hook_style != "none")):
             try:
                 layer = resources.enter_context(staged_file(self.settings.renders_dir, ".mov"))
                 timeline = GraphicsTimeline(
@@ -2879,7 +2888,18 @@ class EditorService:
                 if hook_ov is not None:
                     _blend(canvas, hook_ov, 0)
 
-                if vox_events:
+                if offer and offer.start_sec <= t_out < offer.end_sec:
+                    banner = podcast_plan["banner"] if podcast_plan else None
+                    protected_bottom = 0
+                    if banner and banner["detected"]:
+                        usable = int(dec_h * max(.5, banner["banner_top_pct"] - .015))
+                        protected_bottom = round((dec_h-usable)*target_w/dec_w)
+                    canvas = offer_insert(
+                        canvas, frame, offer, t_out, safe_left=scaled_sz.left_px,
+                        safe_right=target_w-scaled_sz.right_px, safe_top=scaled_sz.top_px,
+                        protected_bottom=protected_bottom,
+                    )
+                elif vox_events:
                     for v_idx, v_ev in enumerate(vox_events):
                         if v_ev.start_sec <= t_out <= v_ev.end_sec:
                             q_step = out_frame_idx if v_ev.kind == "offer_terms" else int(round((t_out - v_ev.start_sec) * 18.0))
@@ -2906,19 +2926,23 @@ class EditorService:
                 if top_overlay is not None:
                     _blend(canvas, top_overlay)
 
+                caption_y = sub_y0
+                on_paper = offer is not None and offer.start_sec + .14 <= t_out < offer.end_sec - .13
+                if on_paper:
+                    caption_y = min(max_safe_sub_y0, round(target_h * .75) - sub_strip_h//2)
                 if out_frame_idx % 6 == 0:
                     last_bg_luma = sample_region_luminance(
                         canvas,
-                        sub_y0,
-                        min(target_h, sub_y0 + sub_strip_h),
+                        caption_y,
+                        min(target_h, caption_y + sub_strip_h),
                         scaled_sz.left_px,
                         max(scaled_sz.left_px + 40, target_w - scaled_sz.right_px),
                     )
-                sub_ov = None if browser_layer else _get_subtitle_overlay(t_out, last_bg_luma)
+                sub_ov = None if browser_layer else _get_subtitle_overlay(t_out, last_bg_luma, on_paper)
                 if sub_ov is not None:
-                    if sub_style in clean_single_styles:
-                        shade_behind_glyphs(canvas, sub_ov, sub_y0)
-                    _blend(canvas, sub_ov, sub_y0)
+                    if sub_style in clean_single_styles and not on_paper:
+                        shade_behind_glyphs(canvas, sub_ov, caption_y)
+                    _blend(canvas, sub_ov, caption_y)
 
                 enc_proc.stdin.write(memoryview(canvas).cast("B"))
                 out_frame_idx += 1
@@ -3214,8 +3238,25 @@ class EditorService:
         safe_zone = get_platform_safe_zone(platform_target)
         scaled_sz = _scale_safe_zone(safe_zone, scale_factor)
 
+        offer = None
+        if (vis["subtitle_style"] == "studio_podcast" and vis["vox_callouts_enabled"]
+                and vis["overlay_allowed"] and not effects_cfg.preserve_original_edit):
+            offer = plan_offer_terms(captions_override if captions_override is not None else remapped, dur)
+        on_paper = offer is not None and offer.start_sec + .14 <= t_off < offer.end_sec - .13
+        if offer and offer.start_sec <= t_off < offer.end_sec:
+            banner = preview_podcast_plan["banner"] if preview_podcast_plan else None
+            protected = 0
+            if banner and banner["detected"]:
+                usable = int(dec_h * max(.5,banner["banner_top_pct"]-.015))
+                protected = round((dec_h-usable)*target_w/dec_w)
+            canvas = offer_insert(
+                canvas, frame, offer, t_off, safe_left=scaled_sz.left_px,
+                safe_right=target_w-scaled_sz.right_px, safe_top=scaled_sz.top_px,
+                protected_bottom=protected,
+            )
+
         browser_preview = False
-        if vis["graphics_renderer"] == "browser":
+        if not offer and vis["graphics_renderer"] == "browser":
             words = captions_override if captions_override is not None else remapped
             if preview_text and preview_text.strip():
                 words = [{"word": word, "start": t_off+i*.35, "end": t_off+(i+1)*.35}
@@ -3301,10 +3342,11 @@ class EditorService:
             chosen_chunk = next((c for c in chunks if c["start"] - (0 if c.get("single") else .08) <= t_off < c["end"] + (0 if c.get("single") else .12)), None)
 
         if not browser_preview and chosen_chunk and (tpl is None or tpl.subtitle_enabled):
-            sub_strip_h = max(90, int(round(300 * scale_factor)))
+            sub_strip_h = max(110, int(round(320 * scale_factor)))
             min_sub_top = scaled_sz.top_px + int(round(120 * scale_factor))
             max_safe_sub_y0 = max(min_sub_top, target_h - scaled_sz.bottom_px - sub_strip_h)
-            sub_y0 = max(min_sub_top, min(max_safe_sub_y0, int(target_h * vis["subtitle_position_y_pct"]) - sub_strip_h // 2))
+            position = .75 if on_paper else vis["subtitle_position_y_pct"]
+            sub_y0 = max(min_sub_top, min(max_safe_sub_y0, round(target_h * position) - sub_strip_h // 2))
             bg_luma = sample_region_luminance(
                 canvas,
                 sub_y0,
@@ -3323,7 +3365,7 @@ class EditorService:
                 w_idx,
                 vis["subtitle_style"],
                 vis["subtitle_font_size"],
-                vis["subtitle_primary_color"],
+                "#25181B" if on_paper else vis["subtitle_primary_color"],
                 vis["subtitle_highlight_color"],
                 safe_zone=safe_zone,
                 scale_factor=scale_factor,
@@ -3337,7 +3379,7 @@ class EditorService:
                 bg_luminance=bg_luma,
                 auto_contrast=vis["caption_auto_contrast"],
             )
-            if vis["subtitle_style"] == "studio_podcast":
+            if vis["subtitle_style"] == "studio_podcast" and not on_paper:
                 shade_behind_glyphs(canvas, sub_ov, sub_y0)
             _blend(canvas, sub_ov, sub_y0)
 
