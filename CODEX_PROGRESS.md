@@ -77,3 +77,7 @@ The production camera planner used scheduled reactions. It now samples whole-fra
 ## Professional editing overhaul
 
 Forked the Ronaldo lab at `c02223f` into `codex/professional-editing-overhaul`. The worktree review uses a snapshot of the lab database and existing transcript and scene caches. Implemented per-camera portrait locking, a deliberate wide matte, bold single-word captions on an optical baseline, title reveal and opacity tracks, and a graphic for the amount and term of an offer. See [the visual review](PROFESSIONAL_EDITING_REVIEW.md) for timecoded comparisons and open items. Local video exports live in `data/pro-review`. The branch is for review before any production merge.
+
+### Reference-led follow-up
+
+The user rejected the first overhaul exports. Reviewed the original Short and the two priority tutorials in the browser, then implemented a short offer insert with separate paper, moving camera and text layers, a baseline caption matte and a wipe timed to the source cut. The short benchmark is available through the render script’s `reference-offer` passage. See [the timestamped reference notes](REFERENCE_LIBRARY_REVIEW.md). Review artifacts are local under `data/reference-cut`.
