@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import zlib
 import re
 from typing import Any
 
@@ -116,6 +117,59 @@ def plan_vox_callouts(
     return sorted(events[:max_callouts], key=lambda ev: ev.start_sec)
 
 
+
+def plan_offer_terms(words: list[dict[str, Any]], duration: float) -> VoxCalloutEvent | None:
+    """Connect a proposed amount and duration in the same spoken offer."""
+    tokens = [word["word"].strip(" ,.!?:;").casefold() for word in words]
+    for i, token in enumerate(tokens):
+        if token not in {"offer", "offered"}:
+            continue
+        context = " ".join(tokens[i:i+24])
+        match = re.match(r"offer(?:ed)? (\d+(?:\.\d+)?) (million|billion) (pounds|dollars|euros)\b", context)
+        if not match:
+            continue
+        for position in range(i+4, min(i+21,len(tokens)-1)):
+            count = {"two": "2", "three": "3", "four": "4", "five": "5"}.get(tokens[position], tokens[position])
+            if not count.isdecimal() or tokens[position+1] not in {"years","months"}:
+                continue
+            start = float(words[i+3]["end"])
+            reveal = float(words[position+1]["end"])
+            if not start < reveal < min(start+8,duration-1):
+                continue
+            amount, magnitude, currency = match.groups()
+            symbol = {"pounds":"£","dollars":"$","euros":"€"}[currency]
+            unit = "m" if magnitude == "million" else "bn"
+            return VoxCalloutEvent("offer_terms", f"{symbol}{amount}{unit}", f"{count} {tokens[position+1]}",
+                                   start, min(duration, reveal+1.9), reveal)
+    return None
+
+
+def render_offer_terms(width, height, event, time, scale):
+    """Place verified terms in a lower editorial panel, outside the spoken-word lane."""
+    layer = Image.new("RGBA", (width,height))
+    draw = ImageDraw.Draw(layer)
+    left = round(width*.055)
+    top = round(height*.699)
+    right = round(width*.83)
+    bottom = round(height*.777)
+    accent = (226,187,132)
+    ink = (250,242,228)
+    entering = min(1.,(time-event.start_sec)/.19)
+    leaving = min(1.,(event.end_sec-time)/.24)
+    alpha = round(245*min(entering,leaving))
+    draw.rectangle((left,top,right,bottom),fill=(24,22,20,alpha))
+    draw.rectangle((left,top,left+round((right-left)*entering),top+max(1,round(3*scale))),fill=(*accent,alpha))
+    label = load_editorial_font("Inter",max(12,round(23*scale)),weight=700)
+    value = load_editorial_font("Playfair Display",max(19,round(66*scale)),weight=700)
+    for index,(caption,text) in enumerate((("OFFER DISCUSSED",event.headline),("TERM",event.sublabel))):
+        if index and time < event.sharing_sec:
+            break
+        x = left+round(24*scale)+(right-left)*index//2
+        draw.text((x,top+round(14*scale)),caption,font=label,fill=(*accent,alpha))
+        draw.text((x,top+round(38*scale)),text,font=value,fill=(*ink,alpha))
+    return layer
+
+
 def render_vox_callout_overlay(
     width: int,
     height: int,
@@ -129,6 +183,9 @@ def render_vox_callout_overlay(
     """Render an authentic paper-cutout editorial card with controlled 18fps stop-motion snap."""
     if t_out < event.start_sec or t_out > event.end_sec:
         return None
+
+    if event.kind == "offer_terms":
+        return render_offer_terms(width, height, event, t_out, scale_factor)
 
     # Quantize animation progress to ~18 fps steps for signature Vox stop-motion feel
     rel = t_out - event.start_sec
@@ -224,7 +281,7 @@ def render_vox_callout_overlay(
     draw.rectangle([(hl_x0, hl_y0), (hl_x0 + hl_w, hl_y1)], fill=(250, 204, 21, int(round(180 * ease))))
 
     # Subtle paper fiber speckles deterministically seeded
-    rng = np.random.default_rng(abs(hash(event.headline)) % (2**31))
+    rng = np.random.default_rng(zlib.crc32(event.headline.encode()))
     n_dots = 28
     xs = rng.integers(x0 + 4, max(x0 + 5, x1 - 4), size=n_dots)
     ys = rng.integers(y0 + strip_h + 2, max(y0 + strip_h + 3, y1 - 4), size=n_dots)

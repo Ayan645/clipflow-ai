@@ -29,7 +29,7 @@ def headline_plate(text, width, height, left, right, bottom):
     draw.text((left,baseline), text, font=font, anchor="ls", fill=(252,246,230))
     rule_y = y - round(29*scale)
     draw.rectangle((left,rule_y,left+round(100*scale),rule_y+max(1,round(3*scale))),fill=(211,167,112))
-    return title
+    return title.crop((0, 0, width, bottom))
 
 
 @lru_cache(maxsize=12)
@@ -51,9 +51,9 @@ def editorial_headline(text, time, duration, width, height, left, right, bottom)
         return None
     plate = headline_plate(text,width,height,left,right,bottom)
     reveal, opacity = [track.at(time) for track in headline_event(text,duration).motion]
-    visible = plate.crop((0,0,round(left+(right-left)*reveal),height))
+    visible = plate.crop((0, 0, round(left + (right - left) * reveal), plate.height))
     if opacity < 1:
         visible.putalpha(visible.getchannel("A").point(lambda alpha: round(alpha*opacity)))
-    layer = Image.new("RGBA",plate.size)
+    layer = Image.new("RGBA", (width, height))
     layer.paste(visible)
     return layer

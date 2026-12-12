@@ -34,7 +34,7 @@ from clipflow.core.sound_design import (
     ensure_sfx_wav,
     plan_sfx_events,
 )
-from clipflow.core.vox_graphics import VoxCalloutEvent, plan_vox_callouts, render_vox_callout_overlay
+from clipflow.core.vox_graphics import VoxCalloutEvent, plan_offer_terms, plan_vox_callouts, render_vox_callout_overlay
 from clipflow.core.typography import (
     group_semantic_phrases,
     render_editorial_subtitle_strip,
@@ -2481,7 +2481,8 @@ class EditorService:
                 hook_duration_sec=hook_duration_sec if hook_text else 0.0,
             )
         if sub_style == "studio_podcast":
-            vox_events = [e for e in vox_events if e.kind in {"folder_diagram","stat_bar","timeline_node"}]
+            offer = plan_offer_terms(words_for_captions,out_duration) if vis["vox_callouts_enabled"] and vis["overlay_allowed"] and not effects_cfg.preserve_original_edit else None
+            vox_events = [offer] if offer else [e for e in vox_events if e.kind == "folder_diagram"]
         vox_cache: dict[tuple[int, int], Overlay | None] = {}
         sub_strip_h = max(110, int(round(320 * scale_factor)))
         scaled_sz = _scale_safe_zone(safe_zone, scale_factor)
@@ -2881,7 +2882,7 @@ class EditorService:
                 if vox_events:
                     for v_idx, v_ev in enumerate(vox_events):
                         if v_ev.start_sec <= t_out <= v_ev.end_sec:
-                            q_step = int(round((t_out - v_ev.start_sec) * 18.0))
+                            q_step = out_frame_idx if v_ev.kind == "offer_terms" else int(round((t_out - v_ev.start_sec) * 18.0))
                             v_key = (v_idx, q_step)
                             if v_key not in vox_cache:
                                 if len(vox_cache) > 12:

@@ -343,10 +343,17 @@ async function main() {
                   span.style.color = '#F8FAFC';
                   span.style.fontWeight = '700';
                 } else {
-                  span.style.color = 'white';
+                  span.style.color = '#FBF7EE';
                   span.style.fontWeight = '800';
+                  span.style.opacity = String(.93 + .07 * phase);
+                  span.style.transform = `translateY(${(1-phase)*.025}em)`;
+                  span.style.whiteSpace = 'nowrap';
                 }
                 captions.append(span);
+                if (styleName === 'studio_podcast' && span.scrollWidth > wrap.clientWidth) {
+                  const size = parseFloat(getComputedStyle(span).fontSize);
+                  span.style.fontSize = `${size * (wrap.clientWidth - 2) / span.scrollWidth}px`;
+                }
                 return;
               }
               if (useMixedSerif) {

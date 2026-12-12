@@ -419,3 +419,43 @@ def test_ronaldo_lab_vox_quantitative_and_effects_fade_lift():
     f0 = proc.apply_to_frame(src.copy(), 0, 0.0)
     assert float(f0.mean()) >= 110.0  # warm 0.68 opening lift instead of pitch-black 5%
 
+
+
+def test_headline_mask_is_seekable_and_trim_preserves_motion_time():
+    from clipflow.core.graphics_timeline import GraphicsTimeline
+    from clipflow.core.motion_layers import editorial_headline, headline_event
+
+    event = headline_event("Beyond the game", 2.6)
+    timeline = GraphicsTimeline(plate_duration_sec=3, captions_override=[], editorial_events=[event])
+    revision = timeline.edit("Keep 0.5 to 2 seconds")
+    assert revision.editorial_events[0].motion_offset == .5
+    args = (360, 640, 20, 308, 500)
+    early = editorial_headline(event.decision, 0, event.end, *args)
+    settled = editorial_headline(event.decision, 1, event.end, *args)
+    assert early.getbbox()[2] < settled.getbbox()[2]
+    assert editorial_headline(event.decision, 1, event.end, *args).tobytes() == settled.tobytes()
+    assert settled.getbbox()[3] <= 500
+
+
+def test_source_cut_blocks_stale_subject_evidence():
+    from clipflow.core.podcast_canvas import _live_faces_at, lock_camera_composition
+
+    left = [(.31,.35,.28,.1)]
+    right = [(.69,.37,.31,.1)]
+    plan = {"source_cuts":[1.0], "speaker_samples":[(.72,True,left),(1.16,True,right)]}
+    lock_camera_composition(plan,[1.0], 2.0)
+    assert _live_faces_at(plan,.99)[0][0] == .31
+    assert _live_faces_at(plan,1.01)[0][0] == .69
+
+
+def test_offer_graph_shows_only_spoken_terms_and_waits_for_duration():
+    from clipflow.core.vox_graphics import plan_offer_terms
+
+    def timed(text):
+        return [dict(word=w,start=i*.2,end=i*.2+.1) for i,w in enumerate(text.split())]
+
+    text = "an offer 350 million pounds to play football for two years in Saudi Arabia"
+    offer = plan_offer_terms(timed(text), 9)
+    assert (offer.headline,offer.sublabel) == ("£350m", "2 years")
+    assert offer.start_sec < offer.sharing_sec < offer.end_sec
+    assert plan_offer_terms(timed("some discussion of 350 million pounds many years ago"),9) is None

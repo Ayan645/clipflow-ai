@@ -88,9 +88,8 @@ def compose_podcast(frame, plan, shot, width, height, *, t_out: float | None = N
         split = main_h // 2
         canvas[:split] = subject_panel(frame, clip_faces[0], width, split, top, 0.38)
         canvas[split:main_h] = subject_panel(frame, clip_faces[1], width, main_h - split, top, 0.38)
-    elif shot.shot_type != "wide_twoshot" and (live_faces if live_faces is not None else clip_faces):
-        pool = live_faces if live_faces is not None else clip_faces
-        face = min(pool, key=lambda f: abs(f[0] - shot.cx))
+    elif live_faces is None and shot.shot_type != "wide_twoshot" and clip_faces:
+        face = min(clip_faces, key=lambda f: abs(f[0] - shot.cx))
         canvas[:main_h] = subject_panel(frame, face, width, main_h, top, 0.28, zoom=sh_zoom)
     else:
         # Place the original wide camera deliberately inside a matte, including any edge branding.
