@@ -52,3 +52,7 @@ Branches preserved safely on origin & locally:
 
 - Reference research notes and MIT notices are maintained in `third_party/editing-references/README.md` (`LumReels` `a400f55`, `AskEditor` `e20000b`, and `playwright-core` Apache-2.0 runtime notice).
 - Embedded typography fonts under `assets/fonts/` carry their SIL OFL 1.1 licences.
+
+## Intelligent director development
+
+Base 646a58f. Initial LMG review confirmed that the comparison removes the rotating sponsor strip. The director schedules an opposite-speaker reaction at 42% of long holds, even without a listener reaction. Reference analysis assigns single-word captions from cut frequency and assumes audio effects from a preset. The editorial caption cursor can retain the preceding word for 120 ms beyond its end. Current priorities are source-grounded selection, reference evidence and preserving the source frame when attribution or speaker identity is uncertain.
