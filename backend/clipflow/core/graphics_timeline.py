@@ -15,13 +15,43 @@ class Word(BaseModel):
     end: float = Field(gt=0)
 
 
+class MotionKeyframe(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    time: float = Field(ge=0)
+    value: float = Field(ge=0, le=1)
+    easing: Literal["linear", "out_cubic"] = "linear"
+
+
+class MotionTrack(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    property: Literal["opacity", "reveal"]
+    keys: list[MotionKeyframe] = Field(min_length=1, max_length=48)
+
+    @model_validator(mode="after")
+    def increasing(self):
+        if any(a.time >= b.time for a,b in zip(self.keys,self.keys[1:])):
+            raise ValueError("Keyframe times must increase.")
+        return self
+
+    def at(self, time: float) -> float:
+        for left,right in zip(self.keys,self.keys[1:]):
+            if time <= right.time:
+                fraction = max(0., (time-left.time)/(right.time-left.time))
+                if right.easing == "out_cubic":
+                    fraction = 1-(1-fraction)**3
+                return left.value + (right.value-left.value)*fraction
+        return self.keys[-1].value
+
+
 class EditorialEvent(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-    kind: Literal["narrative", "camera", "diagram", "color", "sound", "transition"]
+    kind: Literal["narrative", "camera", "diagram", "color", "sound", "transition", "title"]
     start: float = Field(ge=0)
     end: float = Field(gt=0)
     decision: str = Field(min_length=1)
     reason: str = Field(min_length=1)
+    motion: list[MotionTrack] = Field(default_factory=list, max_length=2)
+    motion_offset: float = Field(default=0, ge=0)
 
 
 class GraphicsTimeline(BaseModel):
@@ -94,7 +124,8 @@ class GraphicsTimeline(BaseModel):
                 cursor += b-a
             words = [dict(word=w.word, start=max(start,w.start)-start, end=min(end,w.end)-start)
                      for w in self.captions_override if min(end,w.end) > max(start,w.start)]
-            events = [e.model_dump() | {"start": max(start,e.start)-start, "end": min(end,e.end)-start}
+            events = [e.model_dump() | {"start": max(start,e.start)-start, "end": min(end,e.end)-start,
+                                       "motion_offset": e.motion_offset + max(0,start-e.start)}
                       for e in self.editorial_events if min(end,e.end) > max(start,e.start)]
             patch.update(source_ranges=ranges, editorial_events=events, captions_override=words, plate_offset_sec=self.plate_offset_sec+start,
                          plate_duration_sec=end-start)

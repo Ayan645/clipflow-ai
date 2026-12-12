@@ -64,10 +64,6 @@ def plan_podcast_camera_shots(
     out_duration: float,
 ) -> dict[str, Any]:
     """Generate a motivated, pause-snapped shot EDL and persistent banner metadata."""
-    cx_samples = framing.get("cx_samples") or [0.5]
-    left_samples = framing.get("left_samples") or [0.28]
-    right_samples = framing.get("right_samples") or [0.72]
-    dual_ratio = float(framing.get("dual_speaker_ratio", 0.0))
     dt = float(framing.get("dt", 0.333))
 
     def _src_t_from_out(t_out: float) -> float:
@@ -110,9 +106,7 @@ def plan_podcast_camera_shots(
     def append(end):
         reason = ("Insufficient unique voiced mouth evidence; retain both subjects" if state == "wide_twoshot"
                   else "Sustained lip activity during audible speech")
-        # Gentle 1.0 -> 1.045 push on long closeups (> 6.5s) keeps eye engagement alive without jitter
-        z_end = 1.045 if (state != "wide_twoshot" and (end - start) >= 6.5) else 1.0
-        shots.append(PodcastShot(start, end, state, cx, 1.0, z_end, 1.0, reason))
+        shots.append(PodcastShot(start, end, state, cx, 1.0, 1.0, 1.0, reason))
     for idx,(t,_,_) in enumerate(samples):
         new_state,new_cx = classify(idx)
         if state==new_state or t-start<2.8 or out_duration-t<1.4:

@@ -1,5 +1,5 @@
 """Portrait compositions using only pixels from the current camera."""
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 import cv2
 import numpy as np
 
@@ -12,8 +12,10 @@ def subject_panel(frame, face, width, height, banner_top, face_fraction, zoom: f
     ch = min(usable, w * height / width, max(1, fh * h / (face_fraction * zoom_eff)))
     cw = max(1, round(ch * width / height))
     ch = max(1, round(ch))
-    x = max(0, min(w - cw, round(cx * w - cw * 0.5)))
-    y = max(0, min(usable - ch, round(cy * h - ch * 0.36)))
+    # Preserve looking room when an existing camera places the subject to one side.
+    anchor_x = max(.44, min(.56, .5 + (cx-.5)*.22))
+    x = max(0, min(w - cw, round(cx * w - cw * anchor_x)))
+    y = max(0, min(usable - ch, round(cy * h - ch * 0.385)))
     return cv2.resize(frame[y : y + ch, x : x + cw], (width, height), interpolation=cv2.INTER_LINEAR)
 
 
@@ -21,10 +23,43 @@ def _live_faces_at(plan, t_out: float | None):
     samples = plan.get("speaker_samples") or []
     if t_out is None or not samples:
         return None
-    best = min(samples, key=lambda item: abs(float(item[0]) - float(t_out)))
-    if abs(float(best[0]) - float(t_out)) > 0.85:
-        return None
-    return sorted(best[2], key=lambda f: f[0])
+    if "camera_starts" in plan:
+        camera_index = bisect_right(plan["camera_starts"], t_out)-1
+        locked = plan["camera_faces"][max(0,camera_index)]
+        if locked is not None:
+            return locked
+    index = bisect_left(samples, t_out, key=lambda item: item[0])
+    cut_times = plan.get("source_cuts", ())
+    candidates = sorted(samples[max(0,index-2):index+2], key=lambda item: abs(item[0]-t_out))
+    for sampled_time, _, faces in candidates:
+        if abs(sampled_time-t_out) > .65:
+            break
+        lo, hi = sorted((sampled_time, t_out))
+        cut_index = bisect_left(cut_times, lo + 1e-6)
+        if cut_index < len(cut_times) and cut_times[cut_index] <= hi:
+            continue
+        if faces:
+            return faces
+    return []
+
+
+
+def lock_camera_composition(plan, cuts, duration):
+    """Reduce crop jitter using a median composition for each source-camera shot."""
+    starts = sorted({0., *(t for t in cuts if 0 < t < duration)})
+    compositions = []
+    samples = plan.get("speaker_samples", ())
+    for start,end in zip(starts, starts[1:]+[duration]):
+        observed = [row[2] for row in samples if start <= row[0] < end and row[2]]
+        if not observed:
+            compositions.append(None)
+            continue
+        counts = [len(faces) for faces in observed]
+        count = max(set(counts), key=lambda n: (counts.count(n),n))
+        matching = [faces for faces in observed if len(faces)==count]
+        compositions.append(np.median(matching, axis=0).tolist())
+    plan["camera_starts"] = starts
+    plan["camera_faces"] = compositions
 
 
 def compose_podcast(frame, plan, shot, width, height, *, t_out: float | None = None):
@@ -45,7 +80,7 @@ def compose_podcast(frame, plan, shot, width, height, *, t_out: float | None = N
     # Multi-cam awareness: never slice a 1-person shot 50/50 or fallback to closeup coords on an empty wide frame
     if live_faces is not None and len(live_faces) == 1 and live_faces[0][2] >= 0.14:
         canvas[:main_h] = subject_panel(frame, live_faces[0], width, main_h, top, 0.29, zoom=sh_zoom)
-    elif shot.shot_type == "wide_twoshot" and live_faces is not None and len(live_faces) >= 2 and (live_faces[-1][0] - live_faces[0][0]) >= 0.20:
+    elif shot.shot_type == "wide_twoshot" and live_faces is not None and len(live_faces) >= 2 and min(face[2] for face in live_faces) >= .12 and (live_faces[-1][0] - live_faces[0][0]) >= 0.20:
         split = main_h // 2
         canvas[:split] = subject_panel(frame, live_faces[0], width, split, top, 0.36)
         canvas[split:main_h] = subject_panel(frame, live_faces[-1], width, main_h - split, top, 0.36)
@@ -58,16 +93,15 @@ def compose_podcast(frame, plan, shot, width, height, *, t_out: float | None = N
         face = min(pool, key=lambda f: abs(f[0] - shot.cx))
         canvas[:main_h] = subject_panel(frame, face, width, main_h, top, 0.28, zoom=sh_zoom)
     else:
-        # Clean letterboxed wide framing over soft blurred room background (never zooms an empty coffee table)
-        picture = frame[: int(h * top)]
-        bg_scale = max(width / max(1, w), main_h / max(1, len(picture)))
-        bg_w, bg_h = max(width, round(w * bg_scale)), max(main_h, round(len(picture) * bg_scale))
-        bg = cv2.resize(picture, (bg_w, bg_h), interpolation=cv2.INTER_LINEAR)
-        bx0, by0 = max(0, (bg_w - width) // 2), max(0, (bg_h - main_h) // 2)
-        canvas[:main_h] = (cv2.GaussianBlur(bg[by0 : by0 + main_h, bx0 : bx0 + width], (0, 0), 18.0).astype(np.float32) * 0.32).astype(np.uint8)
+        # Place the original wide camera deliberately inside a matte, including any edge branding.
+        picture = frame[:int(h * top)]
         ph = min(main_h, max(1, round(len(picture) * width / w)))
-        y = (main_h - ph) // 2
-        canvas[y : y + ph] = cv2.resize(picture, (width, ph), interpolation=cv2.INTER_AREA)
+        y = max(0, round(main_h * .43 - ph / 2))
+        canvas[:main_h] = (22, 20, 19)
+        canvas[y:y+ph] = cv2.resize(picture, (width, ph), interpolation=cv2.INTER_AREA)
+        line_height = max(1, round(height / 960))
+        canvas[max(0,y-line_height):y] = (53, 64, 70)
+        canvas[y+ph:y+ph+line_height] = (53, 64, 70)
 
     if footer_h:
         canvas[main_h:] = cv2.resize(footer, (width, footer_h), interpolation=cv2.INTER_AREA)
@@ -140,28 +174,14 @@ def shade_behind_glyphs(canvas, overlay, y_offset):
     if not np.any(ink):
         return
     bright = float(np.percentile(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)[ink], 75)) / 255.0
-    # Smooth localized 2D elliptical shadow feather behind words (never a flat edge-to-edge bar across suit lapels)
-    if bright >= 0.48:
-        scrim_y0 = max(0, y - max(22, h // 3))
-        scrim_y1 = min(canvas.shape[0], y + h + max(22, h // 3))
-        scrim_x0 = max(0, x - max(68, w))
-        scrim_x1 = min(canvas.shape[1], x + w + max(68, w))
-        if scrim_y1 > scrim_y0 and scrim_x1 > scrim_x0:
-            yy = np.linspace(-1.0, 1.0, scrim_y1 - scrim_y0, dtype=np.float32)[:, None]
-            xx = np.linspace(-1.0, 1.0, scrim_x1 - scrim_x0, dtype=np.float32)[None, :]
-            ell = np.exp(-2.6 * (yy ** 2) - 2.1 * (xx ** 2))[..., None]
-            scrim_str = min(0.42, 0.16 + 0.34 * max(0.0, bright - 0.44))
-            band = canvas[scrim_y0:scrim_y1, scrim_x0:scrim_x1]
-            band[:] = np.clip(band.astype(np.float32) * (1.0 - scrim_str * ell), 0, 255).astype(np.uint8)
-
-    radius = max(4, h // 6)
+    radius = max(4, h // 4)
     x0, y0 = max(0, x - 2 * radius), max(0, y - 2 * radius)
     x1, y1 = min(canvas.shape[1], x + w + 2 * radius), min(canvas.shape[0], y + h + 2 * radius)
     field = np.zeros((y1 - y0, x1 - x0), np.uint8)
     field[y - y0 : y - y0 + h, x - x0 : x - x0 + w] = mask
     halo = cv2.GaussianBlur(cv2.dilate(field, np.ones((radius, radius), np.uint8)), (0, 0), radius * 0.65)
     region = canvas[y0:y1, x0:x1]
-    region[:] = region * (1.0 - (0.36 + 0.54 * bright) * halo[:, :, None].astype(np.float32) / 255.0)
+    region[:] = region * (1.0 - (0.20 + 0.66 * bright) * halo[:, :, None].astype(np.float32) / 255.0)
 
 
 def caption_lanes(path, plan, segments):
@@ -178,7 +198,7 @@ def caption_lanes(path, plan, segments):
                 and len(live_mid) >= 2
                 and (live_mid[-1][0] - live_mid[0][0]) >= 0.20
             )
-            candidates = (.46, .48, .50) if is_true_split else (.68, .71, .74)
+            candidates = (.46, .48, .50) if is_true_split else (.645, .675, .705, .735)
             costs = np.zeros(len(candidates))
             for fraction in (.25, .75):
                 t = shot.out_start + fraction * (shot.out_end - shot.out_start)

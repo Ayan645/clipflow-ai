@@ -26,7 +26,8 @@ from clipflow.core.graphics_qc import caption_position, sample_faces
 from clipflow.core.graphics_timeline import EditorialEvent, GraphicsTimeline
 from clipflow.core.effects import EffectsConfig, EffectsProcessor, build_default_effects_for_style
 from clipflow.core.hardware import build_ffmpeg_encoder_args, detect_hardware
-from clipflow.core.podcast_canvas import apply_behind_subject_title, caption_lanes, compose_podcast, shade_behind_glyphs
+from clipflow.core.motion_layers import editorial_headline, headline_event
+from clipflow.core.podcast_canvas import apply_behind_subject_title, caption_lanes, compose_podcast, lock_camera_composition, shade_behind_glyphs
 from clipflow.core.podcast_director import PodcastShot, plan_podcast_camera_shots
 from clipflow.core.sound_design import (
     SoundDesignConfig,
@@ -2443,6 +2444,9 @@ class EditorService:
                 crop_mode=crop_mode,
                 out_duration=out_duration,
             )
+            podcast_plan["source_cuts"] = sorted(set(cut_out_times + segment_cut_times))
+            if sub_style == "studio_podcast":
+                lock_camera_composition(podcast_plan, podcast_plan["source_cuts"], out_duration)
             podcast_shots = podcast_plan["shots"]
         gaming_facecam_box = framing.get("facecam_box")
 
@@ -2477,7 +2481,7 @@ class EditorService:
                 hook_duration_sec=hook_duration_sec if hook_text else 0.0,
             )
         if sub_style == "studio_podcast":
-            vox_events = [e for e in vox_events if e.kind == "folder_diagram"]
+            vox_events = [e for e in vox_events if e.kind in {"folder_diagram","stat_bar","timeline_node"}]
         vox_cache: dict[tuple[int, int], Overlay | None] = {}
         sub_strip_h = max(110, int(round(320 * scale_factor)))
         scaled_sz = _scale_safe_zone(safe_zone, scale_factor)
@@ -2575,10 +2579,16 @@ class EditorService:
         def _get_hook_overlay(t_out: float) -> Overlay | None:
             if not hook_text or hook_style == "none" or hook_duration_sec <= 0.1 or t_out > hook_duration_sec:
                 return None
-            step_key = int(round(t_out * 15.0))
+            step_key = round(t_out, 6) if sub_style == "studio_podcast" else int(round(t_out * 15.0))
             if step_key not in hook_cache:
                 if len(hook_cache) > 8:
                     hook_cache.clear()
+                if sub_style == "studio_podcast":
+                    rgba = editorial_headline(hook_text, t_out, hook_duration_sec, target_w, target_h,
+                                              scaled_sz.left_px, target_w-scaled_sz.right_px,
+                                              target_h-scaled_sz.bottom_px)
+                    hook_cache[step_key] = _prepare_cached_overlay(rgba) if rgba is not None else None
+                    return hook_cache[step_key]
                 rgba = render_hook_overlay(
                     target_w,
                     target_h,
@@ -2611,7 +2621,8 @@ class EditorService:
                     for wi, w in enumerate(ch["words"]):
                         if t_out >= w["start"] - 0.04:
                             w_idx = wi
-                    raw_prog = max(0.0, min(1.0, (t_out - ch["start"]) / 0.20))
+                    attack = min(.105, (ch["end"]-ch["start"])*.45) if sub_style == "studio_podcast" else .20
+                    raw_prog = max(0.0, min(1.0, (t_out - ch["start"]) / attack))
                     # Quantize onset animation into 6 cached steps + dark/bright luma bucket
                     prog_q = round(raw_prog * 5.0) / 5.0
                     luma_bucket = 1 if bg_luma > 138.0 else 0
@@ -2686,9 +2697,11 @@ class EditorService:
         if sub_style == "studio_podcast":
             events = [EditorialEvent(kind="camera", start=s.out_start, end=s.out_end,
                                      decision=s.shot_type, reason=s.reason) for s in podcast_shots]
+            if hook_text and hook_style != "none" and hook_duration_sec > .1:
+                events.append(headline_event(hook_text, min(hook_duration_sec,out_duration)))
             for graphic in vox_events:
                 events.append(EditorialEvent(kind="diagram", start=graphic.start_sec, end=graphic.end_sec,
-                                             decision=graphic.kind, reason="The speaker describes placing an entry inside a folder."))
+                                             decision=graphic.kind, reason="The graphic illustrates a relationship or quantity from the transcript."))
             events.append(EditorialEvent(kind="color", start=0, end=out_duration, decision=effects_cfg.color_grade_preset,
                                          reason="Color treatment resolved from editable template and campaign rules."))
             editorial_plan = GraphicsTimeline(
@@ -2704,7 +2717,7 @@ class EditorService:
                 layer = resources.enter_context(staged_file(self.settings.renders_dir, ".mov"))
                 timeline = GraphicsTimeline(
                     **self._graphics_type(vis),
-                    captions_override=[], hook_text=hook_text if hook_style != "none" else "",
+                    captions_override=[], hook_text=hook_text if hook_style != "none" and sub_style != "studio_podcast" else "",
                     hook_duration_sec=hook_duration_sec, subtitle_position_y_pct=(sub_y0+sub_strip_h/2)/target_h,
                 )
                 alpha_movie(layer, ffmpeg, timeline, chunks, target_w, target_h, out_fps, total_expected_out_frames)
@@ -2861,7 +2874,7 @@ class EditorService:
                         is_transition_burst=is_burst,
                     )
 
-                hook_ov = None if browser_layer else _get_hook_overlay(t_out)
+                hook_ov = None if browser_layer and sub_style != "studio_podcast" else _get_hook_overlay(t_out)
                 if hook_ov is not None:
                     _blend(canvas, hook_ov, 0)
 
@@ -3216,7 +3229,7 @@ class EditorService:
             y = (max(min_y, min(max_y, int(target_h*y)-sub_strip_h//2))+sub_strip_h/2)/target_h
             fps = min(24., max(15., float(src.fps or 30.)))
             spec = dict(**self._graphics_type(vis), width=target_w, height=target_h, fps=fps, frames=[int(t_off*fps)],
-                        hook_text=eff_hook_text if eff_hook_style != "none" else "", hook_duration_sec=eff_hook_dur,
+                        hook_text=eff_hook_text if eff_hook_style != "none" and vis["subtitle_style"] != "studio_podcast" else "", hook_duration_sec=eff_hook_dur,
                         subtitle_position_y_pct=y, groups=groups if not tpl or tpl.subtitle_enabled else [])
             try:
                 with TemporaryDirectory(prefix="clipflow-preview-") as scratch, TemporaryFile() as png:
@@ -3228,7 +3241,12 @@ class EditorService:
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                 logger.warning("Browser preview unavailable; using editorial captions: %s", exc)
 
-        if not browser_preview and eff_hook_text and eff_hook_style != "none" and eff_hook_dur > 0.0 and t_off < eff_hook_dur:
+        if eff_hook_style != "none" and vis["subtitle_style"] == "studio_podcast":
+            title = editorial_headline(eff_hook_text, t_off, eff_hook_dur, target_w, target_h, scaled_sz.left_px,
+                                      target_w-scaled_sz.right_px, target_h-scaled_sz.bottom_px)
+            if title is not None:
+                _blend(canvas, _prepare_cached_overlay(title))
+        elif not browser_preview and eff_hook_text and eff_hook_style != "none" and eff_hook_dur > 0.0 and t_off < eff_hook_dur:
             rgba_hook = render_hook_overlay(
                 target_w,
                 target_h,

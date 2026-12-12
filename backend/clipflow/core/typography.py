@@ -503,9 +503,9 @@ def render_editorial_subtitle_strip(
         else:  # flagship studio_podcast
             fam_u = font_family if font_family in FONT_FAMILIES else "Montserrat"
             italic_u, weight_u = False, max(700, font_weight)
-            col_u = (252, 251, 248, round(220 + 35 * p))
-            size = max(24, round(font_size * scale_factor * (0.985 + 0.015 * p)))
-            stroke_u = max(1, round(size * 0.032))
+            col_u = (251, 247, 238, round(238 + 17 * eased))
+            size = max(16, round(font_size * scale_factor))
+            stroke_u = max(1, round(size * 0.019))
             underline_u = False
 
         font = load_editorial_font(fam_u, size, weight=weight_u, italic=italic_u, devanagari=has_dev)
@@ -518,19 +518,26 @@ def render_editorial_subtitle_strip(
 
         cx_p = (safe_left + safe_right) / 2.0
         cy_p = strip_h * 0.5
+        anchor = "mm"
+        if style == "studio_podcast":
+            # Keep ascenders, punctuation and descenders on the same optical baseline.
+            anchor = "ms"
+            cap_height = -font.getbbox("H", anchor="ls")[1]
+            cy_p = round(cy_p + cap_height * .48 + (1-eased)*scale_factor*3)
+
         # Soft drop shadow pass for legibility over crisp white collars/shirts
         draw.text(
             (cx_p + max(1, round(2 * scale_factor)), cy_p + max(2, round(4 * scale_factor))),
             text,
             font=font,
-            anchor="mm",
+            anchor=anchor,
             fill=(6, 8, 12, 165),
         )
         draw.text(
             (cx_p, cy_p),
             text,
             font=font,
-            anchor="mm",
+            anchor=anchor,
             fill=col_u,
             stroke_width=stroke_u,
             stroke_fill=(10, 12, 16, 235),
