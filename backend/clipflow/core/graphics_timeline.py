@@ -15,6 +15,15 @@ class Word(BaseModel):
     end: float = Field(gt=0)
 
 
+class EditorialEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    kind: Literal["narrative", "camera", "diagram", "color", "sound", "transition"]
+    start: float = Field(ge=0)
+    end: float = Field(gt=0)
+    decision: str = Field(min_length=1)
+    reason: str = Field(min_length=1)
+
+
 class GraphicsTimeline(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     version: Literal[1] = 1
@@ -23,6 +32,7 @@ class GraphicsTimeline(BaseModel):
     # Offset/duration into the original clean plate for successive non-destructive trims.
     plate_offset_sec: float = Field(default=0, ge=0)
     plate_duration_sec: float | None = Field(default=None, gt=0)
+    editorial_events: list[EditorialEvent] = Field(default_factory=list)
     captions_override: list[Word] = Field(max_length=4000)
     subtitle_style: str = Field(default="modern_podcast", max_length=48)
     caption_mode: str = Field(default="auto", max_length=24)
@@ -52,6 +62,9 @@ class GraphicsTimeline(BaseModel):
         duration = sum(b-a for a,b in self.source_ranges)
         if self.source_ranges and self.plate_duration_sec and abs(duration-self.plate_duration_sec) > .005:
             raise ValueError("Source ranges disagree with the edited plate duration.")
+        for event in self.editorial_events:
+            if event.end <= event.start or (self.plate_duration_sec and event.end > self.plate_duration_sec + .001):
+                raise ValueError("Editorial events must lie within the output duration.")
         prev = 0.0
         for word in self.captions_override:
             if word.start < prev or word.end <= word.start:
@@ -81,7 +94,9 @@ class GraphicsTimeline(BaseModel):
                 cursor += b-a
             words = [dict(word=w.word, start=max(start,w.start)-start, end=min(end,w.end)-start)
                      for w in self.captions_override if min(end,w.end) > max(start,w.start)]
-            patch.update(source_ranges=ranges, captions_override=words, plate_offset_sec=self.plate_offset_sec+start,
+            events = [e.model_dump() | {"start": max(start,e.start)-start, "end": min(end,e.end)-start}
+                      for e in self.editorial_events if min(end,e.end) > max(start,e.start)]
+            patch.update(source_ranges=ranges, editorial_events=events, captions_override=words, plate_offset_sec=self.plate_offset_sec+start,
                          plate_duration_sec=end-start)
         else:
             raise ValueError("Use 'Set opening hook to …', 'Remove opening hook', 'Move captions to 70%', or 'Keep 1 to 4 seconds'.")

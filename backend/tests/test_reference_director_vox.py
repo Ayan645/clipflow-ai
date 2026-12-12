@@ -110,3 +110,185 @@ def test_reference_dna_banner_detection_and_api(tmp_path: Path):
     assert plan["crop_bottom_limit"] == 1.0
     assert plan["shots"][0].shot_type == "wide_twoshot"
     assert len(plan["shots"]) >= 1
+
+
+def test_fast_words_and_pause_have_exclusive_intervals():
+    words = [
+        {"word": "I", "start": .01, "end": .12},
+        {"word": "do", "start": .06, "end": .09},
+        {"word": "agree.", "start": .34, "end": .62},
+    ]
+    cues = group_semantic_phrases(words, style="studio_podcast")
+    assert [(c["start"], c["end"]) for c in cues] == [(.01, .06), (.06, .09), (.34, .62)]
+    assert all(c["end"] == c["words"][0]["end"] for c in cues)
+
+
+def test_explanatory_diagram_protects_brand_strip():
+    def transcript(text):
+        return [dict(word=w, start=i*.5, end=i*.5+.3) for i,w in enumerate(text.split())]
+
+    assert not plan_vox_callouts(transcript("the folder structure looks nice"), 8)
+    events = plan_vox_callouts(transcript("put the entry into a folder for sharing"), 8)
+    diagram, = events
+    assert diagram.kind == "folder_diagram" and diagram.sharing_sec == 3.5
+    img = render_vox_callout_overlay(540, 960, diagram, 4, protected_bottom=58)
+    assert img.getchannel("A").crop((0,902,540,960)).getbbox() is None
+
+
+def test_overlapping_or_silent_mouth_evidence_holds_both_guests(tmp_path):
+    faces = [(.25,.3,.2,.09), (.75,.3,.2,.08)]
+    keep = [KeepSegment(0,4,0,4)]
+    for voiced, pair, expected in ((True, faces, "wide_twoshot"), (False, faces, "wide_twoshot"),
+                                   (True, [faces[0], (.75,.3,.2,.01)], "left_closeup")):
+        samples = [(i/3, voiced, pair) for i in range(12)]
+        plan = plan_podcast_camera_shots(tmp_path/"fixture", keep, [], {"speaker_samples":samples}, out_duration=4)
+        assert [s.shot_type for s in plan["shots"]] == [expected]
+
+
+def test_sponsor_brief_preserves_requested_reads():
+    from types import SimpleNamespace
+    from clipflow.core.narrative import sponsor_requested
+    assert sponsor_requested(SimpleNamespace(editing_rules="Include the sponsor read."))
+    assert not sponsor_requested(SimpleNamespace(editing_rules="Do not include the sponsor read."))
+
+
+def test_non_destructive_trim_remaps_camera_and_graphics():
+    from clipflow.core.graphics_timeline import GraphicsTimeline
+    parent = GraphicsTimeline(source_ranges=[(80,90)], plate_duration_sec=10, captions_override=[],
+        editorial_events=[dict(kind="camera", start=1, end=8, decision="wide_twoshot", reason="Both guests speak")])
+    revision = parent.edit("Keep 3 to 6 seconds")
+    assert revision.source_ranges == [(83,86)]
+    assert [(e.start,e.end) for e in revision.editorial_events] == [(0,3)]
+    assert parent.editorial_events[0].start == 1
+
+
+def test_narrative_evidence_fallback_and_highlight_ranking():
+    from types import SimpleNamespace
+    from clipflow.core.narrative import NarrativeEvidence, PROMO
+
+    sents = [
+        SimpleNamespace(text="So yeah, hang on a minute while we check the mic."),
+        SimpleNamespace(text="Why do engineering teams waste time migrating folders manually?"),
+        SimpleNamespace(text="Keeper handles folder structures and team sharing cleanly."),
+        SimpleNamespace(text="Use our code for 20% off, sponsored by AdBrand today."),
+    ]
+    ev = NarrativeEvidence(sents, model=None)
+    strong_adj, _ = ev.assess(1, 2)
+    frag_adj, _ = ev.assess(0, 0)
+    assert strong_adj > frag_adj
+    assert PROMO.search(sents[3].text) is not None
+
+
+def test_studio_podcast_autopilot_end_to_end_and_preview_frame(tmp_path: Path):
+    src_mp4 = tmp_path / "podcast_autopilot_fixture.mp4"
+    _make_dual_podcast_fixture(src_mp4, duration_sec=8.0)
+
+    app = create_app(
+        settings=Settings(
+            data_dir=tmp_path / "data",
+            base_dir=Path(__file__).resolve().parents[2],
+            allow_paid_gemini=False,
+        ),
+        start_worker=False,
+        use_keyring=False,
+    )
+    client = TestClient(app, base_url="http://127.0.0.1")
+
+    tpls = client.get("/api/templates").json()
+    assert any(t["name"] == "Studio Podcast" and t["subtitle_style"] == "studio_podcast" for t in tpls)
+
+    camp = client.post(
+        "/api/campaigns",
+        json={
+            "title": "Podcast Creator Clips India",
+            "brand_name": "CreatorPod",
+            "platform": "youtube_shorts",
+            "content_category": "podcast",
+            "cpm_usd": 4.0,
+            "total_budget_usd": 2000.0,
+            "creator_allowed_countries": ["IN", "GLOBAL"],
+            "audience_allowed_countries": ["GLOBAL"],
+            "min_clip_duration_sec": 4,
+            "max_clip_duration_sec": 12,
+        },
+    ).json()
+
+    ing = client.post(
+        "/api/sources/ingest-local",
+        json={"file_path": str(src_mp4), "permission_verified": True, "auto_transcribe": False},
+    ).json()
+    src_id = ing["source"]["id"]
+
+    ctx = client.app.state.ctx
+    ctx.ingestion.ensure_audio_cached(src_id)
+    with ctx.db.session(immediate=True) as session:
+        from clipflow.db.models import SourceMedia
+
+        src = session.get(SourceMedia, src_id)
+        src.transcription_status = "completed"
+        src.language = "en"
+        session.add_all([
+            TranscriptSegment(
+                source_id=src_id,
+                segment_index=0,
+                start_sec=0.3,
+                end_sec=3.6,
+                text="Why does Keeper handle shared team folders cleanly?",
+                words_json=json.dumps([
+                    {"word": "Why", "start": 0.3, "end": 0.8},
+                    {"word": "does", "start": 0.8, "end": 1.2},
+                    {"word": "Keeper", "start": 1.2, "end": 1.8},
+                    {"word": "handle", "start": 1.8, "end": 2.4},
+                    {"word": "folders?", "start": 2.4, "end": 3.6},
+                ]),
+            ),
+            TranscriptSegment(
+                source_id=src_id,
+                segment_index=1,
+                start_sec=3.8,
+                end_sec=7.6,
+                text="Putting an entry into a folder simplifies permissions for teams.",
+                words_json=json.dumps([
+                    {"word": "Putting", "start": 3.8, "end": 4.4},
+                    {"word": "entry", "start": 4.4, "end": 5.0},
+                    {"word": "into", "start": 5.0, "end": 5.5},
+                    {"word": "a", "start": 5.5, "end": 5.8},
+                    {"word": "folder", "start": 5.8, "end": 6.6},
+                    {"word": "helps.", "start": 6.6, "end": 7.6},
+                ]),
+            ),
+        ])
+
+    prod = client.post(
+        "/api/autopilot/produce",
+        json={
+            "campaign_id": camp["id"],
+            "source_id": src_id,
+            "top_n": 1,
+            "preview_quality": "final",
+            "use_gemini": False,
+            "async_job": False,
+        },
+    )
+    assert prod.status_code == 200, prod.text
+    clip_id = prod.json()["clip_ids"][0]
+    detail = client.get(f"/api/clips/{clip_id}").json()
+    assert detail["crop_mode"] == "auto_podcast_director"
+    assert detail["style_overrides"]["subtitle_style"] == "studio_podcast"
+    assert Path(detail["output_video_path"]).exists()
+
+    prev = client.post(
+        f"/api/clips/{clip_id}/preview-frame",
+        json={"time_sec": 1.4, "subtitle_style": "studio_podcast"},
+    )
+    assert prev.status_code == 200
+    assert prev.content[:3] == b"\xff\xd8\xff"
+
+    app_resp = client.post(
+        f"/api/clips/{clip_id}/approve",
+        json={"approved_by": "qa", "review_notes": "Verified Studio Podcast autopilot"},
+    )
+    assert app_resp.status_code == 200, app_resp.text
+    exp = client.post(f"/api/clips/{clip_id}/export")
+    assert exp.status_code == 200, exp.text
+    assert Path(exp.json()["bundle_zip_path"]).exists()

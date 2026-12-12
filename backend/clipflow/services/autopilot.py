@@ -273,8 +273,14 @@ class AutopilotService:
                         "hook_text": decision.hook_text,
                         "hook_style": decision.hook_style,
                         "hook_duration_sec": decision.hook_duration_sec,
+                        "crop_mode": decision.framing_mode,
                         "style_overrides": {
                             "subtitle_style": decision.subtitle_style,
+                            "caption_mode": (
+                                "single_word"
+                                if decision.subtitle_style in {"studio_podcast", "modern_podcast", "streamer_reaction", "gaming", "kinetic_typography"}
+                                else "auto"
+                            ),
                             "punch_in_zoom": decision.punch_in_zoom,
                             "effects": decision.effects.to_dict(),
                             "sound_design": decision.sound.to_dict(),

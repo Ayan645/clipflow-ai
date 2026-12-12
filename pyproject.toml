@@ -28,7 +28,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-semantic = ["transformers>=4.48,<5", "torch>=2.2"]
+semantic = ["transformers>=4.48", "torch>=2.2"]
 apple = [
     "mlx-whisper>=0.4.0",
 ]

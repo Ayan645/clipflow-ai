@@ -116,6 +116,8 @@ export const api = {
   listTemplates: () => apiFetch<any[]>("/api/templates"),
   createTemplate: (body: any) =>
     apiFetch<any>("/api/templates", { method: "POST", body: JSON.stringify(body) }),
+  analyzeReferenceStyle: (body: { source_id?: number; file_path?: string; save_as_template_name?: string }) =>
+    apiFetch<any>("/api/templates/analyze-reference", { method: "POST", body: JSON.stringify(body) }),
   listClips: () => apiFetch<any[]>("/api/clips"),
   getClip: (clipId: number) => apiFetch<any>(`/api/clips/${clipId}`),
   createClip: (body: any) =>

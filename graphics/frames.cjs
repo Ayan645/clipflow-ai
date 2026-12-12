@@ -213,7 +213,7 @@ async function main() {
         if (s.subtitle_style === 'luxury_editorial' || s.subtitle_style === 'kinetic_typography') {
           wrap.classList.add('has-underline');
         }
-        if (s.caption_mode === 'single_word' || (s.caption_mode === 'auto' && ['modern_podcast', 'streamer_reaction', 'gaming', 'kinetic_typography'].includes(s.subtitle_style))) {
+        if (s.caption_mode === 'single_word' || (s.caption_mode === 'auto' && ['modern_podcast', 'studio_podcast', 'streamer_reaction', 'gaming', 'kinetic_typography'].includes(s.subtitle_style))) {
           wrap.classList.add('single-word-mode');
         }
         const captions = document.querySelector('#captions');
@@ -312,7 +312,7 @@ async function main() {
               span.classList.add('word');
               const isActive = time >= word.start && time < word.end;
               if (styleName === 'studio_podcast') {
-                const phase = Math.min(1, (time-word.start) / Math.max(.001, Math.min(.075, (word.end-word.start)/3)));
+                const phase = Math.min(1, Math.max(0, (time-word.start) / Math.max(.001, Math.min(.075, (word.end-word.start)/3))));
                 span.style.opacity = String(.84 + .16 * phase);
                 span.style.transform = `scale(${.985 + .015 * phase})`;
                 span.style.color = 'white';

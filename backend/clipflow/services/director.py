@@ -344,26 +344,49 @@ class EditingDirector:
             effects = build_default_effects_for_style("modern_podcast")
             notes.append("Interview split framing with clean podcast hierarchy")
         elif cat in {"podcast", "interview", "youtube_longform"}:
-            # Business/executive tone vs crisp conversational podcast
+            # Business/executive tone vs documentary restraint vs flagship Studio Podcast
             title_blob = (campaign.title if campaign else "").lower()
+            tpl_style = template.subtitle_style if template else None
             if any(w in title_blob for w in ("business", "founder", "finance", "saas", "b2b")):
                 style = "modern_podcast"
                 effects = EffectsConfig(color_grade_preset="clean_commercial")
                 punch = False
+                framing = template.framing_mode if (template and template.framing_mode) else "single_speaker"
+                hook_style = "animated_headline"
+                hook_dur = 2.5
                 notes.append("Business podcast aesthetic: clean sans typography, zero clutter")
             elif any(w in title_blob for w in ("doc", "journal", "case study", "history")):
                 style = "documentary"
                 effects = build_default_effects_for_style("documentary")
                 punch = False
+                framing = template.framing_mode if (template and template.framing_mode) else "single_speaker"
+                hook_style = "animated_headline"
+                hook_dur = 2.5
                 notes.append("Documentary restraint: subtle grain, balanced pacing")
+            elif tpl_style and tpl_style not in {"modern_podcast", "studio_podcast"}:
+                style = tpl_style
+                effects = (
+                    EffectsConfig.from_dict(json.loads(template.effects_json or "{}"))
+                    if getattr(template, "effects_json", None)
+                    else build_default_effects_for_style(style)
+                )
+                punch = bool(template.punch_in_zoom) if template else False
+                framing = template.framing_mode if (template and template.framing_mode) else "auto_podcast_director"
+                hook_style = getattr(template, "hook_style_default", "animated_headline")
+                hook_dur = float(getattr(template, "hook_duration_default_sec", 2.5))
+                notes.append(f"Respecting selected podcast template ({template.name})")
             else:
-                style = "modern_podcast"
-                effects = build_default_effects_for_style("modern_podcast")
-                punch = wps >= 2.7
-                notes.append("Modern Podcast direction: high readability + natural emphasis")
-            framing = template.framing_mode if (template and template.framing_mode) else "single_speaker"
-            hook_style = "animated_headline"
-            hook_dur = 2.5
+                style = "studio_podcast"
+                effects = EffectsConfig()
+                punch = False
+                framing = (
+                    template.framing_mode
+                    if (template and template.framing_mode and template.framing_mode not in {"auto_active_speaker", "single_speaker"})
+                    else "auto_podcast_director"
+                )
+                hook_style = "none"
+                hook_dur = 0.0
+                notes.append("Studio Podcast flagship direction: speaker-led portrait, single-word timing & grounded graphics")
         else:
             style = template.subtitle_style if (template and template.subtitle_style) else "modern_podcast"
             framing = template.framing_mode if (template and template.framing_mode) else "single_speaker"

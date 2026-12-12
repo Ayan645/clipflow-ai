@@ -23,7 +23,7 @@ from sqlalchemy import select
 from clipflow.config import Settings
 from clipflow.core.browser_graphics import alpha_movie, browser_frames, render_environment
 from clipflow.core.graphics_qc import caption_position, sample_faces
-from clipflow.core.graphics_timeline import GraphicsTimeline
+from clipflow.core.graphics_timeline import EditorialEvent, GraphicsTimeline
 from clipflow.core.effects import EffectsConfig, EffectsProcessor, build_default_effects_for_style
 from clipflow.core.hardware import build_ffmpeg_encoder_args, detect_hardware
 from clipflow.core.podcast_canvas import caption_lanes, compose_podcast, shade_behind_glyphs
@@ -1685,6 +1685,7 @@ class EditorService:
         hook_text: str | None = None,
         hook_style: str | None = None,
         hook_duration_sec: float | None = None,
+        crop_mode: str | None = None,
         style_overrides: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         with (nullcontext(transaction) if transaction is not None else self.db.session()) as session:
@@ -1742,6 +1743,11 @@ class EditorService:
             if not eff_hook_text and moment is not None and eff_hook_style != "none":
                 eff_hook_text = " ".join((moment.hook_line or "").strip().split()[:6])
 
+            eff_crop_mode = (
+                crop_mode
+                or (style_overrides.get("crop_mode") if isinstance(style_overrides, dict) else None)
+                or (tpl.framing_mode if tpl else "auto_active_speaker")
+            )
             clip = Clip(
                 source_id=source_id,
                 campaign_id=eff_campaign_id,
@@ -1752,7 +1758,7 @@ class EditorService:
                 hashtags_json=json.dumps(hashtags),
                 trim_start_sec=round(start_sec, 3),
                 trim_end_sec=round(end_sec, 3),
-                crop_mode=tpl.framing_mode if tpl else "auto_active_speaker",
+                crop_mode=eff_crop_mode,
                 remove_silence=tpl.remove_silence if tpl else True,
                 platform_target=eff_platform_target,
                 render_quality=eff_quality,
@@ -2618,6 +2624,21 @@ class EditorService:
             "-i", "pipe:0",
         ]
         total_expected_out_frames = max(1, int(round(out_duration * out_fps)))
+        editorial_plan = None
+        if sub_style == "studio_podcast":
+            events = [EditorialEvent(kind="camera", start=s.out_start, end=s.out_end,
+                                     decision=s.shot_type, reason=s.reason) for s in podcast_shots]
+            for graphic in vox_events:
+                events.append(EditorialEvent(kind="diagram", start=graphic.start_sec, end=graphic.end_sec,
+                                             decision=graphic.kind, reason="The speaker describes placing an entry inside a folder."))
+            events.append(EditorialEvent(kind="color", start=0, end=out_duration, decision=effects_cfg.color_grade_preset,
+                                         reason="Color treatment resolved from editable template and campaign rules."))
+            editorial_plan = GraphicsTimeline(
+                **self._graphics_type(vis), source_ranges=[(s.src_start,s.src_end) for s in keep_segments],
+                plate_duration_sec=out_duration, editorial_events=events,
+                captions_override=[{k:w[k] for k in ("word","start","end")} for c in chunks for w in c["words"]],
+                hook_text=hook_text if hook_style != "none" else "", hook_duration_sec=hook_duration_sec,
+                subtitle_position_y_pct=(sub_y0+sub_strip_h/2)/target_h)
         browser_layer = None
         graphics_warning = None
         if vis["graphics_renderer"] == "browser" and (chunks or (hook_text and hook_style != "none")):
@@ -2909,6 +2930,7 @@ class EditorService:
             "frames_rendered": out_frame_idx,
             "graphics_renderer": "browser" if browser_layer else "editorial",
             "graphics_warning": graphics_warning,
+            "editorial_plan": editorial_plan.model_dump() if editorial_plan else None,
             "podcast_shots": [
                 {
                     "start": s.out_start,
@@ -3063,10 +3085,39 @@ class EditorService:
             raise ValueError("Could not decode this preview frame. Check the source file.")
 
         dec_h, dec_w = frame.shape[:2]
+        preview_podcast_plan = None
         if crop_mode == "gaming_facecam_top":
             canvas = _compose_gaming_split_frame(frame, None, 0.5 + crop_x_bias * 0.25, target_w, target_h)
         elif crop_mode == "split_screen":
             canvas = _compose_dual_split_frame(frame, 0.28, 0.72, target_w, target_h)
+        elif crop_mode == "auto_podcast_director" and dec_w >= dec_h:
+            from clipflow.core.reference_dna import detect_persistent_lower_banner
+
+            banner_info = detect_persistent_lower_banner(
+                video_path,
+                [max(0.0, source_time - 1.2), source_time],
+            )
+            haar_xml = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+            haar = cv2.CascadeClassifier(str(haar_xml)) if haar_xml.exists() else None
+            detected_centers: list[tuple[float, float, float]] = []
+            if haar is not None and not haar.empty():
+                gray_f = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                boxes = haar.detectMultiScale(gray_f, 1.12, 4, minSize=(max(24, dec_w // 28), max(24, dec_w // 28)))
+                for bx, by, bw, bh in boxes:
+                    fcx = (bx + bw * 0.5) / max(1, dec_w)
+                    fcy = (by + bh * 0.45) / max(1, dec_h)
+                    fh = bh / max(1, dec_h)
+                    if all(abs(fcx - old[0]) > 0.14 for old in detected_centers):
+                        detected_centers.append((fcx, fcy, fh))
+                detected_centers.sort(key=lambda item: item[0])
+            shot_type = "wide_twoshot" if len(detected_centers) >= 2 else ("single_closeup" if detected_centers else "wide_twoshot")
+            preview_shot = PodcastShot(0.0, max(1.0, dur), shot_type, 0.5, 1.0, 1.0, 1.0, "Preview frame")
+            preview_podcast_plan = {
+                "banner": banner_info,
+                "face_centers": detected_centers[:2],
+                "shots": [preview_shot],
+            }
+            canvas = compose_podcast(frame, preview_podcast_plan, preview_shot, target_w, target_h)
         else:
             crop_h = dec_h
             crop_w = min(dec_w, max(2, int(round((crop_h * target_w / target_h) / 2.0)) * 2))
@@ -3087,7 +3138,7 @@ class EditorService:
             if preview_text and preview_text.strip():
                 words = [{"word": word, "start": t_off+i*.35, "end": t_off+(i+1)*.35}
                          for i, word in enumerate(preview_text.split())]
-            groups = _group_word_chunks(words, max_words=vis["max_words_per_line"], style=vis["subtitle_style"])
+            groups = _group_word_chunks(words, max_words=vis["max_words_per_line"], style=vis["subtitle_style"], caption_mode=vis["caption_mode"])
             sub_strip_h = max(110, round(320*scale_factor))
             min_y = scaled_sz.top_px + round(120*scale_factor)
             max_y = max(min_y, target_h-scaled_sz.bottom_px-sub_strip_h)
@@ -3199,6 +3250,8 @@ class EditorService:
                 bg_luminance=bg_luma,
                 auto_contrast=vis["caption_auto_contrast"],
             )
+            if vis["subtitle_style"] == "studio_podcast":
+                shade_behind_glyphs(canvas, sub_ov, sub_y0)
             _blend(canvas, sub_ov, sub_y0)
 
         ok_enc, buf = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 88])

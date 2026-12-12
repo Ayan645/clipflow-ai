@@ -866,11 +866,15 @@ export function EditorReviewPage({
                 recommendedStyle={
                   campaigns.find((c) => c.id === detail.campaign_id)?.content_category === "gaming"
                     ? "gaming"
-                    : "modern_podcast"
+                    : "studio_podcast"
                 }
                 onChange={(next) => {
                   setStyleDraft(next);
                   setTemplateId(next.templateId);
+                  const pickedTpl = templates.find((t) => String(t.id) === next.templateId);
+                  if (pickedTpl?.framing_mode === "auto_podcast_director" || next.subtitleStyle === "studio_podcast") {
+                    setCropMode("auto_podcast_director");
+                  }
                 }}
                 onPreviewReady={(url) => setLiveFrame({ clipId: detail.id, url })}
                 onPresetSaved={onRefresh}

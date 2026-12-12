@@ -70,6 +70,23 @@ interface PresetCardSpec {
 
 const PRESET_CARDS: PresetCardSpec[] = [
   {
+    key: "studio_podcast",
+    label: "Studio Podcast",
+    templateName: "Studio Podcast",
+    bg: "#12151c",
+    textColor: "#fcfbf8",
+    renderSample: () => (
+      <div style={{ fontFamily: "'Montserrat', sans-serif", fontWeight: 800 }}>
+        <div style={{ fontSize: 16, letterSpacing: "0.01em", textShadow: "0 2px 10px rgba(0,0,0,0.85)" }}>
+          EVERYTHING.
+        </div>
+        <div style={{ fontSize: 9, fontWeight: 600, opacity: 0.7, marginTop: 3 }}>
+          Speaker Portrait • Single Word
+        </div>
+      </div>
+    ),
+  },
+  {
     key: "modern_podcast",
     label: "Modern Podcast",
     templateName: "Modern Podcast",
@@ -307,14 +324,17 @@ export function StyleStudioPanel({
   const [previewing, setPreviewing] = useState(false);
   const [presetName, setPresetName] = useState("");
   const [savingPreset, setSavingPreset] = useState(false);
+  const [refPathInput, setRefPathInput] = useState("");
+  const [refAnalyzeBusy, setRefAnalyzeBusy] = useState(false);
+  const [refAnalyzeResult, setRefAnalyzeResult] = useState<any>(null);
   const [studioMsg, setStudioMsg] = useState<string | null>(null);
   const [galleryPresetKey, setGalleryPresetKey] = useState<string | null>(null);
   const [favStyles, setFavStyles] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem("clipflow_fav_styles");
-      return raw ? JSON.parse(raw) : ["modern_podcast", "cinematic_editorial"];
+      return raw ? JSON.parse(raw) : ["studio_podcast", "modern_podcast", "cinematic_editorial"];
     } catch {
-      return ["modern_podcast", "cinematic_editorial"];
+      return ["studio_podcast", "modern_podcast", "cinematic_editorial"];
     }
   });
 
@@ -448,10 +468,44 @@ export function StyleStudioPanel({
       setPresetName("");
       setStudioMsg(`Saved custom preset "${created.name}".`);
       await onPresetSaved();
-    } catch (err: any) {
+      } catch (err: any) {
       setStudioMsg(err.message);
     } finally {
       setSavingPreset(false);
+    }
+  }
+
+  async function handleAnalyzeReference() {
+    setStudioMsg(null);
+    setRefAnalyzeBusy(true);
+    try {
+      const res = await api.analyzeReferenceStyle(
+        refPathInput.trim()
+          ? { file_path: refPathInput.trim() }
+          : { source_id: clip.source_id }
+      );
+      setRefAnalyzeResult(res.analysis || null);
+      const rec = res.analysis?.recommended_clipflow_settings;
+      if (rec) {
+        onChange({
+          ...state,
+          subtitleStyle: rec.subtitle_style || state.subtitleStyle,
+          fontFamily: rec.font_family || state.fontFamily,
+          secondaryFontFamily: rec.secondary_font_family || state.secondaryFontFamily,
+          fontWeight: Number(rec.font_weight || state.fontWeight),
+          primaryColor: state.primaryColor,
+          positionYPct: Number(rec.subtitle_position_y_pct ?? state.positionYPct),
+          effects: { ...EMPTY_EFFECTS, ...(rec.effects || {}) },
+        });
+        setStudioMsg(
+          `Reference DNA extracted (${res.analysis?.style_dna?.caption_timing_mode || "unknown"} timing, ` +
+          `${res.analysis?.measured?.cuts_per_min ?? 0} cuts/min). Review & Render when ready.`
+        );
+      }
+    } catch (err: any) {
+      setStudioMsg(err.message);
+    } finally {
+      setRefAnalyzeBusy(false);
     }
   }
 
@@ -885,6 +939,46 @@ export function StyleStudioPanel({
                   <option value="editorial">Editorial Engine (Fast M1 Default)</option>
                   <option value="browser">Browser Motion Graphics (Chrome Playwright)</option>
                 </select>
+              </div>
+            )}
+          </div>
+
+          <div
+            style={{
+              marginTop: 12,
+              paddingTop: 10,
+              borderTop: "1px solid var(--border)",
+            }}
+          >
+            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
+              Reference Style DNA Analyzer (Local Video Inspection)
+            </div>
+            <div className="row-flex" style={{ gap: 8 }}>
+              <input
+                value={refPathInput}
+                onChange={(e) => setRefPathInput(e.target.value)}
+                placeholder="Optional local reference video path (leave blank to inspect current source)"
+                style={{
+                  flex: 1,
+                  background: "#0d131f",
+                  border: "1px solid var(--border)",
+                  color: "var(--text)",
+                  padding: "6px 9px",
+                  borderRadius: 6,
+                  fontSize: 12,
+                }}
+              />
+              <button type="button" className="btn btn-sm" onClick={handleAnalyzeReference} disabled={refAnalyzeBusy}>
+                {refAnalyzeBusy ? "Inspecting..." : "Analyze Reference"}
+              </button>
+            </div>
+            {refAnalyzeResult && (
+              <div style={{ marginTop: 8, fontSize: 11, color: "var(--muted)", lineHeight: 1.5 }}>
+                <strong>Measured:</strong> {refAnalyzeResult.measured?.width}x{refAnalyzeResult.measured?.height},{" "}
+                {refAnalyzeResult.measured?.cuts_per_min} cuts/min, median shot {refAnalyzeResult.measured?.median_shot_sec}s{" "}
+                • <strong>OCR Captions:</strong> {refAnalyzeResult.estimated?.caption_evidence} (
+                {refAnalyzeResult.style_dna?.caption_timing_mode}) •{" "}
+                <strong>Unrecoverable:</strong> font identity, animation curves, LUTs &amp; SFX.
               </div>
             )}
           </div>

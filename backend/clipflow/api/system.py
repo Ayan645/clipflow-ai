@@ -183,6 +183,7 @@ def get_editorial_font(filename: str, ctx: AppContainer = Depends(get_ctx)):
 _SAMPLE_PREVIEW_FILES = {
     "before_legacy_karaoke": "before_legacy_karaoke.mp4",
     "before": "before_legacy_karaoke.mp4",
+    "studio_podcast": "after_studio_podcast.mp4",
     "modern_podcast": "after_modern_podcast.mp4",
     "cinematic_editorial": "after_cinematic_editorial.mp4",
     "documentary": "after_documentary.mp4",
