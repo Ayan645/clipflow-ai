@@ -2394,9 +2394,9 @@ class EditorService:
                 last_label = "[dlg]"
 
             if loudnorm_enabled and out_duration >= 2.5:
-                audio_filters.append(f"{last_label}loudnorm=I=-14:TP=-1.5:LRA=11,alimiter=limit=0.84:attack=5:release=50[aout]")
+                audio_filters.append(f"{last_label}loudnorm=I=-14:TP=-1.5:LRA=11,alimiter=limit=0.84:attack=5:release=50:level=false:latency=true[aout]")
             else:
-                audio_filters.append(f"{last_label}alimiter=limit=0.89:attack=5:release=50[aout]")
+                audio_filters.append(f"{last_label}alimiter=limit=0.89:attack=5:release=50:level=false:latency=true[aout]")
 
             audio_cmd = [
                 ffmpeg, "-v", "error", "-y", "-ss", f"{trim_start:.4f}",

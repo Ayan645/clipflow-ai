@@ -50,9 +50,10 @@ def lock_camera_composition(plan, cuts, duration):
     compositions = []
     samples = plan.get("speaker_samples", ())
     for start,end in zip(starts, starts[1:]+[duration]):
-        observed = [row[2] for row in samples if start <= row[0] < end and row[2]]
-        if not observed:
-            compositions.append(None)
+        shot_samples = [row[2] for row in samples if start <= row[0] < end]
+        observed = [faces for faces in shot_samples if faces]
+        if not observed or len(observed) < .60 * len(shot_samples):
+            compositions.append([])
             continue
         counts = [len(faces) for faces in observed]
         count = max(set(counts), key=lambda n: (counts.count(n),n))

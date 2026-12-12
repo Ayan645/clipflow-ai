@@ -446,6 +446,9 @@ def test_source_cut_blocks_stale_subject_evidence():
     lock_camera_composition(plan,[1.0], 2.0)
     assert _live_faces_at(plan,.99)[0][0] == .31
     assert _live_faces_at(plan,1.01)[0][0] == .69
+    plan["speaker_samples"] = [(0.1, True, left), (.2, True, []), (.5, True, []), (.8, True, [])]
+    lock_camera_composition(plan, [], 1)
+    assert _live_faces_at(plan,.2) == []
 
 
 def test_offer_graph_shows_only_spoken_terms_and_waits_for_duration():

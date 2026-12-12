@@ -73,3 +73,7 @@ The production camera planner used scheduled reactions. It now samples whole-fra
   - Visual inspection confirmed frame-level parity between `hero-final.mp4` (`1080x1920`, `18.8 MB`), `phone-preview.mp4` (`360x640`, `3.5 MB`), and `hero-browser.mp4` (`540x960`, `8.0 MB`), plus preserved bottom `DELL`/`RAZER` brand strips and `Folder structure` explainer graphic. Side-by-side comparison and evaluation artifacts are stored locally under `data/director-evaluation/` (excluded from public Git).
   - **Known Limitations**: In `reference_observations.py`, Tesseract OCR detected dark-text craft-paper cards (`Version C`) inconsistently compared to clean white-on-dark single-word captions (`Version A`/`B`); multi-word/fast movement frames on patterned chest tees still show occasional upper print proximity even with glyph halation (`shade_behind_glyphs`).
 
+
+## Professional editing overhaul
+
+Forked the Ronaldo lab at `c02223f` into `codex/professional-editing-overhaul`. The worktree review uses a snapshot of the lab database and existing transcript and scene caches. Implemented per-camera portrait locking, a deliberate wide matte, bold single-word captions on an optical baseline, title reveal and opacity tracks, and a graphic for the amount and term of an offer. See [the visual review](PROFESSIONAL_EDITING_REVIEW.md) for timecoded comparisons and open items. Local video exports live in `data/pro-review`. The branch is for review before any production merge.
