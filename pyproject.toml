@@ -28,6 +28,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+semantic = ["transformers>=4.48,<5", "torch>=2.2"]
 apple = [
     "mlx-whisper>=0.4.0",
 ]
@@ -47,3 +48,5 @@ testpaths = ["backend/tests"]
 pythonpath = ["backend"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+
+# Install with pip install '.[semantic]' and set CLIPFLOW_LOCAL_SENTENCE_MODEL to a local model directory.

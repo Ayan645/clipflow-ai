@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     transcription_language: str = "auto"
 
     authenticated_feed_url: str = ""
+    local_sentence_model: str | None = None  # Optional local MiniLM directory, offline inference only
     allow_paid_gemini: bool = False
     gemini_model: str = "gemini-2.5-flash"
     daily_api_spend_limit_usd: float = 2.0

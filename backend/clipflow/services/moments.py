@@ -15,6 +15,7 @@ import numpy as np
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
+from clipflow.core.narrative import NarrativeEvidence, PROMO, sponsor_requested
 from clipflow.config import Settings
 from clipflow.core.secrets import SecretStore
 from clipflow.db.database import DatabaseManager
@@ -602,6 +603,8 @@ TIMESTAMPED TRANSCRIPT WINDOW:
 
         windows: list[dict[str, Any]] = []
         n = len(segments)
+        evidence = NarrativeEvidence(segments, self.settings.local_sentence_model)
+        include_sponsor = sponsor_requested(campaign)
 
         scene_cuts = sorted(scene_cuts)
         for i in range(n):
@@ -645,7 +648,7 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                 closing_text = collected[-1].text.strip().lower()
                 opening_hook_bonus = 6.0 if ("?" in opening_text or "!" in opening_text or any(c in opening_text for c in hook_cues)) else 0.0
                 payoff_bonus = 7.0 if any(p in closing_text for p in payoff_cues) else 0.0
-                promo_penalty = 14.0 if (promo_hits >= 1 and dur < 22.0) else 0.0
+                promo_penalty = 32.0 if not include_sponsor and (promo_hits or PROMO.search(full_text)) else 0.0
 
                 word_count = len(full_text.split())
                 wps = word_count / max(1.0, dur)
@@ -694,6 +697,9 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                     ),
                 )
 
+                narrative, rationale = evidence.assess(i,j)
+                standalone = 0.65*standalone + 18 + narrative
+                retention = 0.65*retention + 14 + 0.65*narrative
                 relevance = 72.0
                 if campaign_keywords:
                     tokens = set(re.findall(r"[a-z0-9]{4,}", lower_text))
@@ -713,7 +719,7 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                         "suggested_title": f"{category.replace('_', ' ').title()}: {opening_words[:55]}",
                         "suggested_description": desc[:320],
                         "why_it_works": (
-                            f"Local score estimate ({category}, wps={wps:.1f}, hook_cues={hook_hits}, "
+                            f"Editorial estimate ({rationale}, {category}, wps={wps:.1f}, hook_cues={hook_hits}, "
                             f"energy={energy_score:.0f}/100, crest={crest_ratio:.1f}x, bursts={burst_count}, "
                             f"cuts={cuts_inside}, clean_ending={last_char in '.!?।'})."
                         ),
