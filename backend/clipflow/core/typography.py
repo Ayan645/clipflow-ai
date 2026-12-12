@@ -266,7 +266,7 @@ def group_semantic_phrases(
     if not words:
         return []
 
-    single_word_styles = {"modern_podcast", "streamer_reaction", "gaming", "kinetic_typography"}
+    single_word_styles = {"modern_podcast", "studio_podcast", "streamer_reaction", "gaming", "kinetic_typography"}
     eff_mode = caption_mode.lower().strip() if caption_mode else "auto"
     if eff_mode == "single_word" or max_words == 1 or (eff_mode == "auto" and style in single_word_styles):
         cues: list[dict[str, Any]] = []
@@ -279,11 +279,9 @@ def group_semantic_phrases(
             s = item["start"]
             e = item["end"]
             if idx + 1 < len(valid):
-                nxt_s = valid[idx + 1]["start"]
-                # Hold up to 90ms across tiny inter-syllable breath gaps without overlapping next word
-                if 0.0 < nxt_s - e <= 0.12:
-                    e = nxt_s - 0.005
-            cues.append({"start": s, "end": max(s + 0.06, e), "words": [{"word": item["word"], "start": s, "end": e}]})
+                e = min(e, valid[idx+1]["start"])
+            if e>s:
+                cues.append({"start": s, "end": e, "single": True, "words": [dict(item,end=e)]})
         return cues
 
     long_editorial_styles = {
@@ -438,6 +436,19 @@ def render_editorial_subtitle_strip(
     draw = ImageDraw.Draw(img)
     if not chunk_words:
         return img, 0
+
+    if style == "studio_podcast" and len(chunk_words)==1:
+        text = str(chunk_words[0]["word"]).strip()
+        p = min(1., max(0., anim_progress)*2.8)
+        size = max(16, round(font_size*scale_factor*(.985+.015*p)))
+        font = load_editorial_font(font_family, size, weight=font_weight, devanagari=contains_devanagari(text))
+        width_px = max(1., font.getlength(text))
+        if width_px > safe_right-safe_left:
+            font = load_editorial_font(font_family, max(12,int(size*(safe_right-safe_left)/width_px)),
+                                       weight=font_weight, devanagari=contains_devanagari(text))
+        draw.text(((safe_left+safe_right)/2, strip_h*.5),text,font=font,anchor="mm",
+                  fill=(252,251,248,round(220+35*p)),stroke_width=max(1,round(size*.032)),stroke_fill=(12,14,18,230))
+        return img,0
 
     full_text = " ".join(str(w.get("word", "")) for w in chunk_words)
     has_dev = contains_devanagari(full_text)

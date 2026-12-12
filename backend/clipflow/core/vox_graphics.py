@@ -32,6 +32,7 @@ class VoxCalloutEvent:
     sublabel: str
     start_sec: float
     end_sec: float
+    sharing_sec: float | None = None
 
 
 _STOPWORDS = {
@@ -79,43 +80,20 @@ def plan_vox_callouts(
                     )
                 )
 
-    # Priority 2: Key subject proper nouns / concrete 2-word concepts / dramatic exclamations
-    for idx, w in enumerate(words_remapped):
-        if len(events) >= max_callouts:
-            break
-        t = float(w.get("start", 0.0))
-        if t < min_start or t > out_duration - 2.6:
+    # Illustrate containment only when the speaker links an entry to a folder.
+    terms = [str(w["word"]).strip(" ,.!?:;").casefold() for w in words_remapped]
+    for idx, term in enumerate(terms):
+        if term not in {"folder","folders"}:
             continue
-        if any(abs(t - ev.start_sec) < min_gap for ev in events):
+        t = float(words_remapped[idx]["start"])
+        preceding = [terms[k] for k in range(max(0,idx-22),idx) if t-words_remapped[k]["start"]<8]
+        if not {"entry","into"}.issubset(preceding):
             continue
-        raw = str(w.get("word", "")).strip()
-        clean = re.sub(r"[^A-Za-z0-9'-]", "", raw)
-        is_mid_proper = idx > 0 and len(clean) >= 4 and clean[0].isupper() and not str(words_remapped[idx - 1].get("word", "")).endswith((".", "!", "?"))
-        is_key_concept = clean.lower() in {"folder", "structure", "sharing", "clunky", "ridiculous", "obviously", "cheap", "manage", "workflow"}
-        if is_mid_proper or is_key_concept:
-            if clean.lower() in _STOPWORDS:
-                continue
-            # Pair concrete 2-word noun phrases when adjacent
-            nxt = str(words_remapped[idx + 1].get("word", "")).strip() if idx + 1 < len(words_remapped) else ""
-            nxt_clean = re.sub(r"[^A-Za-z0-9'-]", "", nxt)
-            if clean.lower() == "folder" and nxt_clean.lower() == "structure":
-                head = "FOLDER STRUCTURE"
-                sub = "VERBATIM TOPIC"
-            elif clean.lower() == "relatively" or clean.lower() == "cheap":
-                head = "RELATIVELY CHEAP?"
-                sub = "VERBATIM QUOTE"
-            else:
-                head = clean.upper()
-                sub = "KEY SUBJECT" if is_mid_proper else "KEY POINT"
-            events.append(
-                VoxCalloutEvent(
-                    kind="entity_cutout",
-                    headline=head,
-                    sublabel=sub,
-                    start_sec=round(t, 2),
-                    end_sec=round(min(out_duration - 0.3, t + 2.8), 2),
-                )
-            )
+        sharing = next((words_remapped[k]["start"] for k in range(idx+1,len(terms))
+                        if terms[k]=="sharing" and words_remapped[k]["start"]-t < 8),None)
+        end = min(out_duration,t+7,sharing+2.2 if sharing else t+4)
+        events.insert(0,VoxCalloutEvent("folder_diagram","Folder","Entry",t,end,sharing))
+        break
 
     return sorted(events[:max_callouts], key=lambda ev: ev.start_sec)
 
@@ -127,6 +105,7 @@ def render_vox_callout_overlay(
     t_out: float,
     *,
     safe_top: int = 130,
+    protected_bottom: int = 0,
     scale_factor: float = 1.0,
 ) -> Image.Image | None:
     """Render an authentic paper-cutout editorial card with controlled 18fps stop-motion snap."""
@@ -145,6 +124,37 @@ def render_vox_callout_overlay(
 
     canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(canvas)
+
+    if event.kind == "folder_diagram":
+        # A full graphic insert above the caption band. Keep the source attribution strip visible.
+        # Draw at a design width of 540 for resolution-independent coordinates.
+        factor = width/540
+        def pt(x,y):
+            return (round(x*factor),round(y*factor))
+        def font(px,weight=600):
+            return load_editorial_font("Inter",round(px*factor),weight=weight)
+        ink=(246,243,232,255)
+        accent=(249,172,109,255)
+        bottom=height-protected_bottom-1
+        draw.rectangle((0,0,width,bottom),fill=(22,30,41,255))
+        draw.text(pt(42,145),"Folder structure",font=font(44,760),fill=ink)
+        # Draw the folder tab and body, then reveal the link to its contained record.
+        draw.line([pt(54,293),pt(54,266),pt(101,266),pt(113,279),pt(179,279),pt(179,302)],
+                  fill=accent,width=max(2,round(3*factor)))
+        draw.rounded_rectangle((*pt(54,293),*pt(181,372)),radius=round(8*factor),
+                               outline=accent,width=max(2,round(3*factor)))
+        draw.text(pt(206,308),event.headline,font=font(34,700),fill=ink)
+        reveal=min(1.,max(0.,(rel-.25)/.65))
+        draw.line([pt(116,373),pt(116,373+78*reveal)],fill=accent,width=max(2,round(3*factor)))
+        if reveal>.75:
+            draw.line([pt(116,451),pt(181,451)],fill=accent,width=max(2,round(3*factor)))
+            draw.rounded_rectangle((*pt(184,422),*pt(229,480)),radius=round(4*factor),
+                                   outline=ink,width=max(2,round(3*factor)))
+            draw.text(pt(249,426),event.sublabel,font=font(34,700),fill=ink)
+        if event.sharing_sec is not None and t_out>=event.sharing_sec:
+            draw.text(pt(54,493),"Sharing is handled by folders",font=font(24),fill=accent)
+        canvas.putalpha(canvas.getchannel("A").point(lambda a:round(a*ease)))
+        return canvas
 
     sub_font = load_editorial_font("DM Sans", max(12, int(round(20 * scale_factor))), weight=700)
     head_font = load_editorial_font(

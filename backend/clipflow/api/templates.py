@@ -53,6 +53,7 @@ def analyze_reference_style(req: ReferenceAnalyzeRequest, ctx: AppContainer = De
                 "font_weight": patch["font_weight"],
                 "subtitle_font_size": patch["subtitle_font_size"],
                 "subtitle_position_y_pct": patch["subtitle_position_y_pct"],
+                "subtitle_enabled": patch["subtitle_enabled"],
                 "max_words_per_line": 1 if patch["caption_mode"] == "single_word" else 4,
                 "effects": patch["effects"],
             }

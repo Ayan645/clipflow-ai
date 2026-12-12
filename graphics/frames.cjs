@@ -311,6 +311,15 @@ async function main() {
               span.textContent = word.word;
               span.classList.add('word');
               const isActive = time >= word.start && time < word.end;
+              if (styleName === 'studio_podcast') {
+                const phase = Math.min(1, (time-word.start) / Math.max(.001, Math.min(.075, (word.end-word.start)/3)));
+                span.style.opacity = String(.84 + .16 * phase);
+                span.style.transform = `scale(${.985 + .015 * phase})`;
+                span.style.color = 'white';
+                span.style.fontWeight = '800';
+                captions.append(span);
+                return;
+              }
               if (useMixedSerif) {
                 if (nWords >= 3 && idx === 0) {
                   span.classList.add('lead');
@@ -378,7 +387,7 @@ async function main() {
           time,
           hook: spec.hook_text,
           hookEnd: spec.hook_duration_sec,
-          y: spec.subtitle_position_y_pct,
+          y: group?.anchor_y ?? spec.subtitle_position_y_pct,
           styleName: subtitleStyle,
           emphIdx,
           useMixedSerif: mixedSerifStyles.has(subtitleStyle),

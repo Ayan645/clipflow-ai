@@ -56,3 +56,8 @@ Branches preserved safely on origin & locally:
 ## Intelligent director development
 
 Base 646a58f. Initial LMG review confirmed that the comparison removes the rotating sponsor strip. The director schedules an opposite-speaker reaction at 42% of long holds, even without a listener reaction. Reference analysis assigns single-word captions from cut frequency and assumes audio effects from a preset. The editorial caption cursor can retain the preceding word for 120 ms beyond its end. Current priorities are source-grounded selection, reference evidence and preserving the source frame when attribution or speaker identity is uncertain.
+
+### Studio Podcast and reference inspection
+
+The production camera planner used scheduled reactions. It now samples whole-frame and, for wide studio cameras, half-frame landmarks. Voiced mouth motion supports closeups and uncertain windows retain both guests. The flagship preserves the detected sponsor strip and samples the composed picture to choose caption lanes. An entry-to-folder diagram replaces the earlier decorative echo. The first phone-size review caught captions over shirt lettering and led to a second render. The local Samsung product reference has product titles and several camera changes. Its cut frequency provides no evidence for single-word speech captions.
+

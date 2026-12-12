@@ -94,7 +94,7 @@ def test_reference_dna_banner_detection_and_api(tmp_path: Path):
     assert resp.status_code == 200, resp.text
     payload = resp.json()
     assert payload["saved_template"]["name"] == "Ref DNA Test Preset"
-    assert payload["analysis"]["style_dna"]["caption_timing_mode"] in {"single_word", "phrase"}
+    assert payload["analysis"]["style_dna"]["caption_timing_mode"] == "unknown"
 
     # Verify smart podcast camera planner skips banner and yields structured shots
     keeps = [KeepSegment(src_start=0.0, src_end=4.0, out_start=0.0, out_end=4.0)]
@@ -107,5 +107,6 @@ def test_reference_dna_banner_detection_and_api(tmp_path: Path):
     framing = {"cx_samples": [0.25]*12, "left_samples": [0.25]*12, "right_samples": [0.75]*12, "dual_speaker_ratio": 0.9, "dt": 0.33}
     plan = plan_podcast_camera_shots(ref_mp4, keeps, words, framing, crop_mode="auto_podcast_director", out_duration=4.0)
     assert plan["banner"]["detected"] is True
-    assert plan["crop_bottom_limit"] < 0.90
+    assert plan["crop_bottom_limit"] == 1.0
+    assert plan["shots"][0].shot_type == "wide_twoshot"
     assert len(plan["shots"]) >= 1

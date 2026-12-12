@@ -18,9 +18,10 @@ from typing import Any
 import cv2
 import numpy as np
 
-from clipflow.core.effects import EffectsConfig, build_default_effects_for_style
+from clipflow.core.reference_observations import inspect_bursts
+from clipflow.core.effects import EffectsConfig
 from clipflow.core.hardware import detect_hardware
-from clipflow.core.sound_design import SoundDesignConfig, build_default_sound_for_style
+from clipflow.core.sound_design import SoundDesignConfig
 
 
 def detect_persistent_lower_banner(video_path: Path, sample_times: list[float]) -> dict[str, Any]:
@@ -128,6 +129,8 @@ def analyze_reference_video(
         "-",
     ]
     cut_proc = subprocess.run(cut_cmd, capture_output=True, text=True, timeout=60)
+    if cut_proc.returncode:
+        raise ValueError("Could not decode reference for shot analysis.")
     raw_cuts = [round(float(m), 3) for m in re.findall(r"pts_time:([0-9.]+)", cut_proc.stderr)]
     cuts = [c for c in raw_cuts if 0.15 < c < window_dur - 0.15]
     boundaries = [0.0, *cuts, round(window_dur, 3)]
@@ -154,7 +157,7 @@ def analyze_reference_video(
             small = cv2.resize(img, (270, max(160, int(270 * img.shape[0] / max(1, img.shape[1])))))
             hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
             v_ch = hsv[:, :, 2].astype(np.float32)
-            lumas.append(float(np.mean(v_ch)))
+            lumas.append(float(np.mean(cv2.cvtColor(small,cv2.COLOR_BGR2GRAY))))
             contrasts.append(float(np.percentile(v_ch, 90) - np.percentile(v_ch, 10)))
             sats.append(float(np.mean(hsv[:, :, 1])))
             warmths.append(float(np.mean(small[:, :, 2].astype(np.float32) - small[:, :, 0].astype(np.float32))))
@@ -169,6 +172,8 @@ def analyze_reference_video(
         cap.release()
 
     banner_info = detect_persistent_lower_banner(resolved, sample_ts[:5])
+    if not lumas:
+        raise ValueError("No reference frames could be sampled.")
     mean_luma = round(float(np.mean(lumas)), 1) if lumas else 120.0
     mean_sat = round(float(np.mean(sats)), 1) if sats else 100.0
     mean_warmth = round(float(np.mean(warmths)), 1) if warmths else 0.0
@@ -207,33 +212,23 @@ def analyze_reference_video(
 
     if is_fast_hook_editorial and not is_talking_head:
         rec_style = "cinematic_editorial" if is_warm_cinematic else "kinetic_typography"
-        caption_mode = "single_word"
         pacing_label = "fast_opening_then_explanatory_hold" if median_shot < max(shot_durations or [0]) * 0.45 else "fast_rhythmic"
     elif is_talking_head and cuts_per_min < 6.0:
         rec_style = "modern_podcast"
-        caption_mode = "single_word"
         pacing_label = "conversational_podcast"
     elif is_warm_cinematic:
         rec_style = "vintage_film" if mean_sat < 95.0 else "cinematic_editorial"
-        caption_mode = "phrase"
         pacing_label = "deliberate_cinematic"
     else:
         rec_style = "modern_podcast"
-        caption_mode = "single_word"
         pacing_label = "balanced_editorial"
 
+    observations = inspect_bursts(resolved, window_dur)
+    count = observations["approximate_words"]
+    caption_mode = ("single_word" if count<=1.5 else "phrase") if count is not None else "unknown"
     color_preset = "kodak_warm" if mean_warmth >= 18.0 else ("moody_doc" if mean_luma < 85.0 else "clean_commercial")
-    eff_cfg = build_default_effects_for_style(rec_style)
-    eff_cfg.color_grade_preset = color_preset
-    if is_warm_cinematic:
-        eff_cfg.film_grain_style = "35mm"
-        eff_cfg.film_grain_intensity = max(0.14, eff_cfg.film_grain_intensity)
-        eff_cfg.vignette_intensity = max(0.18, eff_cfg.vignette_intensity)
-
-    snd_cfg = build_default_sound_for_style(rec_style)
-    if cuts_per_min >= 8.0:
-        snd_cfg.sound_design_enabled = True
-        snd_cfg.sfx_intensity = 0.38
+    eff_cfg = EffectsConfig(color_grade_preset=color_preset)
+    snd_cfg = SoundDesignConfig()
 
     # Choose clear caption y-anchor avoiding face bottom and persistent banner top
     max_face_bot = max((b[1] for b in face_boxes_y), default=0.58)
@@ -243,13 +238,17 @@ def analyze_reference_video(
     elif max_face_bot > 0.62:
         safe_y = min(0.80, max_face_bot + 0.08)
 
+    if observations["caption_center_y"] is not None:
+        safe_y = observations["caption_center_y"]
     clipflow_patch = {
+        "subtitle_enabled": count is not None or not observations["ocr_frames"],
         "subtitle_style": rec_style,
         "caption_mode": caption_mode,
         "font_family": "Montserrat" if rec_style in {"modern_podcast", "kinetic_typography"} else "Inter",
         "secondary_font_family": "Cormorant Garamond" if is_warm_cinematic else "Playfair Display",
         "font_weight": 700 if caption_mode == "single_word" else 600,
-        "subtitle_font_size": 72 if caption_mode == "single_word" else 56,
+        "subtitle_font_size": (max(24, min(120, round(observations["caption_height"] * 1920 / .75)))
+                               if observations["caption_height"] else 56),
         "subtitle_position_y_pct": round(safe_y, 2),
         "crop_mode": "auto_podcast_director" if is_talking_head else "auto_layout",
         "effects": eff_cfg.to_dict(),
@@ -261,7 +260,7 @@ def analyze_reference_video(
         "measured": {
             "width": width,
             "height": height,
-            "aspect_ratio": "9:16" if height > width else "16:9",
+            "aspect_ratio": str(Fraction(width,height)).replace("/",":"),
             "fps": round(fps, 3),
             "analyzed_duration_sec": round(window_dur, 2),
             "full_duration_sec": round(dur, 2),
@@ -281,21 +280,22 @@ def analyze_reference_video(
             "audio_crest_db": audio_crest_db,
             "pause_ratio": pause_ratio,
         },
+        "estimated": observations,
         "style_dna": {
-            "caption_appearance": "bold single-word centered accent" if caption_mode == "single_word" else "clean editorial 2-line hierarchy",
+            "caption_appearance": observations["caption_evidence"],
             "caption_timing_mode": caption_mode,
             "typography_characteristics": f"{clipflow_patch['font_family']} + {clipflow_patch['secondary_font_family']} (inferred tone pairing)",
-            "animation_curves": "120ms cubic-out onset settle" if caption_mode == "single_word" else "200ms fade-rise cubic-out",
+            "animation_curves": "unknown",
             "shot_duration_distribution": pacing_label,
-            "zoom_behavior": "restrained motivated punch-ins (1.06x)" if is_talking_head else "physical framing cuts with steady optical holds",
+            "zoom_behavior": "see sampled affine scale ratios; subject movement can mimic zoom",
             "framing_strategy": clipflow_patch["crop_mode"],
             "color_characteristics": {
                 "preset_mapped": color_preset,
                 "warmth": "warm" if mean_warmth >= 12.0 else ("cool" if mean_warmth <= -8.0 else "neutral"),
                 "key_exposure": "low_key_moody" if mean_luma < 90.0 else "balanced_bright",
             },
-            "transition_characteristics": "clean cuts aligned to sentence pauses" if cuts_per_min < 8.0 else "fast clause-synced cuts in hook, longer holds in explanation",
-            "sound_design_characteristics": "dialogue loudness normalized with subtle transition swoosh on major beats" if snd_cfg.sound_design_enabled else "clean natural voice focus (-14 LUFS)",
+            "transition_characteristics": "cut times measured; motivation unknown",
+            "sound_design_characteristics": "source RMS and crest measured; sound effects and mastering target unknown",
             "effects_intensity": {
                 "grain": eff_cfg.film_grain_intensity,
                 "vignette": eff_cfg.vignette_intensity,
@@ -304,6 +304,7 @@ def analyze_reference_video(
             "motion_graphics_characteristics": "minimal graphic overlays preserving negative space" if is_fast_hook_editorial else "caption-first dialogue clarity",
         },
         "unknown_or_unrecoverable": [
+            "speech_to_visual_sync, transition_duration, film_burn_identity and text_animation_curve",
             "exact_licensed_font_family_identity (pixel inspection cannot guarantee exact typeface licensing)",
             "proprietary_nle_plugins_or_presets (e.g. specific Premiere/After Effects scripts)",
             "exact_3d_lut_lookup_table (only aggregate luminance, contrast, saturation & warmth bias are measurable)",

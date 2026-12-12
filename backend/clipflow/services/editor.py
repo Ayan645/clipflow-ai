@@ -26,6 +26,7 @@ from clipflow.core.graphics_qc import caption_position, sample_faces
 from clipflow.core.graphics_timeline import GraphicsTimeline
 from clipflow.core.effects import EffectsConfig, EffectsProcessor, build_default_effects_for_style
 from clipflow.core.hardware import build_ffmpeg_encoder_args, detect_hardware
+from clipflow.core.podcast_canvas import caption_lanes, compose_podcast, shade_behind_glyphs
 from clipflow.core.podcast_director import PodcastShot, plan_podcast_camera_shots
 from clipflow.core.sound_design import (
     SoundDesignConfig,
@@ -559,6 +560,17 @@ DEFAULT_TEMPLATES = [
 ]
 
 
+DEFAULT_TEMPLATES.append({
+    **DEFAULT_TEMPLATES[0], "name": "Studio Podcast", "is_default": False,
+    "description": "Speaker-led portrait with bold timed words, protected branding and explanatory diagrams.",
+    "framing_mode": "auto_podcast_director", "subtitle_style": "studio_podcast", "subtitle_font_size": 96,
+    "max_words_per_line": 1, "font_family": "Montserrat", "font_weight": 800,
+    "subtitle_highlight_color": "#FFFFFF", "subtitle_position_y_pct": .71,
+    "punch_in_zoom": False, "hook_style_default": "none", "hook_duration_default_sec": 0.,
+    "effects_json": "{}",
+})
+
+
 def _hex_to_rgba(hex_color: str, alpha: int = 255) -> tuple[int, int, int, int]:
     h = hex_color.lstrip("#")
     if len(h) == 6:
@@ -1045,6 +1057,7 @@ def analyze_framing_timeline(
         haar = cv2.CascadeClassifier(str(haar_xml))
 
     cap = cv2.VideoCapture(str(video_path))
+    speaker_samples = []
     raw_targets: list[tuple[float, float | None, tuple[float, float] | None]] = []
     corner_face_boxes: list[tuple[float, float, float, float]] = []
     # Tracked face identities: list of (track_id, last_cx, last_lip_gap)
@@ -1081,11 +1094,27 @@ def analyze_framing_timeline(
             detected_pair: tuple[float, float] | None = None
             sh, sw = small.shape[:2]
 
+            measured_faces = []
             if landmarker is not None:
                 import mediapipe as mp
                 rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
                 mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
                 res = landmarker.detect(mp_img)
+                # A wide studio camera can make each face too small for the detector.
+                # Inspect its two halves only when the whole-frame pass missed a guest.
+                if crop_mode == "auto_podcast_director" and fw > 1.4 * fh and len(res.face_landmarks) < 2:
+                    existing = [np.mean([point.x for point in face]) for face in res.face_landmarks]
+                    for left, right in ((0, sw // 2), (sw // 2, sw)):
+                        tile = np.ascontiguousarray(rgb[:, left:right])
+                        local = landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=tile))
+                        for index, face in enumerate(local.face_landmarks):
+                            for point in face:
+                                point.x = (left + point.x * (right-left)) / sw
+                            center = np.mean([point.x for point in face])
+                            if all(abs(center - other) > .09 for other in existing):
+                                existing.append(center)
+                                res.face_landmarks.append(face)
+                                res.face_blendshapes.append(local.face_blendshapes[index])
                 candidates_frame: list[tuple[int, float, float, float]] = []  # (tid, cx, lip_gap, score)
                 updated_tracks: list[tuple[int, float, float]] = []
                 used_prev: set[int] = set()
@@ -1130,6 +1159,7 @@ def analyze_framing_timeline(
                                 jaw_open = float(cat.score)
                                 break
 
+                    measured_faces.append((face_cx, face_cy, face_h, lip_delta + jaw_open*.35))
                     mouth_weight = 1.0 if speech_active else 0.2
                     speaker_score = (
                         mouth_weight * (lip_delta * 4.2 + jaw_open * 1.8 + lip_gap * 1.1)
@@ -1238,6 +1268,7 @@ def analyze_framing_timeline(
 
             if detected_cx is not None:
                 detected_cx = max(0.0, min(1.0, detected_cx + crop_x_bias * 0.25))
+            speaker_samples.append((t_out, speech_active if wav_path and wav_path.exists() else None, sorted(measured_faces)))
             raw_targets.append((src_t, detected_cx, detected_pair))
     finally:
         cap.release()
@@ -1293,6 +1324,7 @@ def analyze_framing_timeline(
         )
 
     return {
+        "speaker_samples": speaker_samples,
         "cx_samples": smoothed,
         "left_samples": left_samples,
         "right_samples": right_samples,
@@ -2423,12 +2455,14 @@ class EditorService:
             else []
         )
         vox_events: list[VoxCalloutEvent] = []
-        if sub_style == "vox_editorial" and vis["overlay_allowed"] and not effects_cfg.preserve_original_edit:
+        if sub_style in {"vox_editorial","studio_podcast"} and vis["overlay_allowed"] and not effects_cfg.preserve_original_edit:
             vox_events = plan_vox_callouts(
                 words_for_captions,
                 out_duration,
                 hook_duration_sec=hook_duration_sec if hook_text else 0.0,
             )
+        if sub_style == "studio_podcast":
+            vox_events = [e for e in vox_events if e.kind == "folder_diagram"]
         vox_cache: dict[tuple[int, int], Overlay | None] = {}
         sub_strip_h = max(110, int(round(320 * scale_factor)))
         scaled_sz = _scale_safe_zone(safe_zone, scale_factor)
@@ -2452,6 +2486,14 @@ class EditorService:
                 except Exception:
                     eff_sub_y_pct = sub_y_pct
             sub_y0 = max(min_sub_top, min(max_safe_sub_y0, int(target_h * eff_sub_y_pct) - sub_strip_h // 2))
+
+        lanes = {}
+        if sub_style == "studio_podcast" and podcast_plan and not vis.get("has_explicit_sub_y"):
+            lanes = caption_lanes(video_path, podcast_plan, keep_segments)
+            for group in chunks:
+                shot = next((shot for shot in podcast_shots if shot.out_start <= group["start"] < shot.out_end), None)
+                if shot in lanes:
+                    group["anchor_y"] = lanes[shot]
 
         top_overlay = _render_top_overlay_strip(
             target_w,
@@ -2495,12 +2537,12 @@ class EditorService:
 
         def _get_subtitle_overlay(t_out: float, bg_luma: float) -> Overlay | None:
             nonlocal caption_cursor
-            while caption_cursor < len(chunks) and t_out > chunks[caption_cursor]["end"] + 0.12:
+            while caption_cursor < len(chunks) and t_out >= chunks[caption_cursor]["end"] + (0 if chunks[caption_cursor].get("single") else .12):
                 caption_cursor += 1
             if caption_cursor < len(chunks):
                 c_idx = caption_cursor
                 ch = chunks[c_idx]
-                if ch["start"] - 0.08 <= t_out <= ch["end"] + 0.12:
+                if ch["start"] - (0 if ch.get("single") else .08) <= t_out:
                     w_idx = 0
                     for wi, w in enumerate(ch["words"]):
                         if t_out >= w["start"] - 0.04:
@@ -2697,29 +2739,9 @@ class EditorService:
                         if sh_cand.out_start <= t_out <= sh_cand.out_end:
                             active_shot = sh_cand
                             break
-                    sh_dur = max(0.2, active_shot.out_end - active_shot.out_start)
-                    sh_prog = max(0.0, min(1.0, (t_out - active_shot.out_start) / sh_dur))
-                    sh_zoom = active_shot.zoom_start + (active_shot.zoom_end - active_shot.zoom_start) * sh_prog
-                    if active_shot.shot_type == "wide_twoshot":
-                        canvas = _compose_wide_twoshot_frame(
-                            frame,
-                            target_w,
-                            target_h,
-                            crop_bottom_limit=active_shot.crop_bottom_limit,
-                        )
-                    else:
-                        canvas = self._crop_vertical_frame(
-                            frame,
-                            active_shot.cx,
-                            target_w,
-                            target_h,
-                            dec_w,
-                            dec_h,
-                            crop_w,
-                            crop_h,
-                            zoom=sh_zoom,
-                            crop_bottom_limit=active_shot.crop_bottom_limit,
-                        )
+                    canvas = compose_podcast(frame,podcast_plan,active_shot,target_w,target_h)
+                    if active_shot in lanes:
+                        sub_y0 = max(min_sub_top, min(max_safe_sub_y0, round(target_h*lanes[active_shot])-sub_strip_h//2))
                 else:
                     cx = interpolate_crop_center(cx_samples, cx_dt, t_out, cut_out_times)
                     zoom = compute_punch_zoom_factor(
@@ -2767,6 +2789,8 @@ class EditorService:
                                     target_h,
                                     v_ev,
                                     t_out,
+                                    protected_bottom=(round((dec_h-int(dec_h*max(.5,podcast_plan["banner"]["banner_top_pct"]-.015)))*target_w/dec_w)
+                                                      if podcast_plan and podcast_plan["banner"]["detected"] else 0),
                                     safe_top=scaled_sz.top_px + int(round(20 * scale_factor)),
                                     scale_factor=scale_factor,
                                 )
@@ -2789,6 +2813,8 @@ class EditorService:
                     )
                 sub_ov = None if browser_layer else _get_subtitle_overlay(t_out, last_bg_luma)
                 if sub_ov is not None:
+                    if sub_style == "studio_podcast":
+                        shade_behind_glyphs(canvas,sub_ov,sub_y0)
                     _blend(canvas, sub_ov, sub_y0)
 
                 enc_proc.stdin.write(memoryview(canvas).cast("B"))
@@ -3134,7 +3160,7 @@ class EditorService:
                 style=vis["subtitle_style"],
                 caption_mode=vis["caption_mode"],
             )
-            chosen_chunk = next((c for c in chunks if c["start"] - 0.08 <= t_off <= c["end"] + 0.12), None)
+            chosen_chunk = next((c for c in chunks if c["start"] - (0 if c.get("single") else .08) <= t_off < c["end"] + (0 if c.get("single") else .12)), None)
 
         if not browser_preview and chosen_chunk and (tpl is None or tpl.subtitle_enabled):
             sub_strip_h = max(90, int(round(300 * scale_factor)))
