@@ -72,3 +72,5 @@ The three 1080×1920 exports were encoded with VideoToolbox. On the motivational
 Final wall times include startup and concurrent regression or render work. Across the three finals, the caption timeline allowed at most one spoken word per video frame. One of 99 offer-clip words fell between The Saudi offer's 25 fps frames. Matching voiced windows in all three exports measured within 0.1 ms of the source audio. Visual inspection used phone-sized samples from across each cut. Transcription accuracy and audio impressions require human review.
 
 The local Samsung product reference produced 16 detected shots in its analysis window. Sparse OCR could not establish a recurring spoken-caption format. The relevant visible reference principle was timing graphics to explain the subject. Its fast product montage does not transfer directly to a quiet interview.
+
+The held-out transfer-offer excerpt also rendered through the final branch. Its 33.33-second 540×960 draft passed full-stream FFmpeg decode and measured −17.1 LUFS and −1.0 dBTP. The measured film and motion coverage is limited to these interview excerpts and the sample product reference.
