@@ -61,11 +61,17 @@ def _reveal_ink(canvas, region, progress):
     target[:] = ink[:,:width]*opacity + target*(1-opacity)
 
 
+def offer_coverage(event, time):
+    """Measure horizontal coverage so captions can follow the plate under their anchor."""
+    phase = max(0., min(1., (time-event.start_sec)/.19, (event.end_sec-time)/.16))
+    return 1 - (1-phase)**3
+
+
 def offer_insert(canvas, original, event, time, *, safe_left, safe_right, safe_top, protected_bottom=0):
     """Show the whole camera inside a print layout while the two terms are revealed."""
     height,width = canvas.shape[:2]
-    phase = min(1., (time-event.start_sec)/.19, (event.end_sec-time)/.16)
-    if phase <= 0:
+    coverage = offer_coverage(event, time)
+    if coverage <= 0:
         return canvas
     paper, amount, term = _offer_layout(width,height,event.headline,event.sublabel,safe_left,safe_right,safe_top)
     composed = paper.copy()
@@ -81,8 +87,8 @@ def offer_insert(canvas, original, event, time, *, safe_left, safe_right, safe_t
         _reveal_ink(composed, term, min(1., (time-event.sharing_sec)/.32))
     if protected_bottom:
         composed[-protected_bottom:] = canvas[-protected_bottom:]
-    if phase < 1:
+    if coverage < 1:
         # Reveal the spatial layers through a moving edge, so faces never cross-dissolve.
-        boundary = round(width * (1 - (1-phase)**3))
+        boundary = round(width * coverage)
         composed[:,boundary:] = canvas[:,boundary:]
     return composed

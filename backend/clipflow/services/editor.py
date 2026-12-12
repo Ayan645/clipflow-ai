@@ -26,7 +26,7 @@ from clipflow.core.graphics_qc import caption_position, sample_faces
 from clipflow.core.graphics_timeline import EditorialEvent, GraphicsTimeline
 from clipflow.core.effects import EffectsConfig, EffectsProcessor, build_default_effects_for_style
 from clipflow.core.hardware import build_ffmpeg_encoder_args, detect_hardware
-from clipflow.core.editorial_insert import offer_insert
+from clipflow.core.editorial_insert import offer_coverage, offer_insert
 from clipflow.core.motion_layers import editorial_headline, headline_event
 from clipflow.core.podcast_canvas import apply_behind_subject_title, caption_lanes, compose_podcast, lock_camera_composition, shade_behind_glyphs
 from clipflow.core.podcast_director import PodcastShot, plan_podcast_camera_shots
@@ -2932,7 +2932,7 @@ class EditorService:
                     _blend(canvas, top_overlay)
 
                 caption_y = sub_y0
-                on_paper = offer is not None and offer.start_sec + .14 <= t_out < offer.end_sec - .13
+                on_paper = offer is not None and offer_coverage(offer, t_out) >= .72
                 if on_paper:
                     caption_y = min(max_safe_sub_y0, round(target_h * .75) - sub_strip_h//2)
                 if out_frame_idx % 6 == 0:
@@ -3247,7 +3247,7 @@ class EditorService:
         if (vis["subtitle_style"] == "studio_podcast" and vis["vox_callouts_enabled"]
                 and vis["overlay_allowed"] and not effects_cfg.preserve_original_edit):
             offer = plan_offer_terms(captions_override if captions_override is not None else remapped, dur)
-        on_paper = offer is not None and offer.start_sec + .14 <= t_off < offer.end_sec - .13
+        on_paper = offer is not None and offer_coverage(offer, t_off) >= .72
         if offer and offer.start_sec <= t_off < offer.end_sec:
             banner = preview_podcast_plan["banner"] if preview_podcast_plan else None
             protected = 0
