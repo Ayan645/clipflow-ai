@@ -10,7 +10,7 @@ from typing import Literal
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from clipflow.config import Settings
 from clipflow.core.browser_graphics import render_environment
@@ -63,9 +63,18 @@ class TrailerTitle(BaseModel):
     at: float = Field(ge=0)
     duration: float = Field(ge=0.8, le=8)
     text: str = Field(min_length=1, max_length=60)
-    style: Literal["location", "title"] = "title"
+    style: Literal["location", "title", "marquee"] = "title"
     placement: Literal["default", "lower_left"] = "default"
     reason: str = Field(min_length=1, max_length=200)
+
+    @model_validator(mode="after")
+    def visible_lines(self):
+        if self.style == "marquee" and (
+            self.placement != "default" or len(self.text.splitlines()) not in (1, 2)
+            or any(not line.strip() for line in self.text.splitlines())
+        ):
+            raise ValueError("Use one or two nonempty lines and centered placement for a marquee.")
+        return self
 
 
 class SoundAccent(BaseModel):
@@ -101,6 +110,7 @@ class TrailerRequest(BaseModel):
     sound_effects: list[SoundAccent] = Field(default_factory=list, max_length=6)
     exposure: list[ExposureAccent] = Field(default_factory=list, max_length=3)
     picture_fade_out_sec: float = Field(default=0, ge=0, le=2)
+    midtone_gamma: float = Field(default=1.0, ge=0.85, le=1.25)
     quality: Literal["draft", "final"] = "draft"
 
     @property
@@ -242,6 +252,12 @@ def plan_trailer(settings: Settings, source: SourceMedia, music_source: SourceMe
         add("sound", f"Procedural {cue.kind}", cue)
     for cue in request.exposure:
         add("color", "Exposure accent", cue)
+    if request.midtone_gamma != 1.0:
+        events.append(EditorialEvent(
+            kind="color", decision="Midtone curve", start=0, end=total,
+            reason="Adjust picture midtones before compositing titles, preserving video black and white.",
+            payload={"gamma": request.midtone_gamma},
+        ))
 
     timeline = GraphicsTimeline(
         assembly_mode="sequence", source_ranges=shots, plate_duration_sec=total,
@@ -249,6 +265,41 @@ def plan_trailer(settings: Settings, source: SourceMedia, music_source: SourceMe
         editorial_events=sorted(events, key=lambda event: event.start),
     )
     return {"concept": request.concept, "timeline": timeline, "music_accents_sec": accents, "snapped_cuts": snapped}
+
+
+def _marquee_layer(path: Path, line: str, width: int, height: int, fonts: Path, *,
+                   kicker: bool, stacked: bool) -> None:
+    """A tracked lead-in and a separate display face. Measure ink before fitting to the plate."""
+    font = ImageFont.truetype(str(fonts / "Montserrat.ttf"), 220)
+    font.set_variation_by_name("Bold" if kicker else "Black")
+    spacing = 49 if kicker else -5
+    # Retain the font's pair adjustments when adding tracking.
+    pen = 0.0
+    glyphs = []
+    for i, char in enumerate(line):
+        glyphs.append((round(pen), char))
+        if i + 1 < len(line):
+            pen += font.getlength(line[i:i+2]) - font.getlength(line[i+1]) + spacing
+    mask = Image.new("L", (int(pen) + 560, 360))
+    draw = ImageDraw.Draw(mask)
+    for x, char in glyphs:
+        draw.text((x+40, 260), char, font=font, anchor="ls", fill=255)
+    bounds = mask.getbbox()
+    if not bounds:
+        raise ValueError("The title must contain visible letters.")
+    mask = mask.crop(bounds)
+    scale = min(width * (.45 if kicker else .77) / mask.width,
+                height * (.044 if kicker else .155) / mask.height)
+    mask = mask.resize((max(1, round(mask.width * scale)), max(1, round(mask.height * scale))),
+                       Image.Resampling.LANCZOS)
+    x = (width-mask.width)//2
+    y = round(height*(.385 if kicker else .54 if stacked else .5) - mask.height/2)
+    canvas = Image.new("RGBA", (width, height))
+    depth = max(1, round(height * (.003 if kicker else .009)))
+    for d in range(depth+1, 0, -1):
+        canvas.paste((57, 22, 14, 220) if d > depth else (130, 47, 22, 255), (x, y+d), mask)
+    canvas.paste((255, 241, 210, 255) if kicker else (255, 211, 125, 255), (x, y), mask)
+    canvas.save(path)
 
 
 def _title_sprite(path: Path, cue: TrailerTitle, width: int, height: int, fonts: Path) -> None:
@@ -320,21 +371,37 @@ def _finish(settings, source, film, music_path, request, duration, picture, scra
     filters = []
     video = "0:v"
     index = 1
+    if request.midtone_gamma != 1:
+        # The sequence renderer supplies limited-range BT.709. Don't lift the letterbox.
+        filters.append(f"[{video}]lutyuv=y='16+219*pow(clip((val-16)/219,0,1),"
+                       f"{1/request.midtone_gamma:.7f})'[graded]")
+        video = "graded"
     if request.exposure:
         pulse = "+".join(f"{cue.strength:.6f}*max(0,1-abs((t-{cue.at:.6f})/{cue.duration:.6f}))"
                          for cue in request.exposure)
         filters.append(f"[{video}]eq=brightness='{pulse}':eval=frame[vfx]")
         video = "vfx"
+    layers = []
     for cue in request.titles:
+        lines = cue.text.splitlines() if cue.style == "marquee" else [None]
+        for row, line in enumerate(lines):
+            layers.append((cue, line, row, len(lines)))
+    for cue, line, row, count in layers:
         sprite = scratch / f"title-{index}.png"
-        _title_sprite(sprite, cue, probe.width, probe.height, settings.base_dir / "assets" / "fonts")
+        fonts = settings.base_dir / "assets" / "fonts"
+        if line is not None:
+            _marquee_layer(sprite, line.strip(), probe.width, probe.height, fonts,
+                           kicker=row < count-1, stacked=count == 2)
+        else:
+            _title_sprite(sprite, cue, probe.width, probe.height, fonts)
         args += ["-framerate", f"{probe.fps:.6f}", "-i", str(sprite)]
-        start, end = cue.at, cue.at + cue.duration
+        start, end = cue.at + row * min(.32, cue.duration / 4), cue.at + cue.duration
+        hold = end - start
         attack = .34 if cue.style == "title" else .26
         filters.append(
-            f"[{index}:v]loop=loop=-1:size=1:start=0,trim=duration={cue.duration:.6f},format=rgba,"
+            f"[{index}:v]loop=loop=-1:size=1:start=0,trim=duration={hold:.6f},format=rgba,"
             f"fade=t=in:st=0:d={attack}:alpha=1,"
-            f"fade=t=out:st={cue.duration-.26:.6f}:d=0.26:alpha=1,"
+            f"fade=t=out:st={hold-.26:.6f}:d=0.26:alpha=1,"
             f"setpts=PTS-STARTPTS+{start:.6f}/TB[title{index}]"
         )
         filters.append(

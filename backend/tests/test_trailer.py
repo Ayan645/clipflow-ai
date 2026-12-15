@@ -114,15 +114,29 @@ def test_score_break_preserves_quiet_and_returns_on_output_clock(client, sample_
         "music": {"at": 0, "start_sec": 0.1, "end_sec": 1.1, "reason": "Lead"},
         "music_returns": [{"at": 2, "start_sec": 4, "end_sec": 5.5, "fade_in_sec": 0.01,
                            "reason": "Downbeat after pause"}],
+        "titles": [{"at": 1.75, "duration": 1.7, "style": "marquee", "text": "A FILM BY\nTHE PLAYERS",
+                    "reason": "Return with the credit"}],
+        "midtone_gamma": 1.12,
     }
     plan = client.post(f"{route}/trailer-plan", json=request)
     assert plan.status_code == 200, plan.text
     events = plan.json()["timeline"]["editorial_events"]
     assert [(e["start"], e["end"]) for e in events if e["kind"] == "sound"] == [(0, 1), (2, 3.5)]
+    assert any(e["kind"] == "color" and e["payload"]["gamma"] == 1.12 for e in events)
     response = client.post(f"{route}/trailer-render", json=request)
     assert response.status_code == 200, response.text[:500]
     output = tmp_path / "pause.mp4"
     output.write_bytes(response.content)
+    # The two rows must arrive separately. Neither can touch the edges of the frame.
+    for second, lower_visible in [(2.0, False), (2.6, True)]:
+        frame = np.frombuffer(subprocess.check_output([
+            "ffmpeg", "-v", "error", "-ss", str(second), "-i", str(output), "-frames:v", "1",
+            "-pix_fmt", "rgb24", "-f", "rawvideo", "-",
+        ]), dtype=np.uint8).reshape(540, 960, 3)
+        lettering = (frame[:, :, 0] > 200) & (frame[:, :, 1] > 150)
+        assert lettering[180:236].sum() > 300
+        assert bool(lettering[247:360].sum() > 3000) == lower_visible
+        assert not lettering[:, :80].any() and not lettering[:, -80:].any()
     pcm = np.frombuffer(subprocess.check_output([
         "ffmpeg", "-v", "error", "-i", str(output), "-ac", "1", "-ar", "16000", "-f", "f32le", "-",
     ]), dtype="<f4")
