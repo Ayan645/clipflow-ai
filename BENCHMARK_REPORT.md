@@ -142,3 +142,18 @@ Native arm64 on an Apple M1 with 8 GiB of unified memory. Audio, transcript and 
 | First Studio Podcast draft | 16.89 s | 392.0 MiB |
 
 Different effects and typography execute in the two runs. This comparison measures the whole edit and does not isolate the savings of one operation. RSS excludes FFmpeg child processes and GPU allocations. See [the visual review](PROFESSIONAL_EDITING_REVIEW.md) for the final output checks.
+
+## Universal creative editor benchmark
+
+Measured locally on an Apple M1 with 8 GiB unified memory. Each edit ran sequentially. No paid inference or new transcription was used. FFmpeg used the detected VideoToolbox encoder on this host.
+
+| Local output | Media | Planning | Rendering | Command peak RSS |
+| --- | --- | ---: | ---: | ---: |
+| Film draft | 960×540, 29.11 s | 9.26 s, cold | 10.77 s | 399 MiB |
+| Film final | 1920×1080, 24.02 s | 8.43 s, cold | 11.15 s | 406 MiB |
+| LMG podcast | 540×960, 32.17 s | Cached transcript and existing scene cache | 18.99 s | 435 MiB |
+| Product excerpt | 302×536, 10.53 s | 3.074 s cold, below 1 ms at reported warm precision | 3.52 s | Unmeasured |
+
+Model initialization, command-level setup and cached source registration are outside the individual stage timings. RSS comes from `/usr/bin/time -l` and is not the entire system's unified-memory use. The 540p and 1080p film exports use different cut lengths and are not a controlled resolution-speed comparison. The prior branch had no equivalent source-native montage path, so the reported cache cold/warm result is the controlled before/after measurement here.
+
+The 1080p film decoded across all 576 frames. Its H.264 video stream is 24.024 s and its AAC stream is 24.000 s. FFmpeg found no full-frame black interval of at least 120 ms at the chosen threshold. LMG's 772 frame-center samples produced 660 single-cue samples, 112 with no cue and zero with multiple cues. All 90 cues appeared at least once on the timeline clock. Independent audio review and artistic approval are pending.

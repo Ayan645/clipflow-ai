@@ -99,3 +99,13 @@ The reference-led choices were the independent typography and picture layers obs
 ### People-first follow-up
 
 The user clarified that graphics should support live interview footage. A source-clock reframe keeps both people readable during the observed wide shot, and the offer graphic animates below them and clears before the reply. See [the podcast and link-to-shorts research](LINK_TO_SHORTS_RESEARCH.md). The `person-led-offer` passage renders through ClipFlow's normal editor. The resulting footage remains local under `data/person-led`.
+
+## Universal Creative Editor
+
+Worktree and branch `codex/universal-creative-editor` started from Antigravity's clean `4335774` checkout. Commit `f5c9c0c` introduced the source-native creative planner and export API, separated category evidence from visual cadence, and normalized English transcription hints. The original workspace, film, SQLite database and prior exports were preserved. The podcast run used a separate database snapshot and existing English transcript. No footage was uploaded or committed.
+
+The checkpoints produced a 29.11 s film draft and a 24.02 s 1080p final, a 32.17 s LMG captioned podcast draft with a 360×640 preview, and a 10.53 s product holdout. Local artifacts are under `data/universal/` in the worktree. Start review with `film-final-1080p.mp4`. Matching plan JSON and time-ordered frame sheets are alongside the exports. The cinematic concept and source windows were editor-authored. The reusable service detects shot-change candidates and assembles the approved source ranges without transcription. See [the independent audit and API instructions](UNIVERSAL_EDITING_AUDIT.md) and [hardware measurements](BENCHMARK_REPORT.md).
+
+Follow-up priorities are to validate audio and artistic pacing in playback, trace the discrepancy between planned LMG close-ups and the rendered stack, and add meaningful visual evidence to film shot selection. Explicit verification on gaming and documentary footage remains open. Keep the work separate from production until reviewed.
+
+Stable regression checkpoint on the M1: `124 passed in 164.23 s` with outbound model/download access disabled. The new suite includes real FFmpeg assembly through the registered source API, pixel verification on both sides of a source gap, explicit English routing aliases, and campaign-source rejection. The cinematic and product benchmarks ran the same planner and renderer services on authorized local files.

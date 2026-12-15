@@ -68,7 +68,7 @@ def permitted_source(source: SourceMedia) -> Path:
     if (
         source.source_type != "local_file"
         or not source.permission_verified
-        or source.ownership_type not in {"owned_creator", "licensed_asset"}
+        or source.ownership_type not in {"owned_creator", "licensed_partner", "creative_commons", "licensed_asset"}
         or json.loads(source.allowed_campaign_ids_json or "[]")
     ):
         raise PermissionError("Creative export requires a verified local source with unrestricted editing rights.")
