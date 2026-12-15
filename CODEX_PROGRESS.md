@@ -124,3 +124,11 @@ Focused verification after the final revision passed all 12 trailer and creative
 
 ### Trailer follow-up · music breaks
 The continuous bed kept music underneath lines that needed a full stop. Added up to three ordered returns from the same authorized recording. Each phrase has its own attack, release and dialogue attenuation. Planning offsets detected accents to the output clock and keeps cuts in a pause away from nearby transients. A real FFmpeg fixture checks the decoded silence, attack and frequency on both sides of a break. The trailer and universal creative suites passed 13 tests. The story cut is still under review.
+
+### Trailer follow-up · portrait montage and title
+
+The later part of the rejected *In the Picture* repeatedly returned to a dark auditorium while the music was building. In *Don't You Forget It*, Rick's self-doubt and the child's appraisal frame the same performance. The new cut keeps the camera on Rick as the recording drops away. Three pairs of sunglasses bring the performers into one frame during the return. The last shot carries a two-part title.
+
+The normal trailer planner and renderer support a measured midtone adjustment, a staggered two-line credit and up to two side portraits. The portrait inserts are prepared serially, then composited on the output frame clock. The request supplies the editorial choices, including where to crop. All media stays local.
+
+For review, the first 540p draft exposed a jump on the porch, stray source cuts and a repeated party passage. The first 1080p pass exposed an accidental source credit around 48.30 s. The corrected recipe moves the traffic shot to 111.00 s in the source. The local plan and previous passes remain under `data/trailer/callback/`. The trailer and universal creative suites passed 13 tests, including a frame-by-frame check of independently timed left and right panels in an actual encoded fixture.

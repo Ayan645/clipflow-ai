@@ -61,3 +61,19 @@ The trailer API now also accepts `source_sound` cues. They place film ambience o
 The first review of the new cut caught a doorway shot that swapped the subject and a centered title that competed with Sharon's final expression. The revised cut follows the same person into the lobby, goes from the projected picture to a profile and then the audience reaction, and introduces the title later in the lower-left negative space. The title placement is available as `placement: "lower_left"` on any trailer title.
 
 The revised export rendered in 46.69 seconds on the M1. Its 1,035 video frames and AAC track decoded through the end at 1920×1080 and 43.168 seconds. The mix measured −14.1 LUFS and −2.2 dBTP. The only detected full black interval falls inside the closing fade. The original two dialogue excerpts were recovered by local transcription in the first pass. The refined pass used the same audio edit, with picture and title placement changes.
+
+## Cutting a score around a performance
+
+The follow-up edit, *Don't You Forget It*, uses a question on a porch and a whispered judgment on a set. The pause in the recording around 2:50 became a place to stop for the conversation. The band returns over the actor's reaction. The return needs its own attack so the first transient stays intact. The editing choices and source timings were authored for this particular cut.
+
+The trailer routes accept the following optional controls.
+
+| Control | How to use it |
+| --- | --- |
+| `music_returns` | Add up to three later passages from the same registered recording. Set `at` on the output clock, then choose the source range. Ranges on the output clock must be chronological and disjoint. A gap leaves dialogue and effects audible on their own. |
+| `fade_in_sec`, `fade_out_sec`, `dialogue_duck_db` | Set these on the first music cue or any return. Use a short attack for a clear downbeat. Ducking and onset times use the output clock across all phrases. |
+| `side_panels` | Cut a moving portrait into the left or right third. Set `side`, `at`, `start_sec`, `duration`, `center_x` and `reason`. The horizontal center ranges from 0 to 1. Both panels take picture only from the verified source. Keep the center subject within the middle third. Review all three crops and avoid covering required marks. |
+| `midtone_gamma` | A value above 1 lifts the picture before titles. The default 1 leaves it alone. Limited-range black and white remain fixed. |
+| Title style `marquee` | Supply one display line or two lines separated by a newline. The shorter introductory row arrives first. The renderer fits each line independently with the bundled Montserrat font. |
+
+The film, song, local request and renders stay outside Git. The director exposes these controls through the trailer API. It does not infer the dramatic callback or select the actors for a split screen automatically.

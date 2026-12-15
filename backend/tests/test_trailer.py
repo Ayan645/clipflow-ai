@@ -110,6 +110,12 @@ def test_score_break_preserves_quiet_and_returns_on_output_clock(client, sample_
         "concept": "Pause before the response",
         "shots": [{"start_sec": 0, "end_sec": 1.5, "reason": "Question"},
                   {"start_sec": 4, "end_sec": 6, "reason": "Answer"}],
+        "side_panels": [
+            {"at": 0.2, "start_sec": 4, "duration": 1, "center_x": 0.25,
+             "side": "left", "reason": "First response"},
+            {"at": 0.6, "start_sec": 5, "duration": 0.6,
+             "side": "right", "reason": "Second response"},
+        ],
         "music_source_id": source_id,
         "music": {"at": 0, "start_sec": 0.1, "end_sec": 1.1, "reason": "Lead"},
         "music_returns": [{"at": 2, "start_sec": 4, "end_sec": 5.5, "fade_in_sec": 0.01,
@@ -123,10 +129,24 @@ def test_score_break_preserves_quiet_and_returns_on_output_clock(client, sample_
     events = plan.json()["timeline"]["editorial_events"]
     assert [(e["start"], e["end"]) for e in events if e["kind"] == "sound"] == [(0, 1), (2, 3.5)]
     assert any(e["kind"] == "color" and e["payload"]["gamma"] == 1.12 for e in events)
+    assert [e["payload"]["side"] for e in events if "side" in e["payload"]] == ["left", "right"]
     response = client.post(f"{route}/trailer-render", json=request)
     assert response.status_code == 200, response.text[:500]
     output = tmp_path / "pause.mp4"
     output.write_bytes(response.content)
+    # Both red portraits must cut in independently over the blue plate and clear together.
+    pixels = np.frombuffer(subprocess.check_output([
+        "ffmpeg", "-v", "error", "-i", str(output), "-frames:v", "42",
+        "-vf", "scale=30:18,format=rgb24", "-f", "rawvideo", "-",
+    ]), dtype=np.uint8).reshape(42, 18, 30, 3)
+    red = pixels[:, 9, :, 0] > pixels[:, 9, :, 2]
+    assert np.array_equal(np.flatnonzero(red[:, 4]), np.arange(6, 36))
+    assert not red[:, 15].any()
+    assert np.array_equal(np.flatnonzero(red[:, 25]), np.arange(18, 36))
+    for invalid in ({"start_sec": 6.8}, {"at": 3.3}, {"side": "left"}):
+        left, right = request["side_panels"]
+        bad = {**request, "side_panels": [left, {**right, **invalid}]}
+        assert client.post(f"{route}/trailer-plan", json=bad).status_code in (400, 422)
     # The two rows must arrive separately. Neither can touch the edges of the frame.
     for second, lower_visible in [(2.0, False), (2.6, True)]:
         frame = np.frombuffer(subprocess.check_output([

@@ -34,6 +34,17 @@ class TrailerShot(ShotWindow):
     snap_to_accent: bool = False
 
 
+class SidePanel(BaseModel):
+    """An independently timed portrait from the same authorized source."""
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    side: Literal["left", "right"]
+    at: float = Field(ge=0)
+    start_sec: float = Field(ge=0)
+    duration: float = Field(ge=0.35, le=8)
+    center_x: float = Field(default=0.5, ge=0, le=1)
+    reason: str = Field(min_length=1, max_length=200)
+
+
 class AudioBeat(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     at: float = Field(ge=0)
@@ -101,6 +112,7 @@ class TrailerRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     concept: str = Field(min_length=1, max_length=240)
     shots: list[TrailerShot] = Field(min_length=2, max_length=32)
+    side_panels: list[SidePanel] = Field(default_factory=list, max_length=2)
     music_source_id: int = Field(gt=0)
     music: ScoreCue
     music_returns: list[ScoreCue] = Field(default_factory=list, max_length=3)
@@ -168,6 +180,11 @@ def _validate(source: SourceMedia, music_source: SourceMedia, request: TrailerRe
         raise ValueError("Use shots of 0.35 to 20 seconds within the source and a total of 3 to 65 seconds.")
     if request.music_source_id != music_source.id or not music_source.has_audio:
         raise ValueError("Choose a registered music source containing audio.")
+    if len({p.side for p in request.side_panels}) != len(request.side_panels):
+        raise ValueError("Use at most one portrait on each side.")
+    for panel in request.side_panels:
+        if panel.start_sec + panel.duration > source.duration_sec or panel.at + panel.duration > duration + 1e-6:
+            raise ValueError("Keep each side panel inside the source and the trailer.")
     last_end = 0.0
     for cue in request.score:
         if cue.at < last_end - 0.0001:
@@ -240,6 +257,8 @@ def plan_trailer(settings: Settings, source: SourceMedia, music_source: SourceMe
         ))
 
     add("sound", "Music bed", request.music)
+    for panel in request.side_panels:
+        add("camera", f"Split screen · {panel.side}", panel)
     for cue in request.music_returns:
         add("sound", "Music return", cue)
     for cue in request.dialogue:
@@ -371,6 +390,40 @@ def _finish(settings, source, film, music_path, request, duration, picture, scra
     filters = []
     video = "0:v"
     index = 1
+    for panel in request.side_panels:
+        # Downscale serially so the compositor never needs three simultaneous 4K decoders.
+        first = round(panel.at * probe.fps)
+        stop = round((panel.at + panel.duration) * probe.fps)
+        span = (stop - first) / probe.fps
+        start = min(panel.start_sec, source.duration_sec - span)
+        layer = GraphicsTimeline(
+            assembly_mode="sequence", source_ranges=[(start, start + span)], plate_duration_sec=span,
+            captions_override=[], caption_mode="none", hook_style="none", hook_duration_sec=0,
+        )
+        portrait = _render(settings, source, film, CreativeRenderRequest(
+            timeline=layer, quality=request.quality, audio="silence",
+        ), span)
+        path = scratch / f"panel-{index}.mp4"
+        try:
+            portrait.replace(path)
+        finally:
+            portrait.unlink(missing_ok=True)
+        args += ["-threads", "1", "-i", str(path)]
+        width = 2 * (probe.width // 6)
+        left = round((probe.width * panel.center_x - width / 2) / 2) * 2
+        left = max(0, min(probe.width - width, left))
+        dest = 0 if panel.side == "left" else probe.width - width
+        edge = width - 2 if panel.side == "left" else 0
+        filters.append(
+            f"[{index}:v]crop={width}:ih:{left}:0,drawbox=x={edge}:y=0:w=2:h=ih:color=black:t=fill,"
+            f"setpts=PTS-STARTPTS+{first}/({probe.fps:.6f}*TB)[p{index}]"
+        )
+        filters.append(
+            f"[{video}][p{index}]overlay=x={dest}:y=0:enable='between(n,{first},{stop-1})'"
+            f":eof_action=pass:repeatlast=0[split{index}]"
+        )
+        video = f"split{index}"
+        index += 1
     if request.midtone_gamma != 1:
         # The sequence renderer supplies limited-range BT.709. Don't lift the letterbox.
         filters.append(f"[{video}]lutyuv=y='16+219*pow(clip((val-16)/219,0,1),"
@@ -480,7 +533,8 @@ def render_trailer(settings: Settings, source: SourceMedia, music_source: Source
         plan = plan_trailer(settings, source, music_source, request)
         timeline = plan["timeline"]
         duration = timeline.plate_duration_sec
-        with tempfile.TemporaryDirectory(prefix="clipflow-trailer-") as tmp:
+        settings.renders_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".clipflow-trailer-", dir=settings.renders_dir) as tmp:
             picture = _render(settings, source, film, CreativeRenderRequest(
                 timeline=timeline, quality=request.quality, audio="silence",
             ), duration)
