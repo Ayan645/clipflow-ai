@@ -19,6 +19,7 @@ from clipflow.container import AppContainer
 from clipflow.db.models import SourceMedia
 from clipflow.services.creative import CreativePlanRequest, CreativeRenderRequest, build_creative_plan, render_creative
 from clipflow.services.ingestion import ALLOWED_VIDEO_EXTENSIONS, staged_file, verify_source_file
+from clipflow.services.trailer import TrailerRequest, plan_trailer, render_trailer
 
 router = APIRouter(prefix="/api/sources", tags=["sources"])
 
@@ -81,6 +82,26 @@ def plan_creative_source(source_id: int, request: CreativePlanRequest, ctx: AppC
 @router.post("/{source_id}/creative-render")
 def render_creative_source(source_id: int, request: CreativeRenderRequest, ctx: AppContainer = Depends(get_ctx)):
     path = _run_creative(source_id, ctx, request, render_creative)
+    return FileResponse(path, media_type="video/mp4", filename=path.name)
+
+
+def _run_trailer(source_id: int, ctx: AppContainer, request: TrailerRequest, operation):
+    with ctx.db.session() as session:
+        music = session.get(SourceMedia, request.music_source_id)
+        if music is None:
+            raise HTTPException(status_code=404, detail="Music source not found")
+        session.expunge(music)
+    return _run_creative(source_id, ctx, request, lambda settings, film, cue: operation(settings, film, music, cue))
+
+
+@router.post("/{source_id}/trailer-plan")
+def plan_source_trailer(source_id: int, request: TrailerRequest, ctx: AppContainer = Depends(get_ctx)):
+    return _run_trailer(source_id, ctx, request, plan_trailer)
+
+
+@router.post("/{source_id}/trailer-render")
+def render_source_trailer(source_id: int, request: TrailerRequest, ctx: AppContainer = Depends(get_ctx)):
+    path = _run_trailer(source_id, ctx, request, render_trailer)
     return FileResponse(path, media_type="video/mp4", filename=path.name)
 
 

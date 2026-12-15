@@ -109,3 +109,7 @@ The checkpoints produced a 29.11 s film draft and a 24.02 s 1080p final, a 32.17
 Follow-up priorities are to validate audio and artistic pacing in playback, trace the discrepancy between planned LMG close-ups and the rendered stack, and add meaningful visual evidence to film shot selection. Explicit verification on gaming and documentary footage remains open. Keep the work separate from production until reviewed.
 
 Stable regression checkpoint on the M1: `124 passed in 164.23 s` with outbound model/download access disabled. The new suite includes real FFmpeg assembly through the registered source API, pixel verification on both sides of a source gap, explicit English routing aliases, and campaign-source rejection. The cinematic and product benchmarks ran the same planner and renderer services on authorized local files.
+
+### Dialogue-led Elvis trailer
+
+The separate trailer operation is available at `POST /api/sources/{id}/trailer-plan` and `POST /api/sources/{id}/trailer-render`. It uses the existing GraphicsTimeline with explicit sequencing, approved music-relative snap points, source dialogue with timed ducking, procedural sound accents and an output-clock typography pass. The M1 finished the 59.810-second final trailer in 62.60 seconds. The draft and final, reference scouting frames, a local transcription of the final mix and both edit plans are under ignored `data/trailer/`. Start with `hollywood-trailer-1080p.mp4`. See [the trailer study, API workflow and evidence](TRAILER_EDITING.md).

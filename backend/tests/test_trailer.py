@@ -1,0 +1,82 @@
+import subprocess
+
+import numpy as np
+import pytest
+
+from clipflow.core.graphics_timeline import GraphicsTimeline
+from clipflow.services.ingestion import probe_media
+from clipflow.services.trailer import music_accents
+
+
+def test_music_accents_detect_synthetic_pulses():
+    rate = 16000
+    samples = np.zeros(3 * rate)
+    pulse = np.sin(2 * np.pi * np.arange(640) / 80) * np.hanning(640)
+    for second in (0.6, 1.5, 2.6):
+        samples[round(second * rate):round(second * rate) + len(pulse)] = pulse
+    accents = music_accents(samples, rate)
+    assert len(accents) == 3
+    assert accents == pytest.approx([0.6, 1.5, 2.6], abs=0.05)
+    assert music_accents(np.zeros_like(samples), rate) == []
+
+
+def test_sequence_trim_preserves_playback_order():
+    timeline = GraphicsTimeline(
+        assembly_mode="sequence", source_ranges=[(8, 10), (1, 3)], plate_duration_sec=4,
+        captions_override=[],
+    )
+    assert timeline.edit("Keep 1 to 3 seconds").source_ranges == [(9, 10), (1, 2)]
+    with pytest.raises(ValueError):
+        timeline.studio_patch()
+
+
+def test_trailer_route_mixes_and_renders_out_of_order(client, sample_video_path, tmp_path):
+    response = client.post("/api/sources/ingest-local", json={
+        "file_path": str(sample_video_path), "permission_verified": True, "auto_transcribe": False,
+    })
+    assert response.status_code == 201, response.text
+    source_id = response.json()["source"]["id"]
+    route = f"/api/sources/{source_id}"
+    request = {
+        "concept": "Red first, then blue",
+        "shots": [{"start_sec": 4, "end_sec": 6, "reason": "Red"},
+                  {"start_sec": 0.5, "end_sec": 2.5, "reason": "Blue"}],
+        "music_source_id": source_id,
+        "music": {"at": 0, "start_sec": 1, "end_sec": 5, "gain_db": -7, "reason": "Bed"},
+        "dialogue": [{"at": 0.2, "start_sec": 4.2, "end_sec": 5.25, "reason": "Dialogue"}],
+        "titles": [{"at": 2.3, "duration": 1.35, "text": "A new chapter", "reason": "Reveal"}],
+        "sound_effects": [{"at": 2, "kind": "impact", "reason": "Cut accent"}],
+        "exposure": [{"at": 2, "reason": "Cut accent"}],
+    }
+    plan = client.post(f"{route}/trailer-plan", json=request)
+    assert plan.status_code == 200, plan.text
+    assert plan.json()["timeline"]["source_ranges"] == [[4, 6], [0.5, 2.5]]
+    response = client.post(f"{route}/trailer-render", json=request)
+    assert response.status_code == 200, response.text[:900]
+    output = tmp_path / "trailer.mp4"
+    output.write_bytes(response.content)
+    probe = probe_media(output)
+    assert (probe.width, probe.height, probe.has_audio) == (960, 540, True)
+    assert probe.duration_sec == pytest.approx(4, abs=0.06)
+    for second, red_frame in [(1.2, True), (2.15, False)]:
+        r, _, b = subprocess.check_output([
+            "ffmpeg", "-v", "error", "-ss", str(second), "-i", str(output),
+            "-frames:v", "1", "-vf", "scale=1:1,format=rgb24", "-f", "rawvideo", "-",
+        ])
+        assert (r > b) == red_frame
+    # At the title's hold, warm ivory glyphs must exist on the otherwise dark blue plate.
+    pixels = subprocess.check_output([
+        "ffmpeg", "-v", "error", "-ss", "3.1", "-i", str(output),
+        "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-",
+    ])
+    rgb = np.frombuffer(pixels, dtype=np.uint8).reshape((-1, 3))
+    assert np.count_nonzero((rgb[:, 0] > 190) & (rgb[:, 1] > 160) & (rgb[:, 2] > 130)) > 500
+
+    # The fixture's 554 Hz dialogue must remain above its 440 Hz music bed.
+    raw = subprocess.check_output([
+        "ffmpeg", "-v", "error", "-ss", "0.32", "-i", str(output),
+        "-t", "0.20", "-ac", "1", "-ar", "16000", "-f", "f32le", "-",
+    ])
+    samples = np.frombuffer(raw, dtype="<f4")
+    frequencies = abs(np.fft.rfft(samples * np.hanning(len(samples))))
+    assert frequencies[108:114].max() > 3 * frequencies[86:91].max() > 0.01

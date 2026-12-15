@@ -93,6 +93,7 @@ class EditorialEvent(BaseModel):
 class GraphicsTimeline(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     version: Literal[1] = 1
+    assembly_mode: Literal["source", "sequence"] = "source"
     # Source-clock spans in play order. ClipFlow silence removal can produce several.
     source_ranges: list[tuple[float, float]] = Field(default_factory=list, max_length=4000)
     # Offset/duration into the original clean plate for successive non-destructive trims.
@@ -124,7 +125,8 @@ class GraphicsTimeline(BaseModel):
     def ordered(self):
         end = 0.
         for a, b in self.source_ranges:
-            if not (math.isfinite(a) and math.isfinite(b) and end <= a < b):
+            lower_bound = end if self.assembly_mode == "source" else 0.0
+            if not (math.isfinite(a) and math.isfinite(b) and lower_bound <= a < b):
                 raise ValueError("Source ranges must be finite, ordered and non-overlapping.")
             end = b
         duration = sum(b-a for a,b in self.source_ranges)
@@ -172,6 +174,8 @@ class GraphicsTimeline(BaseModel):
         return type(self).model_validate(self.model_dump() | patch)
 
     def studio_patch(self):
+        if self.assembly_mode == "sequence":
+            raise ValueError("Source sequences require the trailer renderer.")
         fields = self.model_dump(include={"captions_override", "hook_text", "hook_duration_sec"})
         fields["style_overrides"] = self.model_dump(include={"subtitle_position_y_pct", "font_family",
             "secondary_font_family", "font_weight", "subtitle_font_size", "subtitle_primary_color", "subtitle_highlight_color"})

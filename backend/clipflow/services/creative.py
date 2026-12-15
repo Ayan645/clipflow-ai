@@ -201,7 +201,8 @@ def render_creative(settings: Settings, source: SourceMedia, request: CreativeRe
     ):
         raise ValueError("Export requires up to 12 valid shots totaling 0.5 to 60 seconds.")
     if (
-        timeline.captions_override or timeline.caption_mode != "none" or timeline.hook_text
+        timeline.assembly_mode != "source"
+        or timeline.captions_override or timeline.caption_mode != "none" or timeline.hook_text
         or timeline.plate_offset_sec
         or any(event.kind != "camera" or event.motion or event.payload for event in timeline.editorial_events)
     ):
@@ -262,7 +263,10 @@ def _render(settings, source, path, request, duration):
                 ]
             else:
                 args += ["-an"]
-            args += ["-t", f"{length:.6f}", str(part)]
+            args += ["-t", f"{length:.6f}"]
+            if request.timeline.assembly_mode == "sequence":
+                args += ["-frames:v", str(round(length * fps))]
+            args += [str(part)]
             if caps.video_encoder == "h264_videotoolbox":
                 try:
                     _run(ffmpeg, ["-hwaccel", "videotoolbox", *args], scratch)
