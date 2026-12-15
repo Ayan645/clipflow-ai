@@ -47,6 +47,13 @@ class AudioBeat(BaseModel):
         return self.end_sec - self.start_sec
 
 
+class ScoreCue(AudioBeat):
+    """A phrase on the output clock. A short attack preserves a return on a downbeat."""
+    fade_in_sec: float = Field(default=0.25, ge=0.005, le=3)
+    fade_out_sec: float = Field(default=0.25, ge=0.005, le=3)
+    dialogue_duck_db: float = Field(default=18, ge=0, le=30)
+
+
 class SourceSound(AudioBeat):
     music_duck_db: float = Field(default=0.0, ge=0, le=24)
 
@@ -86,7 +93,8 @@ class TrailerRequest(BaseModel):
     concept: str = Field(min_length=1, max_length=240)
     shots: list[TrailerShot] = Field(min_length=2, max_length=32)
     music_source_id: int = Field(gt=0)
-    music: AudioBeat
+    music: ScoreCue
+    music_returns: list[ScoreCue] = Field(default_factory=list, max_length=3)
     dialogue: list[AudioBeat] = Field(default_factory=list, max_length=8)
     source_sound: list[SourceSound] = Field(default_factory=list, max_length=8)
     titles: list[TrailerTitle] = Field(default_factory=list, max_length=4)
@@ -94,6 +102,10 @@ class TrailerRequest(BaseModel):
     exposure: list[ExposureAccent] = Field(default_factory=list, max_length=3)
     picture_fade_out_sec: float = Field(default=0, ge=0, le=2)
     quality: Literal["draft", "final"] = "draft"
+
+    @property
+    def score(self) -> list[ScoreCue]:
+        return [self.music, *self.music_returns]
 
 
 def music_accents(samples: np.ndarray, sample_rate: int = 16000) -> list[float]:
@@ -146,7 +158,12 @@ def _validate(source: SourceMedia, music_source: SourceMedia, request: TrailerRe
         raise ValueError("Use shots of 0.35 to 20 seconds within the source and a total of 3 to 65 seconds.")
     if request.music_source_id != music_source.id or not music_source.has_audio:
         raise ValueError("Choose a registered music source containing audio.")
-    for track, length in [(request.music, music_source.duration_sec),
+    last_end = 0.0
+    for cue in request.score:
+        if cue.at < last_end - 0.0001:
+            raise ValueError("Music returns must be in playback order without overlaps.")
+        last_end = cue.at + cue.duration
+    for track, length in [*((cue, music_source.duration_sec) for cue in request.score),
                           *((cue, source.duration_sec) for cue in [*request.dialogue, *request.source_sound])]:
         if not 0.15 <= track.duration or track.end_sec > length or track.at + track.duration > duration + 0.06:
             raise ValueError("Audio ranges must fit both the media and the trailer.")
@@ -166,7 +183,7 @@ def plan_trailer(settings: Settings, source: SourceMedia, music_source: SourceMe
     music_path = permitted_source(music_source)
     _validate(source, music_source, request)
     fps = min(60.0, source.fps or 30.0)
-    accents = _observe_music(settings, music_path, request.music)
+    accents = [hit for cue in request.score for hit in _observe_music(settings, music_path, cue)]
     boundaries = [0.0]
     cursor = 0.0
     for shot in request.shots:
@@ -179,7 +196,12 @@ def plan_trailer(settings: Settings, source: SourceMedia, music_source: SourceMe
         original = boundaries[index]
         if any(cue.at - 0.35 <= original <= cue.at + cue.duration + 0.35 for cue in request.dialogue):
             continue
-        nearest = min(accents, key=lambda hit: abs(original - hit))
+        # A quiet reaction or line between phrases must not drift into the song.
+        phrase = next((cue for cue in request.score if cue.at <= original < cue.at + cue.duration), None)
+        if phrase is None:
+            continue
+        nearest = min((hit for hit in accents if phrase.at <= hit < phrase.at + phrase.duration),
+                      key=lambda hit: abs(original - hit), default=original)
         aligned = round(nearest * fps) / fps
         if (0 < abs(aligned - original) <= 0.16
                 and aligned - boundaries[index-1] >= 0.35 and boundaries[index+1] - aligned >= 0.35
@@ -208,6 +230,8 @@ def plan_trailer(settings: Settings, source: SourceMedia, music_source: SourceMe
         ))
 
     add("sound", "Music bed", request.music)
+    for cue in request.music_returns:
+        add("sound", "Music return", cue)
     for cue in request.dialogue:
         add("sound", "Source dialogue with music ducking", cue)
     for cue in request.source_sound:
@@ -275,9 +299,9 @@ def _write_effect(path: Path, cue: SoundAccent) -> None:
         handle.writeframes((32767 * np.clip(samples, -1, 1)).astype("<i2").tobytes())
 
 
-def _duck(dialogue: list[AudioBeat], source_sound: list[SourceSound]) -> str:
+def _duck(dialogue: list[AudioBeat], source_sound: list[SourceSound], dialogue_db: float = 18.0) -> str:
     terms = []
-    for cue, level in [*((cue, 18.0) for cue in dialogue),
+    for cue, level in [*((cue, dialogue_db) for cue in dialogue),
                        *((cue, cue.music_duck_db) for cue in source_sound if cue.music_duck_db)]:
         start, end = cue.at, cue.at + cue.duration
         terms.append(f"{level:.2f}*max(0,min(1,min((t-{start-.16:.6f})/0.16,({end+.32:.6f}-t)/0.32)))")
@@ -327,24 +351,28 @@ def _finish(settings, source, film, music_path, request, duration, picture, scra
 
     stems = []
     for cue, audio_path, role in [
-        (request.music, music_path, "music"),
+        *((cue, music_path, "music") for cue in request.score),
         *((cue, film, "dialogue") for cue in request.dialogue),
         *((cue, film, "source_sound") for cue in request.source_sound),
     ]:
         args += ["-ss", f"{cue.start_sec:.6f}", "-t", f"{cue.duration:.6f}",
                  *_MEDIA_INPUT, "-i", str(audio_path)]
         # Apply ducking after delay so its time variable uses the output clock.
-        fade = min(cue.duration / 3, {"music": .25, "dialogue": .055, "source_sound": .16}[role])
+        if isinstance(cue, ScoreCue):
+            attack = min(cue.duration / 3, cue.fade_in_sec)
+            release = min(cue.duration / 3, cue.fade_out_sec)
+        else:
+            attack = release = min(cue.duration / 3, .055 if role == "dialogue" else .16)
         gain = 10 ** (cue.gain_db / 20)
         voice = (
             ",highpass=f=85,lowpass=f=9000,"
             "acompressor=threshold=0.04:ratio=3:attack=12:release=120:makeup=2.4"
         ) if role == "dialogue" else ""
-        duck = _duck(request.dialogue, request.source_sound) if role == "music" else ""
+        duck = _duck(request.dialogue, request.source_sound, cue.dialogue_duck_db) if role == "music" else ""
         label = f"audio{index}"
         filters.append(
             f"[{index}:a:0]aresample=48000,aformat=channel_layouts=stereo{voice},"
-            f"afade=d={fade:.6f},afade=t=out:st={cue.duration-fade:.6f}:d={fade:.6f},"
+            f"afade=d={attack:.6f},afade=t=out:st={cue.duration-release:.6f}:d={release:.6f},"
             f"adelay={round(cue.at*1000)}:all=1,volume='{gain:.7f}{duck}':eval=frame[{label}]"
         )
         stems.append(f"[{label}]")

@@ -98,3 +98,39 @@ def test_trailer_route_mixes_and_renders_out_of_order(client, sample_video_path,
     samples = np.frombuffer(raw, dtype="<f4")
     frequencies = abs(np.fft.rfft(samples * np.hanning(len(samples))))
     assert frequencies[108:114].max() > 0.2
+
+
+def test_score_break_preserves_quiet_and_returns_on_output_clock(client, sample_video_path, tmp_path):
+    response = client.post("/api/sources/ingest-local", json={
+        "file_path": str(sample_video_path), "permission_verified": True, "auto_transcribe": False,
+    })
+    source_id = response.json()["source"]["id"]
+    route = f"/api/sources/{source_id}"
+    request = {
+        "concept": "Pause before the response",
+        "shots": [{"start_sec": 0, "end_sec": 1.5, "reason": "Question"},
+                  {"start_sec": 4, "end_sec": 6, "reason": "Answer"}],
+        "music_source_id": source_id,
+        "music": {"at": 0, "start_sec": 0.1, "end_sec": 1.1, "reason": "Lead"},
+        "music_returns": [{"at": 2, "start_sec": 4, "end_sec": 5.5, "fade_in_sec": 0.01,
+                           "reason": "Downbeat after pause"}],
+    }
+    plan = client.post(f"{route}/trailer-plan", json=request)
+    assert plan.status_code == 200, plan.text
+    events = plan.json()["timeline"]["editorial_events"]
+    assert [(e["start"], e["end"]) for e in events if e["kind"] == "sound"] == [(0, 1), (2, 3.5)]
+    response = client.post(f"{route}/trailer-render", json=request)
+    assert response.status_code == 200, response.text[:500]
+    output = tmp_path / "pause.mp4"
+    output.write_bytes(response.content)
+    pcm = np.frombuffer(subprocess.check_output([
+        "ffmpeg", "-v", "error", "-i", str(output), "-ac", "1", "-ar", "16000", "-f", "f32le", "-",
+    ]), dtype="<f4")
+    assert abs(pcm[18000:30000]).max() < 0.001
+    assert abs(pcm[32320:33000]).max() > 0.05
+    for start, hz in [(0.25, 440), (2.25, 554)]:
+        window = pcm[int(start * 16000):int(start * 16000) + 8000]
+        assert np.argmax(abs(np.fft.rfft(window))) * 2 == hz
+    for invalid in ({"at": 0.5}, {"start_sec": 6.5, "end_sec": 8}, {"at": 3}):
+        bad = {**request, "music_returns": [{**request["music_returns"][0], **invalid}]}
+        assert client.post(f"{route}/trailer-plan", json=bad).status_code in (400, 422)
