@@ -1,0 +1,645 @@
+from __future__ import annotations
+
+import ast
+import json
+from pathlib import Path
+import shutil
+import subprocess
+
+import cv2
+import numpy as np
+from PIL import Image
+from pydantic import ValidationError
+import pytest
+
+from clipflow.core.dialogue_direction import plan_editorial_events
+from clipflow.core.graphics_timeline import (
+    EditorialEvent,
+    GraphicsTimeline,
+    MotionKeyframe,
+    MotionTrack,
+)
+from clipflow.core.motion_layers import (
+    apply_mask_wipe,
+    render_analytical_ledger,
+    render_editorial_stage_header,
+    render_numeric_counter_strip,
+)
+from clipflow.core.podcast_canvas import (
+    apply_behind_subject_title,
+    caption_lanes,
+    compose_podcast,
+    shade_behind_glyphs,
+)
+from clipflow.core.podcast_director import PodcastShot
+from clipflow.core.sound_design import SoundDesignConfig, plan_sfx_events
+from clipflow.core.typography import (
+    group_semantic_phrases,
+    render_editorial_subtitle_strip,
+    repair_word_timings,
+)
+from clipflow.core.vox_graphics import (
+    plan_analytical_pillars,
+    plan_numeric_anchors,
+    plan_offer_terms,
+)
+from clipflow.db.models import Campaign, MomentCandidate, TranscriptSegment
+from clipflow.services.director import EditingDirector
+from clipflow.services.editor import KeepSegment
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _make_synthetic_video(path: Path, width: int = 640, height: int = 360, n_frames: int = 24) -> None:
+    writer = cv2.VideoWriter(
+        str(path),
+        cv2.VideoWriter_fourcc(*"mp4v"),
+        24.0,
+        (width, height),
+    )
+    assert writer.isOpened(), f"Failed to open VideoWriter for {path}"
+    try:
+        frame = np.full((height, width, 3), 24, dtype=np.uint8)
+        # Left and right bright subject patches
+        frame[60:240, 100:220] = (90, 110, 130)
+        frame[60:240, 420:540] = (120, 100, 80)
+        for _ in range(n_frames):
+            writer.write(frame)
+    finally:
+        writer.release()
+
+
+def test_repair_word_timings_monotonic_cluster_and_group_compat():
+    # 4 clustered 0ms tokens at identical timestamp plus an overlapping short token
+    raw_words = [
+        {"word": "Opening", "start": 0.10, "end": 0.45},
+        {"word": "to", "start": 0.50, "end": 0.50},
+        {"word": "the", "start": 0.50, "end": 0.50},
+        {"word": "next", "start": 0.50, "end": 0.50},
+        {"word": "level", "start": 0.50, "end": 0.50},
+        {"word": "now.", "start": 1.25, "end": 1.65},
+    ]
+    repaired = repair_word_timings(raw_words, min_duration_sec=0.12, max_end_sec=2.0)
+    assert len(repaired) == len(raw_words)
+    for idx, w in enumerate(repaired):
+        assert w["end"] > w["start"]
+        if idx > 0:
+            assert w["start"] >= repaired[idx - 1]["end"]
+    # Clustered tokens should all receive meaningful positive duration and never exceed max_end_sec
+    assert repaired[-1]["end"] <= 2.0
+
+    # GraphicsTimeline must accept repaired words with zero ValidationError
+    tl = GraphicsTimeline(
+        source_ranges=[(10.0, 12.0)],
+        plate_duration_sec=2.0,
+        captions_override=[
+            {"word": w["word"], "start": w["start"], "end": w["end"]} for w in repaired
+        ],
+    )
+    assert len(tl.captions_override) == len(raw_words)
+
+    # Backward compatibility: group_semantic_phrases preserves positive intervals (0.06, 0.09)
+    fast_words = [
+        {"word": "I", "start": 0.01, "end": 0.12},
+        {"word": "do", "start": 0.06, "end": 0.09},
+        {"word": "agree.", "start": 0.34, "end": 0.62},
+    ]
+    cues = group_semantic_phrases(fast_words, style="studio_podcast")
+    assert [(c["start"], c["end"]) for c in cues] == [(0.01, 0.06), (0.06, 0.09), (0.34, 0.62)]
+
+    # group_semantic_phrases automatically repairs 0ms tokens in single-word mode
+    zero_cues = group_semantic_phrases(raw_words, style="modern_podcast", caption_mode="single_word")
+    assert len(zero_cues) == len(raw_words)
+    assert all(c["end"] > c["start"] for c in zero_cues)
+
+
+@pytest.mark.parametrize(
+    "prop, valid_vals, invalid_vals",
+    [
+        ("opacity", [0.0, 1.0], [-0.05, 1.05]),
+        ("reveal", [0.0, 0.5, 1.0], [-0.1, 1.2]),
+        ("wipe", [0.0, 1.0], [-0.01, 1.5]),
+        ("x", [-0.5, 0.5, 1.5], [-0.6, 1.6]),
+        ("y", [0.0, 1.2], [-0.8, 1.8]),
+        ("scale", [0.5, 1.45, 2.5], [0.4, 2.6]),
+        ("blur_px", [0.0, 6.5, 32.0], [-1.0, 35.0]),
+    ],
+)
+def test_motion_track_property_scoped_bounds(prop: str, valid_vals: list[float], invalid_vals: list[float]):
+    keys = [
+        MotionKeyframe(time=float(i), value=v, easing="in_out_cubic")
+        for i, v in enumerate(valid_vals)
+    ]
+    track = MotionTrack(property=prop, keys=keys)
+    assert track.at(-1.0) == pytest.approx(valid_vals[0])
+    assert track.at(99.0) == pytest.approx(valid_vals[-1])
+
+    for bad_v in invalid_vals:
+        with pytest.raises(ValidationError):
+            MotionTrack(property=prop, keys=[MotionKeyframe(time=0.0, value=bad_v)])
+
+    with pytest.raises(ValidationError):
+        MotionTrack(
+            property=prop,
+            keys=[
+                MotionKeyframe(time=1.0, value=valid_vals[0]),
+                MotionKeyframe(time=1.0, value=valid_vals[-1]),
+            ],
+        )
+
+
+def test_motion_layers_motion_offset_seekability():
+    # Create events on a 10s timeline, then trim with Keep 2 to 8 seconds (shifts start by -2, adds motion_offset)
+    header_ev = EditorialEvent(
+        kind="title",
+        start=1.0,
+        end=6.0,
+        decision="MARKET SHIFT",
+        reason="Context header",
+        motion=[
+            MotionTrack(
+                property="reveal",
+                keys=[MotionKeyframe(time=0.0, value=0.2), MotionKeyframe(time=2.0, value=1.0, easing="out_cubic")],
+            ),
+            MotionTrack(
+                property="opacity",
+                keys=[MotionKeyframe(time=0.0, value=1.0), MotionKeyframe(time=5.0, value=1.0)],
+            ),
+        ],
+        payload={"eyebrow": "CONTEXT", "headline": "MARKET SHIFT", "sublabel": "2025", "term_offset_sec": 0.4},
+    )
+    ledger_ev = EditorialEvent(
+        kind="ledger",
+        start=1.0,
+        end=6.0,
+        decision="Design · Scale",
+        reason="Parallel clauses",
+        motion=[
+            MotionTrack(
+                property="opacity",
+                keys=[MotionKeyframe(time=0.0, value=1.0), MotionKeyframe(time=5.0, value=1.0)],
+            )
+        ],
+        payload={
+            "nodes": [
+                {"label": "Design", "offset": 0.2},
+                {"label": "Scale", "offset": 1.4},
+            ]
+        },
+    )
+    counter_ev = EditorialEvent(
+        kind="diagram",
+        start=1.0,
+        end=6.0,
+        decision="$150M",
+        reason="Numeric counter",
+        motion=[
+            MotionTrack(
+                property="reveal",
+                keys=[MotionKeyframe(time=0.0, value=0.1), MotionKeyframe(time=2.0, value=1.0, easing="out_cubic")],
+            ),
+            MotionTrack(
+                property="opacity",
+                keys=[MotionKeyframe(time=0.0, value=1.0), MotionKeyframe(time=5.0, value=1.0)],
+            ),
+        ],
+        payload={
+            "variant": "counter",
+            "eyebrow": "KEY FIGURE",
+            "headline": "$150M",
+            "numeric_value": 150.0,
+            "prefix": "$",
+            "suffix": "M",
+        },
+    )
+    wipe_ev = EditorialEvent(
+        kind="transition",
+        start=1.5,
+        end=3.5,
+        decision="mask_wipe",
+        reason="Act transition",
+        motion=[
+            MotionTrack(
+                property="wipe",
+                keys=[MotionKeyframe(time=0.0, value=0.0), MotionKeyframe(time=2.0, value=1.0, easing="out_cubic")],
+            )
+        ],
+        payload={"wipe_direction": "vertical"},
+    )
+
+    tl = GraphicsTimeline(
+        source_ranges=[(0.0, 10.0)],
+        plate_duration_sec=10.0,
+        captions_override=[{"word": "ok", "start": 0.5, "end": 1.0}],
+        editorial_events=[header_ev, ledger_ev, counter_ev, wipe_ev],
+    )
+    trimmed = tl.edit("Keep 2 to 8 seconds")
+    t_orig = 2.6
+    t_trim = t_orig - 2.0
+
+    # Verify each motion_layers compositor yields identical pixels at t_orig vs t_trim after trim
+    orig_evs = {ev.kind: ev for ev in tl.editorial_events}
+    trim_evs = {ev.kind: ev for ev in trimmed.editorial_events}
+    assert trim_evs["title"].motion_offset == pytest.approx(1.0)
+    assert trim_evs["transition"].motion_offset == pytest.approx(0.5)
+
+    h1 = render_editorial_stage_header(orig_evs["title"], t_orig, 540, 960)
+    h2 = render_editorial_stage_header(trim_evs["title"], t_trim, 540, 960)
+    assert h1 is not None and h2 is not None
+    assert np.array_equal(np.array(h1), np.array(h2))
+
+    l1 = render_analytical_ledger(orig_evs["ledger"], t_orig, 540, 960)
+    l2 = render_analytical_ledger(trim_evs["ledger"], t_trim, 540, 960)
+    assert l1 is not None and l2 is not None
+    assert np.array_equal(np.array(l1), np.array(l2))
+
+    c1 = render_numeric_counter_strip(orig_evs["diagram"], t_orig, 540, 960, variant="counter")
+    c2 = render_numeric_counter_strip(trim_evs["diagram"], t_trim, 540, 960, variant="counter")
+    assert c1 is not None and c2 is not None
+    assert np.array_equal(np.array(c1), np.array(c2))
+
+    prev_f = np.full((320, 180, 3), 20, dtype=np.uint8)
+    next_f = np.full((320, 180, 3), 220, dtype=np.uint8)
+    w1 = apply_mask_wipe(prev_f, next_f, orig_evs["transition"], t_out=t_orig)
+    w2 = apply_mask_wipe(prev_f, next_f, trim_evs["transition"], t_out=t_trim)
+    assert np.array_equal(w1, w2)
+
+
+def test_wide_framing_modes_and_caption_lanes_gating(tmp_path: Path):
+    vid = tmp_path / "two_face.mp4"
+    _make_synthetic_video(vid, width=640, height=360, n_frames=24)
+
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    frame[:, :320] = (180, 60, 40)   # left subject blue-ish
+    frame[:, 320:] = (40, 160, 190)  # right subject amber-ish
+    frame[306:, :] = (12, 12, 12)    # lower banner strip (top_pct=0.85)
+
+    # 1. dual_stack vs 1-face demotion guard
+    shot_wide = PodcastShot(0.0, 1.0, "wide_twoshot", 0.5, 1.0, 1.0, 1.0, "wide")
+    plan_two = {
+        "banner": {"detected": False, "banner_top_pct": 1.0},
+        "speaker_samples": [(0.5, True, [(0.22, 0.42, 0.25, 0.05), (0.78, 0.42, 0.25, 0.04)])],
+        "face_centers": [(0.22, 0.42, 0.25), (0.78, 0.42, 0.25)],
+        "shots": [shot_wide],
+    }
+    dual_canvas = compose_podcast(frame, plan_two, shot_wide, 360, 640, t_out=0.5, wide_framing_mode="dual_stack")
+    assert dual_canvas[160, 180, 0] > 120  # top panel from left speaker
+    assert dual_canvas[480, 180, 2] > 120  # bottom panel from right speaker
+
+    # 1-face demotion guard: wide_twoshot with only 1 live face must NOT split 50/50
+    plan_one = {
+        "banner": {"detected": False, "banner_top_pct": 1.0},
+        "speaker_samples": [(0.5, True, [(0.22, 0.42, 0.25, 0.05)])],
+        "shots": [shot_wide],
+    }
+    demoted_canvas = compose_podcast(frame, plan_one, shot_wide, 360, 640, t_out=0.5, wide_framing_mode="dual_stack")
+    # Single full panel from left half => bottom half also has left-speaker color, not dark divider
+    assert demoted_canvas[320, 180, 0] > 120
+    assert demoted_canvas[480, 180, 0] > 120
+
+    # 2. editorial_stage: charcoal margins + dual-face span protection + protected_bottom awareness
+    plan_banner = {
+        **plan_two,
+        "banner": {"detected": True, "banner_top_pct": 0.85},
+    }
+    stage_canvas = compose_podcast(frame, plan_banner, shot_wide, 360, 640, t_out=0.5, wide_framing_mode="editorial_stage")
+    # Top 19% margin is charcoal (#111214 = BGR 20, 18, 17)
+    assert np.all(stage_canvas[25, 180] == (20, 18, 17))
+    # Both left and right colors remain visible inside centered stage viewport
+    stage_mid = stage_canvas[260]
+    assert np.any(stage_mid[:, 0] > 140) and np.any(stage_mid[:, 2] > 140)
+    # Protected bottom banner area preserved
+    assert np.mean(stage_canvas[560:630]) < 25
+
+    # 3. kinetic_rack: pan + directional horizontal blur via MotionTrack
+    sharp_frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    sharp_frame[:, 300:304] = (255, 255, 255)
+    cam_ev = EditorialEvent(
+        kind="camera",
+        start=0.0,
+        end=1.0,
+        decision="kinetic_rack:wide_twoshot",
+        reason="Pan test",
+        motion=[
+            MotionTrack(property="x", keys=[MotionKeyframe(time=0.0, value=0.47), MotionKeyframe(time=1.0, value=0.47)]),
+            MotionTrack(property="scale", keys=[MotionKeyframe(time=0.0, value=1.0)]),
+            MotionTrack(property="blur_px", keys=[MotionKeyframe(time=0.0, value=0.0), MotionKeyframe(time=0.5, value=12.0)]),
+        ],
+    )
+    plan_rack = {
+        "banner": {"detected": False, "banner_top_pct": 1.0},
+        "speaker_samples": [(0.5, True, [(0.22, 0.42, 0.25, 0.05), (0.78, 0.42, 0.25, 0.04)])],
+        "shots": [shot_wide],
+        "camera_events": [cam_ev],
+    }
+    rack_sharp = compose_podcast(sharp_frame, plan_rack, shot_wide, 360, 640, t_out=0.0, wide_framing_mode="kinetic_rack")
+    rack_blurred = compose_podcast(sharp_frame, plan_rack, shot_wide, 360, 640, t_out=0.5, wide_framing_mode="kinetic_rack")
+    assert rack_sharp.max() > 240
+    assert rack_blurred.max() < rack_sharp.max() - 30  # horizontal blur spreads peak energy
+
+    # 4. caption_lanes gating across dual_stack, editorial_stage, kinetic_rack, and portrait closeups
+    segs = [KeepSegment(0.0, 1.0, 0.0, 1.0)]
+    shot_left = PodcastShot(0.0, 1.0, "left_closeup", 0.22, 1.0, 1.0, 1.0, "left")
+
+    lanes_dual = caption_lanes(vid, plan_two, segs, wide_framing_mode="dual_stack")
+    assert lanes_dual[shot_wide] in {0.46, 0.48, 0.50}
+
+    lanes_stage = caption_lanes(vid, plan_two, segs, wide_framing_mode="editorial_stage")
+    assert lanes_stage[shot_wide] == pytest.approx(0.740)
+
+    lanes_rack = caption_lanes(vid, plan_rack, segs, wide_framing_mode="kinetic_rack")
+    assert 0.68 <= lanes_rack[shot_wide] <= 0.748
+
+    plan_closeup = {
+        "banner": {"detected": False, "banner_top_pct": 1.0},
+        "speaker_samples": [(0.5, True, [(0.22, 0.42, 0.28, 0.05)])],
+        "face_centers": [(0.22, 0.42, 0.28)],
+        "shots": [shot_left],
+    }
+    lanes_close = caption_lanes(vid, plan_closeup, segs, wide_framing_mode="dual_stack")
+    assert 0.68 <= lanes_close[shot_left] <= 0.748
+
+
+def test_shade_behind_glyphs_bounded_contrast_and_behind_subject_occlusion_guard():
+    # Pure white canvas -> darkening must stay <= 40% (remaining luminance >= 60% of 255 = 153)
+    canvas = np.full((640, 360, 3), 255, dtype=np.uint8)
+    inverse = np.full((80, 180, 3), 255, dtype=np.uint8)
+    inverse[20:60, 40:140] = 0  # glyph ink region
+    overlay = (90, 420, np.zeros((80, 180, 3), np.uint8), inverse)
+    shade_behind_glyphs(canvas, overlay, 0)
+    min_val = int(canvas.min())
+    assert min_val >= int(255 * 0.59)  # <= 40% darkening
+    assert min_val < 220  # still provides contrast scrim over white patch
+
+    # apply_behind_subject_title occlusion guard: face_w_ratio > 0.40 skips cleanly
+    base = np.full((320, 180, 3), 80, dtype=np.uint8)
+    title_rgba = np.zeros((320, 180, 4), dtype=np.uint8)
+    title_rgba[40:120, 30:150] = (255, 255, 255, 255)  # text_w = 120px
+    # face_w_ratio = (0.38 * 0.78 * 180) / 120 = 0.4446 > 0.40 -> must skip unchanged
+    out_skipped = apply_behind_subject_title(base.copy(), title_rgba, face_box=(0.5, 0.4, 0.38))
+    assert np.array_equal(out_skipped, base)
+
+
+def test_generalized_offer_and_analytical_extractors_and_zero_hardcoded_literals():
+    # Generalized "offer of 350 million pounds" + alternative "offered for 120 million dollars"
+    words_of = [
+        {"word": text, "start": i * 0.4, "end": i * 0.4 + 0.25}
+        for i, text in enumerate(
+            "They turned down an offer of 350 million pounds for two years yesterday.".split()
+        )
+    ]
+    offer = plan_offer_terms(words_of, duration=10.0)
+    assert offer is not None
+    assert offer.headline == "£350m"
+    assert offer.sublabel == "2 years"
+    assert offer.start_sec == pytest.approx(6 * 0.4)  # starts on "350"
+    assert offer.sharing_sec == pytest.approx(10 * 0.4)  # reveals on "two"
+
+    anchors = plan_numeric_anchors(words_of, duration=10.0)
+    assert any(ev.kind == "diagram" and "350M" in ev.payload.get("headline", "") for ev in anchors)
+
+    words_for = [
+        {"word": text, "start": i * 0.4, "end": i * 0.4 + 0.25}
+        for i, text in enumerate(
+            "The studio offered for 120 million dollars across three seasons.".split()
+        )
+    ]
+    offer2 = plan_offer_terms(words_for, duration=10.0)
+    assert offer2 is not None and offer2.headline == "$120m" and offer2.sublabel == "3 seasons"
+
+    # Generic parallel clause analytical pillars (completely unrelated to sports)
+    parallel_words = [
+        {"word": text, "start": i * 0.35, "end": i * 0.35 + 0.28}
+        for i, text in enumerate(
+            "I want to build resilient compilers, I want to ship open tools, and keep latency predictable.".split()
+        )
+    ]
+    pillars_a = plan_analytical_pillars(parallel_words, duration=12.0)
+    assert len(pillars_a) == 1
+    assert pillars_a[0].kind == "ledger"
+    assert len(pillars_a[0].payload.get("nodes", [])) >= 2
+
+    # Generic temporal duration milestones
+    milestone_words = [
+        {"word": text, "start": i * 0.45, "end": i * 0.45 + 0.3}
+        for i, text in enumerate(
+            "After Northstar Labs 4 years I joined Meridian Bio 3 years later.".split()
+        )
+    ]
+    pillars_b = plan_analytical_pillars(milestone_words, duration=12.0)
+    assert len(pillars_b) == 1
+    assert pillars_b[0].payload.get("pattern") == "temporal_milestones"
+    labels = [n["label"] for n in pillars_b[0].payload["nodes"]]
+    assert "Northstar Labs" in labels and "Meridian Bio" in labels
+
+    # Zero hardcoded Ronaldo / held-out literal strings in backend/clipflow/{core,services}/*.py
+    banned = ("ronaldo", "cristiano", "piers", "al nassr", "nassr", "sporting", "manchester", "350 million")
+    for folder in ("core", "services"):
+        for py_file in (REPO_ROOT / "backend" / "clipflow" / folder).glob("*.py"):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"))
+            literals = [
+                node.value.lower()
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Constant) and isinstance(node.value, str)
+            ]
+            for lit in literals:
+                for term in banned:
+                    assert term not in lit, f"Banned literal {term!r} found in {py_file}"
+
+
+def test_sound_design_round_trip_and_director_anti_cliche():
+    raw = {
+        "sound_design_enabled": True,
+        "ambient_bed_windows": [[1.5, 4.25], [6.0, 9.5], [5.0, 3.0], ["bad", 2.0]],
+        "structural_sfx_only": True,
+        "structural_sfx_events": [
+            {"t": 2.0, "name": "click", "gain_db": -28.0},
+            {"t": 4.0, "name": "invalid_sfx", "gain_db": -20.0},
+        ],
+    }
+    cfg = SoundDesignConfig.from_dict(raw)
+    assert cfg.ambient_bed_windows == [(1.5, 4.25), (6.0, 9.5)]
+    assert cfg.structural_sfx_only is True
+    assert cfg.structural_sfx_events == [{"t": 2.0, "name": "click", "gain_db": -28.0}]
+
+    rt = SoundDesignConfig.from_dict(cfg.to_dict())
+    assert rt.ambient_bed_windows == cfg.ambient_bed_windows
+    assert rt.structural_sfx_only is True
+    assert rt.structural_sfx_events == cfg.structural_sfx_events
+
+    # structural_sfx_only suppresses generic riser/film_burn/swoosh
+    planned = plan_sfx_events(
+        duration_sec=10.0,
+        cut_times=[3.0, 7.0],
+        beat_times=[2.0, 5.0],
+        has_hook=True,
+        cfg=rt,
+    )
+    assert planned == [{"t": 2.0, "name": "click", "gain_db": -28.0}]
+
+    # EditingDirector suppresses film burns & unmotivated SFX on podcast/interview story/emotional moments
+    director = EditingDirector()
+    for cat in ("podcast", "interview"):
+        for m_cat in ("story", "emotional"):
+            camp = Campaign(title=f"Daily {cat}", content_category=cat)
+            mom = MomentCandidate(
+                source_id=1,
+                start_sec=0.0,
+                end_sec=20.0,
+                duration_sec=20.0,
+                category=m_cat,
+                verbatim_transcript="I remember making that hard decision.",
+            )
+            dec = director.direct_clip(campaign=camp, moment=mom)
+            assert dec.effects.film_burn_intensity == 0.0
+            assert dec.effects.light_leak_intensity == 0.0
+            assert dec.effects.fade_transition_sec == 0.0
+            assert dec.sound.sound_design_enabled is False
+
+
+def test_single_word_parity_minimalist_and_modern_podcast(container, sample_video_path: Path):
+    words = [{"word": "Clarity", "start": 0.2, "end": 0.8}]
+
+    for style in ("minimalist", "modern_podcast"):
+        cues = group_semantic_phrases(words, style=style, caption_mode="auto")
+        assert len(cues) == 1 and cues[0]["single"] is True
+
+        img, y_shift = render_editorial_subtitle_strip(
+            1080,
+            128,
+            cues[0]["words"],
+            0,
+            style,
+            56,
+            "#F8FAFC",
+            "#D4F44B",
+            safe_left=72,
+            safe_right=1008,
+        )
+        assert y_shift == 0
+        arr = np.array(img)
+        alpha_mask = arr[:, :, 3] > 180
+        assert np.any(alpha_mask)
+        # Clean warm ivory output (no neon lime #D4F44B fill on normal words)
+        mean_rgb = arr[alpha_mask, :3].mean(axis=0)
+        assert mean_rgb[0] > 210 and mean_rgb[1] > 210 and mean_rgb[2] > 200
+
+    # Browser parity: frames.cjs syntax & single-word optical-baseline contract
+    node_bin = shutil.which("node")
+    frames_cjs = REPO_ROOT / "graphics" / "frames.cjs"
+    assert frames_cjs.exists()
+    if node_bin:
+        proc = subprocess.run([node_bin, "--check", str(frames_cjs)], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+    frames_src = frames_cjs.read_text(encoding="utf-8")
+    for style in ("minimalist", "modern_podcast"):
+        assert f"'{style}'" in frames_src
+    assert "align-items: baseline" in frames_src
+
+    # EditorService.render_preview_frame parity for minimalist and modern_podcast
+    ing = container.ingestion.ingest_local_file(sample_video_path, permission_verified=True)
+    source_id = ing["source"]["id"]
+    with container.db.session() as session:
+        session.add(
+            TranscriptSegment(
+                source_id=source_id,
+                segment_index=0,
+                start_sec=0.1,
+                end_sec=4.0,
+                text="Clarity drives better decisions.",
+                words_json=json.dumps(
+                    [
+                        {"word": "Clarity", "start": 0.2, "end": 0.8},
+                        {"word": "drives", "start": 0.8, "end": 1.3},
+                        {"word": "better", "start": 1.3, "end": 1.8},
+                        {"word": "decisions.", "start": 3.3, "end": 3.9},
+                    ]
+                ),
+            )
+        )
+    clip = container.editor.create_clip_from_moment(
+        source_id=source_id,
+        title="Preview Parity",
+        trim_start_sec=0.0,
+        trim_end_sec=4.5,
+    )
+    for style in ("minimalist", "modern_podcast"):
+        jpeg_bytes = container.editor.render_preview_frame(
+            clip["id"],
+            time_offset_sec=0.4,
+            subtitle_style=style,
+            preview_text="Clarity",
+            preview_width=360,
+        )
+        assert jpeg_bytes[:2] == b"\xff\xd8" and len(jpeg_bytes) > 4000
+
+
+def test_editor_sub_strip_clamping_and_universal_editorial_plan(container, sample_video_path: Path):
+    ing = container.ingestion.ingest_local_file(sample_video_path, permission_verified=True)
+    source_id = ing["source"]["id"]
+    container.ingestion.ensure_audio_cached(source_id)
+
+    with container.db.session() as session:
+        session.add(
+            TranscriptSegment(
+                source_id=source_id,
+                segment_index=0,
+                start_sec=0.1,
+                end_sec=4.6,
+                text="They received an offer of 350 million pounds for two years.",
+                words_json=json.dumps(
+                    [
+                        {"word": "They", "start": 0.2, "end": 0.5},
+                        {"word": "received", "start": 0.5, "end": 0.9},
+                        {"word": "an", "start": 0.9, "end": 1.05},
+                        {"word": "offer", "start": 1.05, "end": 1.3},
+                        {"word": "of", "start": 1.3, "end": 1.4},
+                        {"word": "350", "start": 3.2, "end": 3.5},
+                        {"word": "million", "start": 3.5, "end": 3.8},
+                        {"word": "pounds", "start": 3.8, "end": 4.1},
+                        {"word": "for", "start": 4.1, "end": 4.25},
+                        {"word": "two", "start": 4.25, "end": 4.4},
+                        {"word": "years.", "start": 4.4, "end": 4.6},
+                    ]
+                ),
+            )
+        )
+
+    camp = container.campaigns.create_campaign(
+        {
+            "title": "Universal Editorial Plan Check",
+            "platform": "instagram_reels",
+            "min_clip_duration_sec": 3,
+            "max_clip_duration_sec": 60,
+        }
+    )
+    clip = container.editor.create_clip_from_moment(
+        source_id=source_id,
+        campaign_id=camp["id"],
+        title="Editorial Plan Parity",
+        trim_start_sec=0.0,
+        trim_end_sec=5.0,
+    )
+    # Use non-studio_podcast style (cinematic_editorial) + y=0.740 under instagram_reels
+    container.review.update_clip(
+        clip["id"],
+        {
+            "style_overrides": {
+                "subtitle_style": "cinematic_editorial",
+                "subtitle_position_y_pct": 0.740,
+            }
+        },
+    )
+    res = container.editor.render_clip(clip["id"], quality="draft")
+    out_path = Path(res["output_video_path"])
+    assert out_path.exists()
+
+    # Universal editorial_plan emitted even for non-studio_podcast style
+    ep = res.get("editorial_plan")
+    assert ep is not None
+    tl = GraphicsTimeline.model_validate(ep)
+    assert tl.subtitle_style == "cinematic_editorial"
+    # sub_strip_h=128 preserves y=0.740 without silent clamping to ~0.698
+    assert tl.subtitle_position_y_pct == pytest.approx(0.740, abs=0.015)
+    assert any(ev.kind == "diagram" for ev in tl.editorial_events)
+    assert any(ev.kind == "color" for ev in tl.editorial_events)
