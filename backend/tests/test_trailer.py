@@ -168,3 +168,52 @@ def test_score_break_preserves_quiet_and_returns_on_output_clock(client, sample_
     for invalid in ({"at": 0.5}, {"start_sec": 6.5, "end_sec": 8}, {"at": 3}):
         bad = {**request, "music_returns": [{**request["music_returns"][0], **invalid}]}
         assert client.post(f"{route}/trailer-plan", json=bad).status_code in (400, 422)
+
+
+def test_encoded_transition_windows_and_overlapping_stereo_effects(client, sample_video_path, tmp_path):
+    result = client.post("/api/sources/ingest-local", json={
+        "file_path": str(sample_video_path), "permission_verified": True, "auto_transcribe": False,
+    })
+    source_id = result.json()["source"]["id"]
+    route = f"/api/sources/{source_id}/trailer"
+    request = {
+        "concept": "Two sides of a splice",
+        "shots": [{"start_sec": .5, "end_sec": 2.5, "reason": "Blue"},
+                  {"start_sec": 4, "end_sec": 6, "reason": "Red"}],
+        "music_source_id": source_id,
+        "music": {"at": 0, "start_sec": 1.8, "end_sec": 3.0, "reason": "Quiet bed"},
+        "optical_effects": [
+            {"at": .4, "duration": .6, "kind": "light_leak", "reason": "Exposure"},
+            {"at": 1.7, "duration": .6, "kind": "gate", "reason": "Roll into the next frame"},
+        ],
+        "sound_effects": [
+            {"at": 1.95, "kind": "projector", "pan": -1, "reason": "Motor"},
+            {"at": 2.1, "kind": "shutter", "pan": 1, "reason": "Shutter"},
+        ],
+    }
+    invalid = {**request, "optical_effects": request["optical_effects"] * 2}
+    assert client.post(route + "-plan", json=invalid).status_code in (400, 422)
+    response = client.post(route + "-render", json=request)
+    assert response.status_code == 200, response.text[:500]
+    movie = tmp_path / "optics.mp4"
+    movie.write_bytes(response.content)
+    rgb = np.frombuffer(subprocess.check_output([
+        "ffmpeg", "-v", "error", "-i", str(movie), "-vf", "scale=48:28,format=rgb24",
+        "-f", "rawvideo", "-",
+    ]), dtype=np.uint8).reshape(-1, 28, 48, 3)
+    assert len(rgb) == 120
+    # An exposed image appears only inside the planned window, then blue returns.
+    assert rgb[21, :, :, 0].mean() > rgb[5, :, :, 0].mean() + 30
+    assert np.abs(rgb[5].astype(float) - rgb[38]).mean() < 4
+    # Actual outgoing and incoming frames share the screen during the mechanical pull.
+    assert rgb[59, 3, 20, 2] > rgb[59, 3, 20, 0]
+    assert rgb[59, -3, 20, 0] > rgb[59, -3, 20, 2]
+    assert rgb[80, :, :, 0].mean() > 100
+    stereo = np.frombuffer(subprocess.check_output([
+        "ffmpeg", "-v", "error", "-i", str(movie), "-ar", "48000", "-ac", "2", "-f", "f32le", "-",
+    ]), dtype="<f4").reshape(-1, 2)
+    assert abs(stereo[48000:90000]).max() < .001
+    peak = abs(stereo[101000:110000]).max(axis=0)
+    assert np.all(peak > .02)
+    tail = abs(stereo[120000:140000]).max(axis=0)
+    assert tail[0] > .03 and tail[1] < .005

@@ -132,3 +132,9 @@ The later part of the rejected *In the Picture* repeatedly returned to a dark au
 The normal trailer planner and renderer support a measured midtone adjustment, a staggered two-line credit and up to two side portraits. The portrait inserts are prepared serially, then composited on the output frame clock. The request supplies the editorial choices, including where to crop. All media stays local.
 
 For review, the first 540p draft exposed a jump on the porch, stray source cuts and a repeated party passage. The first 1080p pass exposed an accidental source credit around 48.30 s. The corrected recipe moves the traffic shot to 111.00 s in the source. The local plan and previous passes remain under `data/trailer/callback/`. The trailer and universal creative suites passed 13 tests, including a frame-by-frame check of independently timed left and right panels in an actual encoded fixture.
+
+### After Hours · optical transitions and stereo Foley
+
+The preceding portrait version finished its full regression run with 128 passing tests. The next cut keeps its approved story structure and adds reusable transition windows, stereo layering and individual portrait brightness control through the trailer API. The new 1080p local review file is `data/trailer/encore/dont-you-forget-it-after-hours-1080p.mp4`. Its editable request lives alongside it in the plan JSON. The prior version stays in `data/trailer/callback/`. No media was added to Git.
+
+For this revision 14 focused tests passed in 16.23 seconds, including a real rendered test of the film pull, light exposure, isolated channels and overlap. The earlier full-suite result predates these FX changes. Review covered complete-stream decoding, levels, selected frame sequences around each effect, and comparison against the earlier dialogue and music return. The cut design and timing are authored. Direct listening and user approval of this version remain open. See TRAILER_EDITING.md for measurements and usage.

@@ -77,3 +77,27 @@ The trailer routes accept the following optional controls.
 | Title style `marquee` | Supply one display line or two lines separated by a newline. The shorter introductory row arrives first. The renderer fits each line independently with the bundled Montserrat font. |
 
 The film, song, local request and renders stay outside Git. The director exposes these controls through the trailer API. It does not infer the dramatic callback or select the actors for a split screen automatically.
+
+### Review of the 61-second local cut
+
+| Output time | Picture and sound check |
+| --- | --- |
+| 00:02.54 | The reverse angle on the child covers the shortened pause in the two-shot. |
+| 00:09.93 | The friend's line carries across the original monochrome credit. The local recognizer misheard the surname in the audio. The spoken track is unchanged and there is no generated subtitle. |
+| 00:15.64–00:17.52 | The second pass starts on an unobstructed step and changes from white boots to the double's stride. |
+| 00:33.24–00:46.21 | Hold on the actor. The music drops away for the whispered appraisal and his reply. It returns at 00:43.58 while the camera stays still. |
+| 00:48.30 | The first pass briefly included an unrelated credit. The corrected pass starts directly on moving traffic. |
+| 00:52.05–00:54.60 | Two portraits join the driver. All three wear shades. The left panel is visibly darker than the other two. |
+| 00:56.60 | The two-line title enters over one continuous road shot. |
+
+The corrected 1920×1080 render took 123.13 seconds on this M1. The prior full-resolution pass took 74.72 seconds. These are individual elapsed times with different source seeks and changing machine load. No speed improvement was established. FFmpeg decoded 1,465 frames and the AAC track through 61.103 seconds. Integrated loudness measured −14.7 LUFS and true peak measured −1.1 dBTP. Visual checks used frame sequences plus full-stream frame differences. Audio checks used decoded samples, loudness analysis and local transcription. Listening and artistic approval remain open.
+
+## After Hours sound and picture pass
+
+The follow-up preserves all 26 primary picture ranges, original dialogue, music entrances and widescreen composition. The new mix uses the supplied production audio and locally synthesized sounds. No audio, imagery or branding was lifted from the reference.
+
+The old television credit introduces a brief mechanical pull and projector. A real foot plant determines the first step. The car impact leads into the white stage. A double exposure links the projector-lit audience to the imagined role. The return to television uses the same sound as the opening credit. A final pass across moving cars leads to the three portraits.
+
+- The trailer API accepts optional `optical_effects`. Each uses `at` for onset, `duration`, `strength`, `kind` and an editorial `reason`. Center `gate`, `double_exposure`, `glint`, `bloom` and `light_leak` on a visual change. Start `recoil` on contact. Keep the windows disjoint. The renderer builds only the affected frames and protects the cut against nearby beat snapping.
+- Stereo `sound_effects` can overlap. Use `pan` from −1 to 1. The new sounds include `shutter`, `footfall`, `projector`, `pass_by`, `swell` and `downbeat`. The shared sound library supplies `whoosh`, `swoosh` and `film_burn`. The renderer mixes one floating-point stereo track before the master limiter. Each side portrait can now have its own `midtone_gamma` adjustment.
+- The 1080p pass rendered in 78.51 s on the local M1. This was a single run under different conditions from the preceding export. The full decode produced 1,465 frames and 61.103 s of audio and video. The mix measured −15.1 LUFS integrated and −1.7 dBTP. From 35.70 to 42.97 s both decoded versions measured −21.05 dBFS RMS. Over the 0.70 s starting at 43.57 s the new mix measured −19.69 versus −24.33 dBFS RMS. These measurements describe level, not perceived quality. Direct listening remains unverified.

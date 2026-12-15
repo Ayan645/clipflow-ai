@@ -4,7 +4,6 @@ from __future__ import annotations
 import math
 import subprocess
 import tempfile
-import wave
 from pathlib import Path
 from typing import Literal
 
@@ -16,6 +15,7 @@ from clipflow.config import Settings
 from clipflow.core.browser_graphics import render_environment
 from clipflow.core.graphics_timeline import EditorialEvent, GraphicsTimeline
 from clipflow.core.hardware import build_ffmpeg_encoder_args
+from clipflow.core.trailer_accents import OpticalAccent, SFX_LENGTH, optical_windows, sound_samples
 from clipflow.db.models import SourceMedia
 from clipflow.services.creative import (
     _MEDIA_INPUT,
@@ -42,6 +42,7 @@ class SidePanel(BaseModel):
     start_sec: float = Field(ge=0)
     duration: float = Field(ge=0.35, le=8)
     center_x: float = Field(default=0.5, ge=0, le=1)
+    midtone_gamma: float = Field(default=1.0, ge=0.85, le=1.25)
     reason: str = Field(min_length=1, max_length=200)
 
 
@@ -91,13 +92,15 @@ class TrailerTitle(BaseModel):
 class SoundAccent(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     at: float = Field(ge=0)
-    kind: Literal["impact", "sweep"]
-    gain_db: float = Field(default=-14, ge=-28, le=-8)
+    kind: Literal["impact", "sweep", "whoosh", "film_burn", "swoosh", "projector",
+                  "shutter", "pass_by", "footfall", "downbeat", "swell"]
+    gain_db: float = Field(default=-14, ge=-36, le=-6)
+    pan: float = Field(default=0, ge=-1, le=1)
     reason: str = Field(min_length=1, max_length=200)
 
     @property
     def duration(self) -> float:
-        return 0.55 if self.kind == "impact" else 0.75
+        return SFX_LENGTH[self.kind]
 
 
 class ExposureAccent(BaseModel):
@@ -119,7 +122,8 @@ class TrailerRequest(BaseModel):
     dialogue: list[AudioBeat] = Field(default_factory=list, max_length=8)
     source_sound: list[SourceSound] = Field(default_factory=list, max_length=8)
     titles: list[TrailerTitle] = Field(default_factory=list, max_length=4)
-    sound_effects: list[SoundAccent] = Field(default_factory=list, max_length=6)
+    sound_effects: list[SoundAccent] = Field(default_factory=list, max_length=28)
+    optical_effects: list[OpticalAccent] = Field(default_factory=list, max_length=10)
     exposure: list[ExposureAccent] = Field(default_factory=list, max_length=3)
     picture_fade_out_sec: float = Field(default=0, ge=0, le=2)
     midtone_gamma: float = Field(default=1.0, ge=0.85, le=1.25)
@@ -196,7 +200,11 @@ def _validate(source: SourceMedia, music_source: SourceMedia, request: TrailerRe
             raise ValueError("Audio ranges must fit both the media and the trailer.")
     if (request.dialogue or request.source_sound) and not source.has_audio:
         raise ValueError("Dialogue and source sound require audio in the film source.")
-    for events in (request.dialogue, request.source_sound, request.titles, request.exposure, request.sound_effects):
+    if any(cue.at + cue.duration > duration + 1e-6 for cue in request.sound_effects):
+        raise ValueError("Keep the full sound effect, including its tail, inside the trailer.")
+    if sum(cue.duration for cue in request.optical_effects) > 6:
+        raise ValueError("Limit optical effects to six seconds per trailer.")
+    for events in (request.dialogue, request.source_sound, request.titles, request.exposure, request.optical_effects):
         end = 0.0
         for cue in sorted(events, key=lambda item: item.at):
             if cue.at < end - 0.0001 or cue.at + cue.duration > duration:
@@ -222,6 +230,9 @@ def plan_trailer(settings: Settings, source: SourceMedia, music_source: SourceMe
             continue
         original = boundaries[index]
         if any(cue.at - 0.35 <= original <= cue.at + cue.duration + 0.35 for cue in request.dialogue):
+            continue
+        # A splice or double exposure relies on the pictures on each side of its cut.
+        if any(fx.at - .16 <= original <= fx.at + fx.duration + .16 for fx in request.optical_effects):
             continue
         # A quiet reaction or line between phrases must not drift into the song.
         phrase = next((cue for cue in request.score if cue.at <= original < cue.at + cue.duration), None)
@@ -269,6 +280,8 @@ def plan_trailer(settings: Settings, source: SourceMedia, music_source: SourceMe
         add("title", "Motion title", cue)
     for cue in request.sound_effects:
         add("sound", f"Procedural {cue.kind}", cue)
+    for cue in request.optical_effects:
+        add("transition", f"Optical {cue.kind}", cue)
     for cue in request.exposure:
         add("color", "Exposure accent", cue)
     if request.midtone_gamma != 1.0:
@@ -354,7 +367,9 @@ def _title_sprite(path: Path, cue: TrailerTitle, width: int, height: int, fonts:
     canvas.save(path)
 
 
-def _write_effect(path: Path, cue: SoundAccent) -> None:
+def _accent_samples(cue: SoundAccent) -> np.ndarray:
+    if cue.kind not in ("impact", "sweep"):
+        return sound_samples(cue.kind)
     sample_rate = 48000
     time = np.arange(round(cue.duration * sample_rate)) / sample_rate
     rng = np.random.default_rng(278)
@@ -364,9 +379,28 @@ def _write_effect(path: Path, cue: SoundAccent) -> None:
         samples = (0.72 * core + 0.44 * noise) * np.exp(-10 * time) * np.minimum(1, time / .007)
     else:
         samples = noise * np.sin(np.pi * time / cue.duration) ** 2
-    with wave.open(str(path), "wb") as handle:
-        handle.setparams((1, 2, sample_rate, 0, "NONE", "not compressed"))
-        handle.writeframes((32767 * np.clip(samples, -1, 1)).astype("<i2").tobytes())
+    # Match the former mono-to-stereo mix coefficient.
+    return np.column_stack((samples, samples)) / math.sqrt(2)
+
+
+def _write_accents(path: Path, cues: list[SoundAccent]) -> None:
+    """Sample-accurate stereo bus. Leave headroom for the sum until the master limiter."""
+    rate = 48000
+    count = max(round(cue.at*rate) + round(cue.duration*rate) for cue in cues)
+    bus = np.zeros((count, 2), dtype="<f4")
+    cache = {}
+    for cue in cues:
+        if cue.kind not in cache:
+            cache[cue.kind] = _accent_samples(cue)
+        stereo = cache[cue.kind]
+        start = round(cue.at*rate)
+        balance = np.sqrt([1-cue.pan, 1+cue.pan])
+        bus[start:start+len(stereo)] += stereo * (10**(cue.gain_db/20)) * balance
+    bus.tofile(path)
+
+
+def _midtone(gamma: float) -> str:
+    return f"lutyuv=y='16+219*pow(clip((val-16)/219,0,1),{1/gamma:.7f})'"
 
 
 def _duck(dialogue: list[AudioBeat], source_sound: list[SourceSound], dialogue_db: float = 18.0) -> str:
@@ -390,6 +424,16 @@ def _finish(settings, source, film, music_path, request, duration, picture, scra
     filters = []
     video = "0:v"
     index = 1
+    for raw, first, stop in optical_windows(picture, request.optical_effects, probe.fps, scratch):
+        args += ["-f", "rawvideo", "-pixel_format", "yuv420p", "-video_size",
+                 f"{probe.width}x{probe.height}", "-framerate", f"{probe.fps:.6f}", "-i", str(raw)]
+        filters.append(f"[{index}:v]setpts=PTS-STARTPTS+{first}/({probe.fps:.6f}*TB)[fx{index}]")
+        filters.append(
+            f"[{video}][fx{index}]overlay=enable='between(n,{first},{stop-1})':"
+            f"eof_action=pass:repeatlast=0[optical{index}]"
+        )
+        video = f"optical{index}"
+        index += 1
     for panel in request.side_panels:
         # Downscale serially so the compositor never needs three simultaneous 4K decoders.
         first = round(panel.at * probe.fps)
@@ -414,8 +458,9 @@ def _finish(settings, source, film, music_path, request, duration, picture, scra
         left = max(0, min(probe.width - width, left))
         dest = 0 if panel.side == "left" else probe.width - width
         edge = width - 2 if panel.side == "left" else 0
+        grade = _midtone(panel.midtone_gamma) + "," if panel.midtone_gamma != 1 else ""
         filters.append(
-            f"[{index}:v]crop={width}:ih:{left}:0,drawbox=x={edge}:y=0:w=2:h=ih:color=black:t=fill,"
+            f"[{index}:v]crop={width}:ih:{left}:0,{grade}drawbox=x={edge}:y=0:w=2:h=ih:color=black:t=fill,"
             f"setpts=PTS-STARTPTS+{first}/({probe.fps:.6f}*TB)[p{index}]"
         )
         filters.append(
@@ -426,8 +471,7 @@ def _finish(settings, source, film, music_path, request, duration, picture, scra
         index += 1
     if request.midtone_gamma != 1:
         # The sequence renderer supplies limited-range BT.709. Don't lift the letterbox.
-        filters.append(f"[{video}]lutyuv=y='16+219*pow(clip((val-16)/219,0,1),"
-                       f"{1/request.midtone_gamma:.7f})'[graded]")
+        filters.append(f"[{video}]{_midtone(request.midtone_gamma)}[graded]")
         video = "graded"
     if request.exposure:
         pulse = "+".join(f"{cue.strength:.6f}*max(0,1-abs((t-{cue.at:.6f})/{cue.duration:.6f}))"
@@ -497,17 +541,11 @@ def _finish(settings, source, film, music_path, request, duration, picture, scra
         )
         stems.append(f"[{label}]")
         index += 1
-    for cue in request.sound_effects:
-        fx = scratch / f"effect-{index}.wav"
-        _write_effect(fx, cue)
-        args += ["-i", str(fx)]
-        label = f"audio{index}"
-        filters.append(
-            f"[{index}:a]aformat=channel_layouts=stereo,volume={cue.gain_db}dB,"
-            f"adelay={round(cue.at*1000)}:all=1[{label}]"
-        )
-        stems.append(f"[{label}]")
-        index += 1
+    if request.sound_effects:
+        fx = scratch / "accents.f32le"
+        _write_accents(fx, request.sound_effects)
+        args += ["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", str(fx)]
+        stems.append(f"[{index}:a]")
     filters.append(
         f"{''.join(stems)}amix=inputs={len(stems)}:normalize=0:duration=longest,"
         "alimiter=limit=0.85:level=0:latency=1,apad[aout]"
