@@ -44,13 +44,19 @@ def test_trailer_route_mixes_and_renders_out_of_order(client, sample_video_path,
         "music_source_id": source_id,
         "music": {"at": 0, "start_sec": 1, "end_sec": 5, "gain_db": -7, "reason": "Bed"},
         "dialogue": [{"at": 0.2, "start_sec": 4.2, "end_sec": 5.25, "reason": "Dialogue"}],
-        "titles": [{"at": 2.3, "duration": 1.35, "text": "A new chapter", "reason": "Reveal"}],
+        "source_sound": [{"at": 3.2, "start_sec": 4.5, "end_sec": 5.15, "gain_db": 0,
+                          "music_duck_db": 10, "reason": "Let the room briefly come forward"}],
+        "titles": [{"at": 2.3, "duration": 1.35, "text": "A new chapter",
+                    "placement": "lower_left", "reason": "Leave the subject's space clear"}],
         "sound_effects": [{"at": 2, "kind": "impact", "reason": "Cut accent"}],
         "exposure": [{"at": 2, "reason": "Cut accent"}],
     }
     plan = client.post(f"{route}/trailer-plan", json=request)
     assert plan.status_code == 200, plan.text
-    assert plan.json()["timeline"]["source_ranges"] == [[4, 6], [0.5, 2.5]]
+    timeline = plan.json()["timeline"]
+    assert timeline["source_ranges"] == [[4, 6], [0.5, 2.5]]
+    assert any(event["decision"] == "Source ambience or practical effect" and event["start"] == 3.2
+               for event in timeline["editorial_events"])
     response = client.post(f"{route}/trailer-render", json=request)
     assert response.status_code == 200, response.text[:900]
     output = tmp_path / "trailer.mp4"
@@ -69,8 +75,10 @@ def test_trailer_route_mixes_and_renders_out_of_order(client, sample_video_path,
         "ffmpeg", "-v", "error", "-ss", "3.1", "-i", str(output),
         "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-",
     ])
-    rgb = np.frombuffer(pixels, dtype=np.uint8).reshape((-1, 3))
-    assert np.count_nonzero((rgb[:, 0] > 190) & (rgb[:, 1] > 160) & (rgb[:, 2] > 130)) > 500
+    rgb = np.frombuffer(pixels, dtype=np.uint8).reshape(540, 960, 3)
+    ivory = (rgb[:, :, 0] > 190) & (rgb[:, :, 1] > 160) & (rgb[:, :, 2] > 130)
+    assert np.count_nonzero(ivory[:, :480]) > 500
+    assert np.count_nonzero(ivory[:, 480:]) == 0
 
     # The fixture's 554 Hz dialogue must remain above its 440 Hz music bed.
     raw = subprocess.check_output([
@@ -80,3 +88,13 @@ def test_trailer_route_mixes_and_renders_out_of_order(client, sample_video_path,
     samples = np.frombuffer(raw, dtype="<f4")
     frequencies = abs(np.fft.rfft(samples * np.hanning(len(samples))))
     assert frequencies[108:114].max() > 3 * frequencies[86:91].max() > 0.01
+
+    # After the dialogue ends, the independently timed source sound brings in
+    # the higher tone again over the held music bed.
+    raw = subprocess.check_output([
+        "ffmpeg", "-v", "error", "-ss", "3.42", "-i", str(output),
+        "-t", "0.20", "-ac", "1", "-ar", "16000", "-f", "f32le", "-",
+    ])
+    samples = np.frombuffer(raw, dtype="<f4")
+    frequencies = abs(np.fft.rfft(samples * np.hanning(len(samples))))
+    assert frequencies[108:114].max() > 0.2

@@ -47,12 +47,17 @@ class AudioBeat(BaseModel):
         return self.end_sec - self.start_sec
 
 
+class SourceSound(AudioBeat):
+    music_duck_db: float = Field(default=0.0, ge=0, le=24)
+
+
 class TrailerTitle(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     at: float = Field(ge=0)
     duration: float = Field(ge=0.8, le=8)
     text: str = Field(min_length=1, max_length=60)
     style: Literal["location", "title"] = "title"
+    placement: Literal["default", "lower_left"] = "default"
     reason: str = Field(min_length=1, max_length=200)
 
 
@@ -83,6 +88,7 @@ class TrailerRequest(BaseModel):
     music_source_id: int = Field(gt=0)
     music: AudioBeat
     dialogue: list[AudioBeat] = Field(default_factory=list, max_length=8)
+    source_sound: list[SourceSound] = Field(default_factory=list, max_length=8)
     titles: list[TrailerTitle] = Field(default_factory=list, max_length=4)
     sound_effects: list[SoundAccent] = Field(default_factory=list, max_length=6)
     exposure: list[ExposureAccent] = Field(default_factory=list, max_length=3)
@@ -141,12 +147,12 @@ def _validate(source: SourceMedia, music_source: SourceMedia, request: TrailerRe
     if request.music_source_id != music_source.id or not music_source.has_audio:
         raise ValueError("Choose a registered music source containing audio.")
     for track, length in [(request.music, music_source.duration_sec),
-                          *((cue, source.duration_sec) for cue in request.dialogue)]:
+                          *((cue, source.duration_sec) for cue in [*request.dialogue, *request.source_sound])]:
         if not 0.15 <= track.duration or track.end_sec > length or track.at + track.duration > duration + 0.06:
             raise ValueError("Audio ranges must fit both the media and the trailer.")
-    if request.dialogue and not source.has_audio:
-        raise ValueError("Dialogue requires audio in the film source.")
-    for events in (request.dialogue, request.titles, request.exposure, request.sound_effects):
+    if (request.dialogue or request.source_sound) and not source.has_audio:
+        raise ValueError("Dialogue and source sound require audio in the film source.")
+    for events in (request.dialogue, request.source_sound, request.titles, request.exposure, request.sound_effects):
         end = 0.0
         for cue in sorted(events, key=lambda item: item.at):
             if cue.at < end - 0.0001 or cue.at + cue.duration > duration:
@@ -204,6 +210,8 @@ def plan_trailer(settings: Settings, source: SourceMedia, music_source: SourceMe
     add("sound", "Music bed", request.music)
     for cue in request.dialogue:
         add("sound", "Source dialogue with music ducking", cue)
+    for cue in request.source_sound:
+        add("sound", "Source ambience or practical effect", cue)
     for cue in request.titles:
         add("title", "Motion title", cue)
     for cue in request.sound_effects:
@@ -224,25 +232,27 @@ def _title_sprite(path: Path, cue: TrailerTitle, width: int, height: int, fonts:
     canvas = Image.new("RGBA", (width, height))
     draw = ImageDraw.Draw(canvas)
     main = cue.style == "title"
+    centered = main and cue.placement == "default"
     lines = cue.text.splitlines()[:2]
     if not any(line.strip() for line in lines):
         raise ValueError("A motion title needs visible text.")
     font_path = fonts / ("CormorantGaramond.ttf" if main else "BebasNeue-Regular.ttf")
     px = max(14, round(height * (0.125 if main else 0.082)))
     font = ImageFont.truetype(str(font_path), px)
-    fit = width * (0.85 if main else 0.73) / max(1, max(font.getlength(line) for line in lines))
+    available = 0.85 if centered else 0.38 if main else 0.73
+    fit = width * available / max(1, max(font.getlength(line) for line in lines))
     if fit < 1:
         px = max(10, int(px * fit))
         font = ImageFont.truetype(str(font_path), px)
     if main and b"Bold" in font.get_variation_names():
         font.set_variation_by_name("Bold")
-    x = width // 2 if main else round(width * 0.082)
-    y = round(height * (0.59 if main else 0.75))
-    if main:
+    x = width // 2 if centered else round(width * 0.082)
+    y = round(height * (0.59 if centered else 0.75))
+    if centered:
         for row in range(round(height * 0.33), height):
             opacity = int(130 * math.sin(math.pi * (row - height * 0.33) / (height * 0.67)) ** 2)
             draw.line((0, row, width, row), fill=(13, 10, 11, opacity))
-    anchor = "mm" if main else "lm"
+    anchor = "mm" if centered else "lm"
     for index, line in enumerate(lines):
         baseline = y + round(px * (index - (len(lines)-1) / 2) * 0.87)
         draw.text((x+1, baseline+2), line, font=font, fill=(20, 12, 7, 185), anchor=anchor)
@@ -265,12 +275,18 @@ def _write_effect(path: Path, cue: SoundAccent) -> None:
         handle.writeframes((32767 * np.clip(samples, -1, 1)).astype("<i2").tobytes())
 
 
-def _duck(dialogue: list[AudioBeat]) -> str:
+def _duck(dialogue: list[AudioBeat], source_sound: list[SourceSound]) -> str:
     terms = []
-    for cue in dialogue:
+    for cue, level in [*((cue, 18.0) for cue in dialogue),
+                       *((cue, cue.music_duck_db) for cue in source_sound if cue.music_duck_db)]:
         start, end = cue.at, cue.at + cue.duration
-        terms.append(f"max(0,min(1,min((t-{start-.16:.6f})/0.16,({end+.32:.6f}-t)/0.32)))")
-    return f"*pow(10,-18*({' + '.join(terms)})/20)" if terms else ""
+        terms.append(f"{level:.2f}*max(0,min(1,min((t-{start-.16:.6f})/0.16,({end+.32:.6f}-t)/0.32)))")
+    if not terms:
+        return ""
+    strongest = terms[0]
+    for term in terms[1:]:
+        strongest = f"max({strongest},{term})"
+    return f"*pow(10,-({strongest})/20)"
 
 
 def _finish(settings, source, film, music_path, request, duration, picture, scratch):
@@ -310,19 +326,21 @@ def _finish(settings, source, film, music_path, request, duration, picture, scra
         video = "vfaded"
 
     stems = []
-    for cue, audio_path, music in [
-        (request.music, music_path, True), *((cue, film, False) for cue in request.dialogue),
+    for cue, audio_path, role in [
+        (request.music, music_path, "music"),
+        *((cue, film, "dialogue") for cue in request.dialogue),
+        *((cue, film, "source_sound") for cue in request.source_sound),
     ]:
         args += ["-ss", f"{cue.start_sec:.6f}", "-t", f"{cue.duration:.6f}",
                  *_MEDIA_INPUT, "-i", str(audio_path)]
         # Apply ducking after delay so its time variable uses the output clock.
-        fade = min(cue.duration / 3, .25 if music else .055)
+        fade = min(cue.duration / 3, {"music": .25, "dialogue": .055, "source_sound": .16}[role])
         gain = 10 ** (cue.gain_db / 20)
-        voice = "" if music else (
+        voice = (
             ",highpass=f=85,lowpass=f=9000,"
             "acompressor=threshold=0.04:ratio=3:attack=12:release=120:makeup=2.4"
-        )
-        duck = _duck(request.dialogue) if music else ""
+        ) if role == "dialogue" else ""
+        duck = _duck(request.dialogue, request.source_sound) if role == "music" else ""
         label = f"audio{index}"
         filters.append(
             f"[{index}:a:0]aresample=48000,aformat=channel_layouts=stereo{voice},"

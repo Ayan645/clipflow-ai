@@ -42,3 +42,22 @@ The API accepts independently verified local sources. Campaign-scoped assets con
 The draft entered the establishing shot too early, lingered on the director, and cut the music in its last passage. The final opens the establishing shot later, carries the second line over Rick's reverse, strengthens the dialogue mix and holds the title through the music decay. The two passes have different edit decisions and lengths, so their timings do not isolate renderer speed.
 
 The final aligned eight approved picture cuts to detected transients. FFmpeg decoded all 1,434 frames and both streams to the end. The full mix measured −14.0 LUFS integrated and −1.8 dBTP. The only detected full-frame black interval is in the closing fade. Sampled frames verify the location title and main-title hold. Local transcription recovered the director's central line in the final mix, after failing to recover it in the draft. This is a dialogue check, not a substitute for listening to the mix or judging the edit.
+
+## Happy Summer Films reference and recut
+
+The 79.56-second [Babylon edit](https://www.youtube.com/watch?v=w0MQDHbjiBA) uses the same Elvis song. I viewed it in the player and checked these moments against the playback clock and available captions.
+
+| Player time | Observed choice |
+| --- | --- |
+| 0:00 and 0:06 | A moving car opens the film. A held nighttime portrait follows as the dialogue establishes what Hollywood means to the speaker. |
+| 0:19–0:29 | A line about making a movie plays over a camera. A line about being part of something bigger plays over a lens surrounded by crew. The spoken idea changes how those images read. |
+| 0:43–0:55 | A close detail of a taut rope is followed later by a dark portrait and a wide shot of musicians. These changes in scale and light keep the montage from maintaining one pace. |
+| 1:11–1:16 | A face in a crowd gives way to a wide sunset view of a set. The title arrives over the location and the people making the picture. |
+
+The rejected Hollywood trailer used a career setup followed by a broad tour of the movie. Its middle shots rarely answered the dialogue or each other. The recut narrows the story to the image an audience sees. Sharon's introduction goes from a face to a framed photograph. The agent's line plays across Rick's TV image, his dressing-room reflection and the man himself. The theater audience returns as source sound at the payoff. The edit uses only film and music supplied for the local project.
+
+The trailer API now also accepts `source_sound` cues. They place film ambience or practical effects independently of dialogue. Each can make room in the soundtrack through `music_duck_db`. Overlapping intelligibility envelopes use the stronger dip. The plan records these cues on the existing output clock. Film-specific shots and dialogue choices remain in the local edit plan.
+
+The first review of the new cut caught a doorway shot that swapped the subject and a centered title that competed with Sharon's final expression. The revised cut follows the same person into the lobby, goes from the projected picture to a profile and then the audience reaction, and introduces the title later in the lower-left negative space. The title placement is available as `placement: "lower_left"` on any trailer title.
+
+The revised export rendered in 46.69 seconds on the M1. Its 1,035 video frames and AAC track decoded through the end at 1920×1080 and 43.168 seconds. The mix measured −14.1 LUFS and −2.2 dBTP. The only detected full black interval falls inside the closing fade. The original two dialogue excerpts were recovered by local transcription in the first pass. The refined pass used the same audio edit, with picture and title placement changes.

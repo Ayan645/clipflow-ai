@@ -115,3 +115,9 @@ Stable regression checkpoint on the M1: `124 passed in 164.23 s` with outbound m
 The separate trailer operation is available at `POST /api/sources/{id}/trailer-plan` and `POST /api/sources/{id}/trailer-render`. It uses the existing GraphicsTimeline with explicit sequencing, approved music-relative snap points, source dialogue with timed ducking, procedural sound accents and an output-clock typography pass. The M1 finished the 59.810-second final trailer in 62.60 seconds. The draft and final, reference scouting frames, a local transcription of the final mix and both edit plans are under ignored `data/trailer/`. Start with `hollywood-trailer-1080p.mp4`. See [the trailer study, API workflow and evidence](TRAILER_EDITING.md).
 
 Trailer regression checkpoint on the M1: `127 passed in 279.53 s`. The trailer integration test exercises the registered-source HTTP endpoints, time-reordered picture, motion-title pixels and a measured dialogue-to-music ratio on a real FFmpeg export.
+
+### Babylon reference recut
+
+The user rejected the earlier trailer and supplied the Happy Summer Films *Babylon* edit. The new 43.168-second *In the Picture* cut starts with Sharon's introduction and makes the agent's dialogue change the meaning of the TV and mirror shots. The engine now supports a separate output-clock source sound cue with optional music ducking, and lower-left title placement. The revised local export and plan live in `data/trailer/seeing/`. The [reference study](TRAILER_EDITING.md#happy-summer-films-reference-and-recut) records the playback observations and what changed in the cut.
+
+Focused verification after the final revision passed all 12 trailer and creative montage tests. The rendered pixels confirm that lower-left type leaves the other half of the picture clear, and the audio test measures a separate source-sound cue after dialogue ends.
