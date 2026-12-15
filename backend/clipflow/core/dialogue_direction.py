@@ -168,7 +168,8 @@ def plan_editorial_events(
         if 0.0 <= lev.start < min(duration, lev.end):
             events.append(lev.model_copy(update={"end": round(min(duration, lev.end), 3)}))
 
-    depth_ev = extract_behind_subject_anchor(words, duration, face_obs)
+    skip_ranges = [(nev.start, nev.end) for nev in numeric_events]
+    depth_ev = extract_behind_subject_anchor(words, duration, face_obs, skip_ranges=skip_ranges)
     if depth_ev is not None and 0.0 <= depth_ev.start < min(duration, depth_ev.end):
         events.append(depth_ev.model_copy(update={"end": round(min(duration, depth_ev.end), 3)}))
 
