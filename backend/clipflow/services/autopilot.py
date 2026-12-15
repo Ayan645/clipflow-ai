@@ -269,6 +269,18 @@ class AutopilotService:
                         )
                         if matched_tpl is not None:
                             eff_tpl_id = matched_tpl.id
+                    single_word_styles = {
+                        "studio_podcast",
+                        "modern_podcast",
+                        "cinematic_editorial",
+                        "emotional_storytelling",
+                        "luxury_editorial",
+                        "documentary",
+                        "minimalist",
+                        "kinetic_typography",
+                        "streamer_reaction",
+                        "gaming",
+                    }
                     dir_kwargs = {
                         "hook_text": decision.hook_text,
                         "hook_style": decision.hook_style,
@@ -278,9 +290,10 @@ class AutopilotService:
                             "subtitle_style": decision.subtitle_style,
                             "caption_mode": (
                                 "single_word"
-                                if decision.subtitle_style in {"studio_podcast", "modern_podcast", "streamer_reaction", "gaming", "kinetic_typography"}
+                                if decision.subtitle_style in single_word_styles
                                 else "auto"
                             ),
+                            "wide_framing_mode": decision.wide_framing_mode,
                             "punch_in_zoom": decision.punch_in_zoom,
                             "effects": decision.effects.to_dict(),
                             "sound_design": decision.sound.to_dict(),

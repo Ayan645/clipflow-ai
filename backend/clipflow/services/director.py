@@ -135,6 +135,7 @@ class DirectorDecision:
     sound: SoundDesignConfig
     director_notes: list[str]
     campaign_overrides: list[str]
+    wide_framing_mode: str = "auto"
 
 
 class EditingDirector:
@@ -219,6 +220,8 @@ class EditingDirector:
             snd.sound_design_enabled = False
             snd.background_music_path = None
             snd.ambient_bed_intensity = 0.0
+            snd.ambient_bed_windows = []
+            snd.structural_sfx_events = []
             overrides.append("Preserved original source audio (disabled added SFX/music)")
             return snd, overrides
 
@@ -245,9 +248,11 @@ class EditingDirector:
                 "unmodified",
             )
         ):
-            if snd.sound_design_enabled or snd.ambient_bed_intensity > 0.0:
+            if snd.sound_design_enabled or snd.ambient_bed_intensity > 0.0 or snd.ambient_bed_windows:
                 snd.sound_design_enabled = False
                 snd.ambient_bed_intensity = 0.0
+                snd.ambient_bed_windows = []
+                snd.structural_sfx_events = []
                 overrides.append("Disabled added SFX/ambient bed per campaign editing rules")
         return snd, overrides
 
@@ -401,6 +406,12 @@ class EditingDirector:
             hook_dur = float(getattr(template, "hook_duration_default_sec", 2.5) if template else 2.5)
             notes.append(f"Applied template baseline ({style})")
 
+        if cat in {"podcast", "interview"}:
+            # Anti-cliché R3 rule: suppress unmotivated film burns, light leaks, and fade transitions on podcast/interview cuts
+            effects.film_burn_intensity = 0.0
+            effects.light_leak_intensity = 0.0
+            effects.fade_transition_sec = 0.0
+
         allow_broll = bool(getattr(template, "broll_enabled", False))
         overlay_allowed = bool(campaign.overlay_logo_allowed) if campaign else True
 
@@ -411,13 +422,25 @@ class EditingDirector:
             overlay_allowed=overlay_allowed,
             punch_in_zoom=punch,
         )
-        sound_default = build_default_sound_for_style(style)
+        if cat in {"podcast", "interview"}:
+            sound_default = SoundDesignConfig(sound_design_enabled=False, dialogue_enhance=True)
+        else:
+            sound_default = build_default_sound_for_style(style)
         sound_final, snd_overrides = self.apply_sound_guardrails(
             campaign,
             sound_default,
             preserve_original_edit=eff_final.preserve_original_edit,
         )
         overrides.extend(snd_overrides)
+
+        if style in {"studio_podcast", "modern_podcast"}:
+            wide_framing_mode = "dual_stack"
+        elif style in {"cinematic_editorial", "documentary", "vox_editorial", "emotional_storytelling", "luxury_editorial"}:
+            wide_framing_mode = "editorial_stage"
+        elif style == "kinetic_typography":
+            wide_framing_mode = "kinetic_rack"
+        else:
+            wide_framing_mode = "auto"
 
         hook_text = "" if hook_style == "none" else build_concise_hook_suggestion(moment, fallback_title)
         return DirectorDecision(
@@ -434,4 +457,5 @@ class EditingDirector:
             sound=sound_final,
             director_notes=notes,
             campaign_overrides=overrides,
+            wide_framing_mode=wide_framing_mode,
         )

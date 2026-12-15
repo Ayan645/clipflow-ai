@@ -8,7 +8,7 @@ all WAV effects are generated locally from deterministic NumPy DSP curves at
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import math
 from pathlib import Path
 from typing import Any
@@ -55,6 +55,9 @@ class SoundDesignConfig:
     music_gain_db: float = -18.0
     music_duck_db: float = 12.0
     ambient_bed_intensity: float = 0.0
+    ambient_bed_windows: list[tuple[float, float]] = field(default_factory=list)
+    structural_sfx_only: bool = False
+    structural_sfx_events: list[dict[str, Any]] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "SoundDesignConfig":
@@ -62,6 +65,38 @@ class SoundDesignConfig:
             return cls()
         music_raw = data.get("background_music_path")
         music_str = str(music_raw).strip() if music_raw else None
+
+        windows: list[tuple[float, float]] = []
+        raw_windows = data.get("ambient_bed_windows")
+        if isinstance(raw_windows, (list, tuple)):
+            for item in raw_windows:
+                if isinstance(item, (list, tuple)) and len(item) == 2:
+                    try:
+                        s_val = float(item[0])
+                        e_val = float(item[1])
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(s_val) and math.isfinite(e_val) and 0.0 <= s_val < e_val:
+                        windows.append((round(s_val, 4), round(e_val, 4)))
+
+        struct_events: list[dict[str, Any]] = []
+        raw_events = data.get("structural_sfx_events")
+        if isinstance(raw_events, (list, tuple)):
+            for ev in raw_events:
+                if not isinstance(ev, dict):
+                    continue
+                name = str(ev.get("name", "")).lower().strip()
+                if name not in SUPPORTED_SFX:
+                    continue
+                try:
+                    t_val = float(ev.get("t", -1.0))
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(t_val) or t_val < 0.0:
+                    continue
+                gain_val = _clamp(ev.get("gain_db"), -42.0, -6.0, -26.0)
+                struct_events.append({"t": round(t_val, 4), "name": name, "gain_db": round(gain_val, 1)})
+
         return cls(
             sound_design_enabled=bool(data.get("sound_design_enabled", False)),
             sfx_intensity=_clamp(data.get("sfx_intensity"), 0.0, 1.0, 0.45),
@@ -74,6 +109,9 @@ class SoundDesignConfig:
             music_gain_db=_clamp(data.get("music_gain_db"), -36.0, 0.0, -18.0),
             music_duck_db=_clamp(data.get("music_duck_db"), 0.0, 24.0, 12.0),
             ambient_bed_intensity=_clamp(data.get("ambient_bed_intensity"), 0.0, 1.0, 0.0),
+            ambient_bed_windows=windows,
+            structural_sfx_only=bool(data.get("structural_sfx_only", False)),
+            structural_sfx_events=struct_events,
         )
 
     def zeroed(self) -> "SoundDesignConfig":
@@ -87,6 +125,9 @@ class SoundDesignConfig:
             denoise_enabled=False,
             background_music_path=None,
             ambient_bed_intensity=0.0,
+            ambient_bed_windows=[],
+            structural_sfx_only=False,
+            structural_sfx_events=[],
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -232,7 +273,24 @@ def plan_sfx_events(
     cfg: SoundDesignConfig,
 ) -> list[dict[str, Any]]:
     """Plan well-spaced sound cues aligned to real opening hooks, cuts, and film burns."""
-    if not cfg.sound_design_enabled or cfg.sfx_intensity <= 0.01 or duration_sec < 0.4:
+    if not cfg.sound_design_enabled or duration_sec < 0.4:
+        return []
+
+    if cfg.structural_sfx_only:
+        valid_struct = [
+            {
+                "t": round(float(ev["t"]), 4),
+                "name": str(ev["name"]).lower().strip(),
+                "gain_db": round(_clamp(ev.get("gain_db"), -42.0, -6.0, -26.0), 1),
+            }
+            for ev in (cfg.structural_sfx_events or [])
+            if isinstance(ev, dict)
+            and str(ev.get("name", "")).lower().strip() in SUPPORTED_SFX
+            and 0.0 <= float(ev.get("t", -1.0)) <= max(0.0, duration_sec - 0.05)
+        ]
+        return sorted(valid_struct, key=lambda ev: ev["t"])
+
+    if cfg.sfx_intensity <= 0.01:
         return []
 
     gain_offset = (cfg.sfx_intensity - 0.5) * 8.0

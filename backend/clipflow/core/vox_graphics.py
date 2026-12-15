@@ -23,7 +23,14 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw
 
-from clipflow.core.typography import load_editorial_font, measure_tracked_text, draw_tracked_text
+from clipflow.core.graphics_timeline import EditorialEvent
+from clipflow.core.typography import (
+    EMPHASIS_WORDS,
+    draw_tracked_text,
+    is_emphasis_token,
+    load_editorial_font,
+    measure_tracked_text,
+)
 
 
 @dataclass(frozen=True)
@@ -118,29 +125,344 @@ def plan_vox_callouts(
 
 
 
+_NUMBER_WORDS = {
+    "one": "1",
+    "two": "2",
+    "three": "3",
+    "four": "4",
+    "five": "5",
+    "six": "6",
+    "seven": "7",
+    "eight": "8",
+    "nine": "9",
+    "ten": "10",
+    "twelve": "12",
+}
+
+
 def plan_offer_terms(words: list[dict[str, Any]], duration: float) -> VoxCalloutEvent | None:
     """Connect a proposed amount and duration in the same spoken offer."""
     tokens = [word["word"].strip(" ,.!?:;").casefold() for word in words]
     for i, token in enumerate(tokens):
         if token not in {"offer", "offered"}:
             continue
-        context = " ".join(tokens[i:i+24])
-        match = re.match(r"offer(?:ed)? (\d+(?:\.\d+)?) (million|billion) (pounds|dollars|euros)\b", context)
+        context = " ".join(tokens[i : i + 26])
+        match = re.match(
+            r"offer(?:ed)?\s+(?:of\s+|for\s+)?(\d+(?:\.\d+)?)\s+(million|billion)\s+(pounds|dollars|euros)\b",
+            context,
+        )
         if not match:
             continue
-        for position in range(i+4, min(i+21,len(tokens)-1)):
-            count = {"two": "2", "three": "3", "four": "4", "five": "5"}.get(tokens[position], tokens[position])
-            if not count.isdecimal() or tokens[position+1] not in {"years","months"}:
+        prefix_words = len(match.group(0).split())
+        currency_idx = i + prefix_words - 1
+        if currency_idx >= len(words):
+            continue
+        for position in range(currency_idx + 1, min(i + 25, len(tokens) - 1)):
+            count = _NUMBER_WORDS.get(tokens[position], tokens[position])
+            if not count.isdecimal() or tokens[position + 1] not in {"years", "year", "months", "month", "seasons", "season"}:
                 continue
-            start = float(words[i+3]["end"])
-            reveal = float(words[position+1]["end"])
-            if not start < reveal < min(start+8,duration-1):
+            start = float(words[currency_idx]["end"])
+            reveal = float(words[position + 1]["end"])
+            if not start < reveal < min(start + 8.0, duration - 1.0):
                 continue
             amount, magnitude, currency = match.groups()
-            symbol = {"pounds":"£","dollars":"$","euros":"€"}[currency]
+            symbol = {"pounds": "£", "dollars": "$", "euros": "€"}[currency]
             unit = "m" if magnitude == "million" else "bn"
-            return VoxCalloutEvent("offer_terms", f"{symbol}{amount}{unit}", f"{count} {tokens[position+1]}",
-                                   start, min(duration, reveal+1.9), reveal)
+            return VoxCalloutEvent(
+                "offer_terms",
+                f"{symbol}{amount}{unit}",
+                f"{count} {tokens[position + 1]}",
+                start,
+                min(duration, reveal + 1.9),
+                reveal,
+            )
+    return None
+
+
+def plan_numeric_anchors(
+    words: list[dict[str, Any]],
+    duration: float,
+) -> list[EditorialEvent]:
+    """Extract generalized currency, magnitude, percentage, and duration EditorialEvents."""
+    if not words or duration < 2.5:
+        return []
+    events: list[EditorialEvent] = []
+    offer = plan_offer_terms(words, duration)
+    if offer is not None:
+        m = re.match(r"([£$€]?)(\d+(?:\.\d+)?)(m|bn)", offer.headline)
+        num_val = float(m.group(2)) if m else None
+        prefix = m.group(1) if m else ""
+        suffix = m.group(3).upper() if m else ""
+        events.append(
+            EditorialEvent(
+                kind="diagram",
+                start=round(offer.start_sec, 3),
+                end=round(min(duration, offer.end_sec), 3),
+                decision=f"{offer.headline} · {offer.sublabel}",
+                reason="Spoken quantitative offer and term anchor",
+                payload={
+                    "eyebrow": "OFFER DISCUSSED",
+                    "headline": offer.headline.upper() if offer.headline.endswith("m") else offer.headline,
+                    "sublabel": offer.sublabel.upper(),
+                    "sharing_sec": offer.sharing_sec,
+                    "term_offset_sec": round((offer.sharing_sec or offer.start_sec) - offer.start_sec, 3),
+                    "numeric_value": num_val,
+                    "prefix": prefix,
+                    "suffix": suffix,
+                    "decimals": 1 if (m and "." in m.group(2)) else 0,
+                },
+            )
+        )
+
+    tokens = [str(w.get("word", "")).strip() for w in words]
+    for idx, raw in enumerate(tokens):
+        t = float(words[idx].get("start", 0.0))
+        if t < 0.8 or t > duration - 1.2:
+            continue
+        if any(ev.start - 1.5 <= t <= ev.end + 3.0 for ev in events):
+            continue
+        clean = raw.strip(" ,.!?:;")
+        norm_num = _NUMBER_WORDS.get(clean.casefold(), clean)
+        next_tok = tokens[idx + 1].strip(" ,.!?:;").casefold() if idx + 1 < len(tokens) else ""
+        pct_match = re.fullmatch(r"(\d+(?:\.\d+)?)%", clean)
+        curr_match = re.fullmatch(r"([£$€])(\d+(?:\.\d+)?)", norm_num)
+        is_scaled = bool(
+            re.fullmatch(r"[£$€]?\d+(?:\.\d+)?", norm_num)
+            and next_tok in {"million", "billion", "thousand", "percent"}
+        )
+        if pct_match:
+            val = float(pct_match.group(1))
+            head = f"{pct_match.group(1)}%"
+            prefix, suffix = "", "%"
+        elif curr_match and next_tok in {"million", "billion"}:
+            val = float(curr_match.group(2))
+            prefix = curr_match.group(1)
+            suffix = "M" if next_tok == "million" else "BN"
+            head = f"{prefix}{curr_match.group(2)}{suffix}"
+        elif is_scaled:
+            val_str = norm_num.lstrip("£$€")
+            val = float(val_str)
+            prefix = norm_num[0] if norm_num and norm_num[0] in "£$€" else ""
+            suffix = "M" if next_tok == "million" else ("BN" if next_tok == "billion" else ("%" if next_tok == "percent" else "K"))
+            head = f"{prefix}{val_str}{suffix}"
+        else:
+            continue
+        ev_end = round(min(duration, t + 3.6), 3)
+        if ev_end <= t + 0.4:
+            continue
+        events.append(
+            EditorialEvent(
+                kind="diagram",
+                start=round(t, 3),
+                end=ev_end,
+                decision=head,
+                reason="Spoken numeric magnitude extracted from transcript",
+                payload={
+                    "eyebrow": "KEY FIGURE",
+                    "headline": head,
+                    "sublabel": "",
+                    "numeric_value": val,
+                    "prefix": prefix,
+                    "suffix": suffix,
+                    "decimals": 1 if "." in str(val) and not str(val).endswith(".0") else 0,
+                },
+            )
+        )
+    return sorted(events, key=lambda ev: ev.start)
+
+
+def plan_analytical_pillars(
+    words: list[dict[str, Any]],
+    duration: float,
+    *,
+    max_pillars: int = 3,
+) -> list[EditorialEvent]:
+    """Extract parallel analytical clauses and generic duration milestones without hardcoded entities."""
+    if not words or duration < 3.5:
+        return []
+
+    events: list[EditorialEvent] = []
+    # Pattern A: Parallel analytical predicates / short clause progression
+    clause_starts = {"want", "continue", "keep", "need", "have", "still", "can", "will", "never", "always"}
+    clauses: list[dict[str, Any]] = []
+    cur: list[dict[str, Any]] = []
+    for w in words:
+        tok = str(w.get("word", "")).strip()
+        if not tok:
+            continue
+        cur.append(w)
+        if tok.endswith((".", "!", "?", ",", ";", ":")) or len(cur) >= 7:
+            if len(cur) >= 2:
+                clauses.append(
+                    {
+                        "words": list(cur),
+                        "text": " ".join(str(x["word"]).strip(" ,.!?:;") for x in cur),
+                        "start": float(cur[0]["start"]),
+                        "end": float(cur[-1]["end"]),
+                    }
+                )
+            cur = []
+    if len(cur) >= 2:
+        clauses.append(
+            {
+                "words": list(cur),
+                "text": " ".join(str(x["word"]).strip(" ,.!?:;") for x in cur),
+                "start": float(cur[0]["start"]),
+                "end": float(cur[-1]["end"]),
+            }
+        )
+
+    # Detect 2-3 consecutive clauses with parallel predicate starters or tight multi-pillar cadence
+    parallel_nodes: list[dict[str, Any]] = []
+    for cl in clauses:
+        cl_tokens = [re.sub(r"[^a-z]", "", str(x["word"]).lower()) for x in cl["words"]]
+        has_parallel = any(t in clause_starts for t in cl_tokens[:4])
+        if not has_parallel and not (2 <= len(cl["words"]) <= 6):
+            if len(parallel_nodes) >= 2:
+                break
+            parallel_nodes = []
+            continue
+        if parallel_nodes and cl["start"] - parallel_nodes[-1]["start"] > 10.0:
+            if len(parallel_nodes) >= 2:
+                break
+            parallel_nodes = []
+        # Condense clause to concise <= 4 word verbatim pillar label
+        content_words = [
+            str(x["word"]).strip(" ,.!?:;")
+            for x in cl["words"]
+            if re.sub(r"[^a-z0-9]", "", str(x["word"]).lower()) not in {"i", "we", "you", "they", "it", "the", "a", "an", "and", "but", "so", "that", "to", "for", "of", "in"}
+        ]
+        label_words = content_words[:3] if len(content_words) >= 2 else [str(x["word"]).strip(" ,.!?:;") for x in cl["words"][:3]]
+        label = " ".join(label_words).strip()
+        if len(label) >= 4:
+            parallel_nodes.append({"label": label[:26], "start": round(cl["start"], 3), "end": round(cl["end"], 3)})
+        if len(parallel_nodes) >= max_pillars:
+            break
+
+    if len(parallel_nodes) >= 2 and (parallel_nodes[-1]["start"] - parallel_nodes[0]["start"]) >= 1.5:
+        ev_start = round(max(0.0, parallel_nodes[0]["start"]), 3)
+        ev_end = round(min(duration, parallel_nodes[-1]["end"] + 1.4), 3)
+        if ev_end > ev_start + 1.2:
+            events.append(
+                EditorialEvent(
+                    kind="ledger",
+                    start=ev_start,
+                    end=ev_end,
+                    decision=" · ".join(n["label"] for n in parallel_nodes),
+                    reason="Parallel analytical clauses extracted from transcript",
+                    payload={
+                        "pattern": "parallel_clauses",
+                        "nodes": [
+                            {"label": n["label"], "start": n["start"], "offset": round(n["start"] - ev_start, 3)}
+                            for n in parallel_nodes
+                        ],
+                    },
+                )
+            )
+
+    # Pattern B: Generic temporal duration milestones ([Capitalized Span <=3]? + [Count] + [years|months|seasons])
+    dur_units = {"years", "year", "months", "month", "seasons", "season"}
+    milestones: list[dict[str, Any]] = []
+    tokens_clean = [str(w.get("word", "")).strip(" ,.!?:;") for w in words]
+    for idx, tok in enumerate(tokens_clean):
+        norm_c = _NUMBER_WORDS.get(tok.casefold(), tok)
+        if not re.fullmatch(r"\d+(?:\.\d+)?", norm_c):
+            continue
+        if idx + 1 >= len(tokens_clean):
+            continue
+        unit_tok = tokens_clean[idx + 1].casefold()
+        if unit_tok not in dur_units:
+            continue
+        # Look back up to 4 tokens for a generic capitalized proper/entity span (purely casing-based)
+        cap_span: list[str] = []
+        for back in range(max(0, idx - 4), idx):
+            cand = tokens_clean[back]
+            if cand and cand[0].isupper() and cand.casefold() not in {"i", "the", "a", "an", "for", "at", "in", "of", "and", "but", "after", "before"}:
+                cap_span.append(cand)
+            elif cap_span:
+                break
+        entity = " ".join(cap_span[-3:]) if cap_span else ""
+        dur_label = f"{norm_c} {unit_tok.upper()}"
+        node_start = float(words[idx]["start"])
+        node_end = float(words[idx + 1]["end"])
+        if milestones and node_start - milestones[-1]["start"] < 1.2:
+            continue
+        milestones.append(
+            {
+                "label": entity[:24] if entity else dur_label,
+                "sublabel": dur_label if entity else "",
+                "start": round(node_start, 3),
+                "end": round(node_end, 3),
+            }
+        )
+        if len(milestones) >= max_pillars:
+            break
+
+    if len(milestones) >= 2 and not events:
+        ev_start = round(max(0.0, milestones[0]["start"]), 3)
+        ev_end = round(min(duration, milestones[-1]["end"] + 1.8), 3)
+        if ev_end > ev_start + 1.2:
+            events.append(
+                EditorialEvent(
+                    kind="ledger",
+                    start=ev_start,
+                    end=ev_end,
+                    decision=" · ".join(m["label"] for m in milestones),
+                    reason="Generic temporal duration milestones extracted from transcript",
+                    payload={
+                        "pattern": "temporal_milestones",
+                        "nodes": [
+                            {
+                                "label": m["label"],
+                                "sublabel": m["sublabel"],
+                                "start": m["start"],
+                                "offset": round(m["start"] - ev_start, 3),
+                            }
+                            for m in milestones
+                        ],
+                    },
+                )
+            )
+    return events
+
+
+def extract_behind_subject_anchor(
+    words: list[dict[str, Any]],
+    duration: float,
+    face_obs: list[Any] | None = None,
+) -> EditorialEvent | None:
+    """Pick at most 1 concise high-salience spoken anchor when face geometry allows behind-subject depth."""
+    if not words or duration < 3.0:
+        return None
+    if face_obs:
+        # Check face_width_ratio <= 0.40 assuming display headline spans ~0.85 of frame width
+        widths = [float(f[2]) * 0.78 for f in face_obs if len(f) >= 3]
+        if widths and (max(widths) / 0.85) > 0.40:
+            return None
+
+    for w in words:
+        t = float(w.get("start", 0.0))
+        if t < 0.8 or t > duration - 1.6:
+            continue
+        raw = str(w.get("word", "")).strip(" ,.!?:;\"'")
+        clean = re.sub(r"[^A-Za-z0-9£$€%]+", "", raw)
+        if not (4 <= len(clean) <= 12):
+            continue
+        if clean.casefold() in _STOPWORDS:
+            continue
+        if is_emphasis_token(raw) or clean.casefold() in EMPHASIS_WORDS:
+            ev_s = round(max(0.15, t - 0.10), 3)
+            ev_e = round(min(duration, t + 2.4), 3)
+            if ev_e > ev_s + 0.8:
+                disp = clean.upper()
+                return EditorialEvent(
+                    kind="depth_title",
+                    start=ev_s,
+                    end=ev_e,
+                    decision=disp,
+                    reason="High-salience spoken anchor in clear background margin",
+                    payload={"text": disp},
+                )
     return None
 
 

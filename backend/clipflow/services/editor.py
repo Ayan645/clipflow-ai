@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 from contextlib import ExitStack, nullcontext
 from tempfile import TemporaryDirectory, TemporaryFile
@@ -26,9 +27,25 @@ from clipflow.core.graphics_qc import caption_position, sample_faces
 from clipflow.core.graphics_timeline import EditorialEvent, GraphicsTimeline
 from clipflow.core.effects import EffectsConfig, EffectsProcessor, build_default_effects_for_style
 from clipflow.core.hardware import build_ffmpeg_encoder_args, detect_hardware
+from clipflow.core.dialogue_direction import plan_editorial_events
 from clipflow.core.editorial_insert import CAPTION_LANE, blend_offer_support, plan_offer_support
-from clipflow.core.motion_layers import editorial_headline, headline_event
-from clipflow.core.podcast_canvas import apply_behind_subject_title, caption_lanes, compose_podcast, lock_camera_composition, shade_behind_glyphs
+from clipflow.core.motion_layers import (
+    apply_mask_wipe,
+    editorial_headline,
+    headline_event,
+    render_analytical_ledger,
+    render_editorial_stage_header,
+    render_numeric_counter_strip,
+)
+from clipflow.core.podcast_canvas import (
+    _eval_camera_rack,
+    _live_faces_at,
+    apply_behind_subject_title,
+    caption_lanes,
+    compose_podcast,
+    lock_camera_composition,
+    shade_behind_glyphs,
+)
 from clipflow.core.portrait_reframe import WidePortrait
 from clipflow.core.podcast_director import PodcastShot, plan_podcast_camera_shots
 from clipflow.core.sound_design import (
@@ -39,8 +56,10 @@ from clipflow.core.sound_design import (
 from clipflow.core.vox_graphics import VoxCalloutEvent, plan_vox_callouts, render_vox_callout_overlay
 from clipflow.core.typography import (
     group_semantic_phrases,
+    load_editorial_font,
     render_editorial_subtitle_strip,
     render_hook_overlay,
+    repair_word_timings,
     sample_region_luminance,
 )
 from clipflow.db.database import DatabaseManager
@@ -718,11 +737,11 @@ def compute_keep_segments(
         {
             "word": str(w.get("word", "")).strip(),
             "start": max(trim_start, float(w["start"])),
-            "end": min(trim_end, float(w["end"])),
+            "end": max(max(trim_start, float(w["start"])), min(trim_end, float(w["end"]))),
         }
         for w in words
         if str(w.get("word", "")).strip()
-        and float(w["end"]) > trim_start + 0.02
+        and max(float(w["end"]), float(w["start"])) >= trim_start + 0.01
         and float(w["start"]) < trim_end - 0.02
     ]
 
@@ -736,6 +755,8 @@ def compute_keep_segments(
             }
             for w in clip_words
         ]
+        if remapped:
+            remapped = repair_word_timings(remapped, min_duration_sec=0.12, max_end_sec=seg.out_end)
         return [seg], remapped
 
     min_silence_sec = max(0.35, min_silence_ms / 1000.0)
@@ -787,6 +808,12 @@ def compute_keep_segments(
         e_out = round(min(keep_segments[-1].out_end, max(s_out, _map_time(w["end"]))), 3)
         remapped_words.append({"word": w["word"], "start": s_out, "end": e_out})
 
+    if remapped_words:
+        remapped_words = repair_word_timings(
+            remapped_words,
+            min_duration_sec=0.12,
+            max_end_sec=keep_segments[-1].out_end,
+        )
     return keep_segments, remapped_words
 
 
@@ -1475,6 +1502,81 @@ def _render_top_overlay_strip(
     return _prepare_cached_overlay(img)
 
 
+SINGLE_WORD_STYLES = frozenset(
+    {
+        "studio_podcast",
+        "modern_podcast",
+        "cinematic_editorial",
+        "emotional_storytelling",
+        "luxury_editorial",
+        "documentary",
+        "minimalist",
+        "kinetic_typography",
+        "streamer_reaction",
+        "gaming",
+    }
+)
+
+
+def _render_source_attribution_overlay(
+    width: int,
+    attribution_text: str | None,
+    safe_zone: PlatformSafeZone | None = None,
+    scale_factor: float = 1.0,
+) -> Overlay | None:
+    text = (attribution_text or "").strip()
+    if not text:
+        return None
+    sz = _scale_safe_zone(safe_zone or PLATFORM_SAFE_ZONES["universal_vertical"], scale_factor)
+    font_sz = max(10, int(round(22 * scale_factor)))
+    font = load_editorial_font("Inter", font_sz, weight=600, devanagari=_contains_devanagari(text))
+    y0 = max(sz.top_px + int(round(8 * scale_factor)), int(round(118 * scale_factor)))
+    min_x = max(sz.left_px, int(round(72 * scale_factor)))
+    max_x = min(int(round(990 * scale_factor)), width - min_x)
+    if max_x <= min_x + 40:
+        max_x = max(min_x + 40, width - sz.left_px)
+    img = Image.new("RGBA", (width, y0 + font_sz * 2 + 16), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    bbox = draw.textbbox((0, 0), text, font=font)
+    tw = bbox[2] - bbox[0]
+    while font_sz > 10 and tw > (max_x - min_x):
+        font_sz = max(10, int(round(font_sz * 0.88)))
+        font = load_editorial_font("Inter", font_sz, weight=600, devanagari=_contains_devanagari(text))
+        bbox = draw.textbbox((0, 0), text, font=font)
+        tw = bbox[2] - bbox[0]
+    x0 = max(min_x, max_x - tw)
+    alpha = int(round(255 * 0.72))
+    shadow_alpha = int(round(255 * 0.50))
+    off = max(1, int(round(1.5 * scale_factor)))
+    draw.text((x0 + off, y0 + off), text, font=font, fill=(10, 12, 16, shadow_alpha))
+    draw.text((x0, y0), text, font=font, fill=(248, 246, 240, alpha))
+    return _prepare_cached_overlay(img)
+
+
+def _resolve_behind_face_box(
+    podcast_plan: dict[str, Any] | None,
+    active_shot: PodcastShot | None,
+    t_out: float,
+    wide_framing_mode: str,
+) -> tuple[float, float, float] | None:
+    if podcast_plan is None:
+        return None
+    live_f = _live_faces_at(podcast_plan, t_out)
+    cand_faces = live_f if live_f else (podcast_plan.get("face_centers") or [])
+    if not cand_faces:
+        return None
+    if active_shot is not None and active_shot.shot_type != "wide_twoshot":
+        chosen = min(cand_faces, key=lambda f: abs(float(f[0]) - float(active_shot.cx)))
+        return (0.5, 0.395, max(0.275, float(chosen[2])))
+    if active_shot is not None and wide_framing_mode == "kinetic_rack":
+        rack_x, rack_scale, _ = _eval_camera_rack(podcast_plan, active_shot, t_out, 1.0)
+        chosen = min(cand_faces, key=lambda f: abs(float(f[0]) - rack_x))
+        rel_x = 0.5 + (float(chosen[0]) - rack_x) * (16.0 / 9.0) * max(0.5, rack_scale)
+        return (max(0.1, min(0.9, rel_x)), float(chosen[1]), float(chosen[2]))
+    chosen = min(cand_faces, key=lambda f: abs(float(f[0]) - 0.5))
+    return (float(chosen[0]), float(chosen[1]), float(chosen[2]))
+
+
 def _render_subtitle_strip(
     width: int,
     strip_h: int,
@@ -1934,7 +2036,11 @@ class EditorService:
             eff_cfg = eff_cfg.merged_with(style_ov["effects"])
         eff_cfg = eff_cfg.merged_with(style_ov)
 
-        tpl_punch_zoom = bool(getattr(tpl, "punch_in_zoom", True)) if tpl else True
+        tpl_punch_zoom = (
+            bool(style_ov["punch_in_zoom"])
+            if "punch_in_zoom" in style_ov
+            else (bool(getattr(tpl, "punch_in_zoom", True)) if tpl else True)
+        )
         overlay_allowed = not bool(campaign and not campaign.overlay_logo_allowed)
         has_broll = bool(getattr(clip, "broll_path", None))
 
@@ -1999,6 +2105,27 @@ class EditorService:
             "hook_duration_sec": max(0.0, hook_dur),
             "behind_subject_text": str(style_ov.get("behind_subject_text") or "").strip(),
             "behind_subject_duration_sec": max(0.0, min(8.0, float(style_ov.get("behind_subject_duration_sec") or 3.6))),
+            "behind_subject_depth_enabled": bool(
+                style_ov.get("behind_subject_depth_enabled", bool(style_ov.get("behind_subject_text")))
+            ),
+            "wide_framing_mode": str(style_ov.get("wide_framing_mode") or "auto"),
+            "transition_style": str(style_ov.get("transition_style") or "cut"),
+            "stage_header_enabled": bool(
+                style_ov.get("stage_header_enabled", style_ov.get("wide_framing_mode") == "editorial_stage")
+            ),
+            "analytical_ledger_enabled": bool(
+                style_ov.get(
+                    "analytical_ledger_enabled",
+                    style_ov.get("wide_framing_mode") == "editorial_stage"
+                    or sub_style in {"cinematic_editorial", "vox_editorial", "documentary"},
+                )
+            ),
+            "numeric_counter_enabled": bool(style_ov.get("numeric_counter_enabled", False)),
+            "numeric_counter_mode": str(
+                style_ov.get("numeric_counter_mode")
+                or ("counter" if sub_style == "kinetic_typography" else "minimal")
+            ),
+            "source_attribution": str(style_ov.get("source_attribution") or "").strip(),
             "vox_callouts_enabled": bool(
                 style_ov.get("vox_callouts_enabled", sub_style in {"vox_editorial", "studio_podcast"})
             ),
@@ -2050,14 +2177,20 @@ class EditorService:
                 pad_ms=tpl.silence_pad_ms if tpl else 160)
             if clip.captions_override_json:
                 remapped = json.loads(clip.captions_override_json)
+            if remapped:
+                remapped = repair_word_timings(remapped, min_duration_sec=0.12, max_end_sec=keeps[-1].out_end)
             return GraphicsTimeline(
                 **self._graphics_type(vis),
-                source_ranges=[(k.src_start,k.src_end) for k in keeps],
+                source_ranges=[(k.src_start, k.src_end) for k in keeps],
                 plate_duration_sec=keeps[-1].out_end,
-                captions_override=[{key:w[key] for key in ("word","start","end")} for w in remapped
+                captions_override=[{key: w[key] for key in ("word", "start", "end")} for w in remapped
                                    if w["end"] > w["start"]] if not tpl or tpl.subtitle_enabled else [],
                 hook_text=vis["hook_text"] if vis["hook_style"] != "none" else "",
-                hook_duration_sec=vis["hook_duration_sec"], subtitle_position_y_pct=vis["subtitle_position_y_pct"])
+                hook_duration_sec=vis["hook_duration_sec"],
+                subtitle_position_y_pct=vis["subtitle_position_y_pct"],
+                wide_framing_mode=vis["wide_framing_mode"] if vis["wide_framing_mode"] in {"auto", "dual_stack", "editorial_stage", "kinetic_rack"} else "auto",
+                transition_style=vis["transition_style"] if vis["transition_style"] in {"cut", "mask_wipe"} else "cut",
+            )
 
     def render_clip(
         self,
@@ -2358,18 +2491,40 @@ class EditorService:
             else:
                 audio_filters.append("[key]anullsink")
 
-            # Optional ambient analog warmth bed
+            # Optional ambient analog warmth bed (windowed with 300ms fade ramps or continuous)
             sfx_cache = self.settings.audio_cache_dir / "sfx"
-            if sound_cfg.sound_design_enabled and sound_cfg.ambient_bed_intensity > 0.02 and out_duration > 0.8:
+            if sound_cfg.sound_design_enabled and out_duration > 0.8 and (
+                sound_cfg.ambient_bed_windows or sound_cfg.ambient_bed_intensity > 0.02
+            ):
                 amb_wav = ensure_sfx_wav("ambient_warm", sfx_cache)
                 extra_audio_inputs.extend(["-stream_loop", "-1", "-i", str(amb_wav)])
                 a_idx = next_in_idx
                 next_in_idx += 1
-                amb_db = -34.0 + sound_cfg.ambient_bed_intensity * 12.0
-                audio_filters.append(
-                    f"[{a_idx}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                    f"atrim=0:{out_duration:.4f},asetpts=PTS-STARTPTS,volume={amb_db:.1f}dB[amb]"
-                )
+                if sound_cfg.ambient_bed_windows:
+                    base_amp = 10.0 ** (-26.0 / 20.0)
+                    win_terms = [
+                        f"between(t,{ws:.3f},{we:.3f})*min(1,max(0,(t-{ws:.3f})/0.30))*min(1,max(0,({we:.3f}-t)/0.30))"
+                        for ws, we in sound_cfg.ambient_bed_windows
+                        if we > ws and ws < out_duration
+                    ]
+                    if win_terms:
+                        win_expr = "+".join(win_terms)
+                        audio_filters.append(
+                            f"[{a_idx}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+                            f"atrim=0:{out_duration:.4f},asetpts=PTS-STARTPTS,"
+                            f"volume='{base_amp:.5f}*min(1,{win_expr})':eval=frame[amb]"
+                        )
+                    else:
+                        audio_filters.append(
+                            f"[{a_idx}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+                            f"atrim=0:{out_duration:.4f},asetpts=PTS-STARTPTS,volume=0.0[amb]"
+                        )
+                else:
+                    amb_db = -34.0 + sound_cfg.ambient_bed_intensity * 12.0
+                    audio_filters.append(
+                        f"[{a_idx}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+                        f"atrim=0:{out_duration:.4f},asetpts=PTS-STARTPTS,volume={amb_db:.1f}dB[amb]"
+                    )
                 mix_labels.append("[amb]")
 
             # Synchronized beat SFX cues (swoosh on hook, film burns on burn beats, whoosh on cuts)
@@ -2400,10 +2555,15 @@ class EditorService:
             else:
                 last_label = "[dlg]"
 
+            tail_fade = (
+                f",afade=t=out:st={max(0.0, out_duration - 0.015):.4f}:d=0.015"
+                if out_duration >= 0.25
+                else ""
+            )
             if loudnorm_enabled and out_duration >= 2.5:
-                audio_filters.append(f"{last_label}loudnorm=I=-14:TP=-1.5:LRA=11,alimiter=limit=0.84:attack=5:release=50:level=false:latency=true[aout]")
+                audio_filters.append(f"{last_label}loudnorm=I=-14:TP=-1.5:LRA=11{tail_fade},alimiter=limit=0.84:attack=5:release=50:level=false:latency=true[aout]")
             else:
-                audio_filters.append(f"{last_label}alimiter=limit=0.89:attack=5:release=50:level=false:latency=true[aout]")
+                audio_filters.append(f"{last_label}anull{tail_fade},alimiter=limit=0.89:attack=5:release=50:level=false:latency=true[aout]")
 
             audio_cmd = [
                 ffmpeg, "-v", "error", "-y", "-ss", f"{trim_start:.4f}",
@@ -2450,10 +2610,10 @@ class EditorService:
                 framing,
                 crop_mode=crop_mode,
                 out_duration=out_duration,
+                wide_framing_mode=vis["wide_framing_mode"],
             )
             podcast_plan["source_cuts"] = sorted(set(cut_out_times + segment_cut_times))
-            if sub_style == "studio_podcast":
-                lock_camera_composition(podcast_plan, podcast_plan["source_cuts"], out_duration)
+            lock_camera_composition(podcast_plan, podcast_plan["source_cuts"], out_duration)
             podcast_shots = podcast_plan["shots"]
         gaming_facecam_box = framing.get("facecam_box")
 
@@ -2467,6 +2627,19 @@ class EditorService:
             out_duration,
             effects_cfg,
             beat_times=beat_times,
+        )
+
+        if words_for_captions:
+            words_for_captions = repair_word_timings(
+                words_for_captions,
+                min_duration_sec=0.12,
+                max_end_sec=out_duration,
+            )
+
+        is_single_word = (
+            vis["caption_mode"] == "single_word"
+            or max_words_line == 1
+            or (vis["caption_mode"] == "auto" and sub_style in SINGLE_WORD_STYLES)
         )
 
         # Prepare subtitle overlay cache strictly inside scaled platform safe zones
@@ -2497,7 +2670,7 @@ class EditorService:
                     offer = replace(offer, end_sec=nearby_cut)
             vox_events = [offer] if offer else [e for e in vox_events if e.kind == "folder_diagram"]
         vox_cache: dict[tuple[int, int], Overlay | None] = {}
-        sub_strip_h = max(110, int(round(320 * scale_factor)))
+        sub_strip_h = max(72, int(round(128 * scale_factor))) if is_single_word else max(110, int(round(320 * scale_factor)))
         scaled_sz = _scale_safe_zone(safe_zone, scale_factor)
         min_sub_top = scaled_sz.top_px + int(round(120 * scale_factor))
         max_safe_sub_y0 = max(min_sub_top, target_h - scaled_sz.bottom_px - sub_strip_h)
@@ -2523,6 +2696,7 @@ class EditorService:
         lanes = {}
         clean_single_styles = {
             "studio_podcast",
+            "modern_podcast",
             "cinematic_editorial",
             "emotional_storytelling",
             "luxury_editorial",
@@ -2531,7 +2705,12 @@ class EditorService:
             "minimalist",
         }
         if sub_style in clean_single_styles and podcast_plan and not vis.get("has_explicit_sub_y"):
-            lanes = caption_lanes(video_path, podcast_plan, keep_segments)
+            lanes = caption_lanes(
+                video_path,
+                podcast_plan,
+                keep_segments,
+                wide_framing_mode=vis["wide_framing_mode"],
+            )
             for group in chunks:
                 shot = next((shot for shot in podcast_shots if shot.out_start <= group["start"] < shot.out_end), None)
                 if shot in lanes:
@@ -2542,14 +2721,135 @@ class EditorService:
                 if offer.start_sec <= group["start"] < offer.end_sec:
                     group["anchor_y"] = CAPTION_LANE
 
-        behind_title_rgba: np.ndarray | None = None
-        behind_dur = float(vis.get("behind_subject_duration_sec") or 0.0)
-        behind_text = str(vis.get("behind_subject_text") or "").strip()
-        if behind_text and vis["overlay_allowed"] and not effects_cfg.preserve_original_edit and behind_dur > 0.1:
+        banner = podcast_plan["banner"] if podcast_plan else None
+        protected_bottom = 0
+        if banner and banner.get("detected"):
+            usable = int(dec_h * max(0.5, float(banner["banner_top_pct"]) - 0.015))
+            protected_bottom = round((dec_h - usable) * target_w / max(1, dec_w))
+
+        editorial_plan: GraphicsTimeline | None = None
+        if podcast_shots or is_single_word or words_for_captions:
+            eff_wide_mode = (
+                vis["wide_framing_mode"]
+                if vis["wide_framing_mode"] in {"auto", "dual_stack", "editorial_stage", "kinetic_rack"}
+                else "auto"
+            )
+            eff_trans_style = (
+                vis["transition_style"]
+                if vis["transition_style"] in {"cut", "mask_wipe"}
+                else "cut"
+            )
+            if chunks:
+                cap_words_tl = [
+                    {k: w[k] for k in ("word", "start", "end")}
+                    for c in chunks
+                    for w in c["words"]
+                    if float(w["end"]) > float(w["start"]) and str(w.get("word", "")).strip()
+                ]
+            else:
+                cap_words_tl = [
+                    {k: w[k] for k in ("word", "start", "end")}
+                    for w in (words_for_captions or [])
+                    if float(w["end"]) > float(w["start"]) and str(w.get("word", "")).strip()
+                ]
+            if cap_words_tl:
+                cap_words_tl = repair_word_timings(cap_words_tl, min_duration_sec=0.05, max_end_sec=out_duration)
+                cap_words_tl = [
+                    {k: w[k] for k in ("word", "start", "end")}
+                    for w in cap_words_tl
+                    if float(w["end"]) > float(w["start"])
+                ][:4000]
+            eff_sub_y_tl = max(0.2, min(0.9, (sub_y0 + sub_strip_h / 2) / max(1, target_h)))
+            eff_hook_dur_tl = max(0.0, min(8.0, float(hook_duration_sec)))
+            eff_hook_text_tl = (hook_text[:120] if hook_style != "none" else "")
+            base_tl = GraphicsTimeline(
+                **self._graphics_type(vis),
+                source_ranges=[(s.src_start, s.src_end) for s in keep_segments],
+                plate_duration_sec=out_duration,
+                captions_override=cap_words_tl,
+                hook_text=eff_hook_text_tl,
+                hook_duration_sec=eff_hook_dur_tl,
+                subtitle_position_y_pct=eff_sub_y_tl,
+                wide_framing_mode=eff_wide_mode,
+                transition_style=eff_trans_style,
+            )
+            face_obs_flat = (
+                (
+                    [
+                        f
+                        for _, _, group in (podcast_plan.get("speaker_samples") or [])
+                        for f in group
+                        if isinstance(f, (tuple, list)) and len(f) >= 3
+                    ]
+                    or podcast_plan.get("face_centers")
+                )
+                if podcast_plan
+                else None
+            )
+            events = plan_editorial_events(
+                base_tl,
+                wide_framing_mode=vis["wide_framing_mode"],
+                shots=podcast_shots,
+                face_obs=face_obs_flat,
+                camera_events=podcast_plan.get("camera_events") if podcast_plan else None,
+            )
+            for graphic in vox_events:
+                g_start = round(max(0.0, float(graphic.start_sec)), 3)
+                g_end = round(min(out_duration, float(graphic.end_sec)), 3)
+                if g_end <= g_start + 0.01:
+                    continue
+                is_dup = any(
+                    ev.kind == "diagram"
+                    and (
+                        abs(ev.start - g_start) < 0.5
+                        or not (ev.end <= g_start or ev.start >= g_end)
+                    )
+                    for ev in events
+                )
+                if not is_dup:
+                    events.append(
+                        EditorialEvent(
+                            kind="diagram",
+                            start=g_start,
+                            end=g_end,
+                            decision=graphic.kind,
+                            reason="The graphic illustrates a relationship or quantity from the transcript.",
+                            payload={
+                                "headline": graphic.headline,
+                                "sublabel": graphic.sublabel,
+                                "vox_kind": graphic.kind,
+                            },
+                        )
+                    )
+            events.append(
+                EditorialEvent(
+                    kind="color",
+                    start=0.0,
+                    end=round(out_duration, 3),
+                    decision=effects_cfg.color_grade_preset or "none",
+                    reason="Color treatment resolved from editable template and campaign rules.",
+                )
+            )
+            valid_events: list[EditorialEvent] = []
+            for ev in events:
+                s_clamped = max(0.0, float(ev.start))
+                e_clamped = min(out_duration, float(ev.end))
+                if e_clamped > s_clamped + 0.005:
+                    if s_clamped != ev.start or e_clamped != ev.end:
+                        ev = ev.model_copy(update={"start": round(s_clamped, 3), "end": round(e_clamped, 3)})
+                    valid_events.append(ev)
+            editorial_plan = GraphicsTimeline(
+                **{k: v for k, v in base_tl.model_dump().items() if k != "editorial_events"},
+                editorial_events=valid_events,
+            )
+            if podcast_plan is not None:
+                podcast_plan["editorial_plan"] = editorial_plan
+
+        def _render_behind_title_rgba(text: str) -> np.ndarray:
             from clipflow.core.typography import load_editorial_font, measure_tracked_text, draw_tracked_text
             b_img = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
             b_draw = ImageDraw.Draw(b_img)
-            b_label = behind_text.upper()
+            b_label = text.upper()
             b_lines = b_label.split(" ", 1) if (len(b_label) > 7 and " " in b_label) else [b_label]
             b_size = max(44, int(round((102 if len(b_lines) == 2 else 128) * scale_factor)))
             b_font = load_editorial_font("Bebas Neue", b_size, weight=800)
@@ -2580,7 +2880,26 @@ class EditorService:
                     letter_spacing=3.5 * scale_factor,
                 )
                 by_cur += int(round(bth * 0.96))
-            behind_title_rgba = np.array(b_img, dtype=np.uint8)
+            return np.array(b_img, dtype=np.uint8)
+
+        behind_title_rgba: np.ndarray | None = None
+        behind_start = 0.05
+        behind_end = float(vis.get("behind_subject_duration_sec") or 0.0)
+        behind_text = str(vis.get("behind_subject_text") or "").strip()
+        if vis["overlay_allowed"] and not effects_cfg.preserve_original_edit:
+            if behind_text and behind_end > 0.1:
+                behind_title_rgba = _render_behind_title_rgba(behind_text)
+            elif vis.get("behind_subject_depth_enabled") and editorial_plan is not None:
+                depth_ev = next(
+                    (ev for ev in editorial_plan.editorial_events if ev.kind == "depth_title"),
+                    None,
+                )
+                if depth_ev is not None:
+                    ev_text = str((depth_ev.payload or {}).get("text") or depth_ev.decision).strip()
+                    if ev_text:
+                        behind_title_rgba = _render_behind_title_rgba(ev_text)
+                        behind_start = float(depth_ev.start)
+                        behind_end = float(depth_ev.end)
 
         top_overlay = _render_top_overlay_strip(
             target_w,
@@ -2590,6 +2909,81 @@ class EditorService:
             safe_zone=safe_zone,
             scale_factor=scale_factor,
         )
+        attr_overlay = (
+            _render_source_attribution_overlay(
+                target_w,
+                vis["source_attribution"],
+                safe_zone=safe_zone,
+                scale_factor=scale_factor,
+            )
+            if (
+                vis["overlay_allowed"]
+                and not effects_cfg.preserve_original_edit
+                and vis.get("source_attribution")
+                and not brand_badge
+            )
+            else None
+        )
+        motion_overlay_cache: OrderedDict[tuple[str, int, int], Overlay | None] = OrderedDict()
+
+        def _get_motion_overlay(
+            layer_kind: str,
+            ev_idx: int,
+            ev: EditorialEvent,
+            t_out_val: float,
+        ) -> Overlay | None:
+            q_tick = round(t_out_val * 24)
+            key = (layer_kind, ev_idx, q_tick)
+            if key in motion_overlay_cache:
+                motion_overlay_cache.move_to_end(key)
+                return motion_overlay_cache[key]
+            q_t = q_tick / 24.0
+            if q_t < ev.start:
+                q_t = ev.start
+            elif q_t >= ev.end:
+                q_t = max(ev.start, ev.end - 1e-4)
+            safe_r = max(scaled_sz.left_px + int(round(120 * scale_factor)), target_w - scaled_sz.right_px)
+            rgba = None
+            if layer_kind == "stage_header":
+                rgba = render_editorial_stage_header(
+                    ev,
+                    q_t,
+                    target_w,
+                    target_h,
+                    safe_left=scaled_sz.left_px,
+                    safe_right=safe_r,
+                    safe_top=scaled_sz.top_px + round(12 * scale_factor),
+                    scale_factor=scale_factor,
+                )
+            elif layer_kind == "ledger":
+                rgba = render_analytical_ledger(
+                    ev,
+                    q_t,
+                    target_w,
+                    target_h,
+                    safe_left=scaled_sz.left_px,
+                    safe_right=safe_r,
+                    protected_bottom=protected_bottom,
+                    scale_factor=scale_factor,
+                )
+            elif layer_kind == "numeric_counter":
+                rgba = render_numeric_counter_strip(
+                    ev,
+                    q_t,
+                    target_w,
+                    target_h,
+                    variant=vis["numeric_counter_mode"],
+                    safe_left=scaled_sz.left_px,
+                    safe_right=safe_r,
+                    safe_bottom=scaled_sz.bottom_px,
+                    protected_bottom=protected_bottom,
+                    scale_factor=scale_factor,
+                )
+            ov = _prepare_cached_overlay(rgba) if rgba is not None else None
+            motion_overlay_cache[key] = ov
+            if len(motion_overlay_cache) > 24:
+                motion_overlay_cache.popitem(last=False)
+            return ov
         sub_cache: dict[tuple[Any, ...], Overlay] = {}
         hook_cache: dict[int, Overlay | None] = {}
         caption_cursor = 0
@@ -2712,23 +3106,6 @@ class EditorService:
             "-i", "pipe:0",
         ]
         total_expected_out_frames = max(1, int(round(out_duration * out_fps)))
-        editorial_plan = None
-        if sub_style == "studio_podcast":
-            events = [EditorialEvent(kind="camera", start=s.out_start, end=s.out_end,
-                                     decision=s.shot_type, reason=s.reason) for s in podcast_shots]
-            if hook_text and hook_style != "none" and hook_duration_sec > .1:
-                events.append(headline_event(hook_text, min(hook_duration_sec,out_duration)))
-            for graphic in vox_events:
-                events.append(EditorialEvent(kind="diagram", start=graphic.start_sec, end=graphic.end_sec,
-                                             decision=graphic.kind, reason="The graphic illustrates a relationship or quantity from the transcript."))
-            events.append(EditorialEvent(kind="color", start=0, end=out_duration, decision=effects_cfg.color_grade_preset,
-                                         reason="Color treatment resolved from editable template and campaign rules."))
-            editorial_plan = GraphicsTimeline(
-                **self._graphics_type(vis), source_ranges=[(s.src_start,s.src_end) for s in keep_segments],
-                plate_duration_sec=out_duration, editorial_events=events,
-                captions_override=[{k:w[k] for k in ("word","start","end")} for c in chunks for w in c["words"]],
-                hook_text=hook_text if hook_style != "none" else "", hook_duration_sec=hook_duration_sec,
-                subtitle_position_y_pct=(sub_y0+sub_strip_h/2)/target_h)
         browser_layer = None
         graphics_warning = None
         if offer and vis["graphics_renderer"] == "browser":
@@ -2816,6 +3193,13 @@ class EditorService:
         keep_index = 0
         src_frame_idx = 0
         out_frame_idx = 0
+        behind_state: dict[str, Any] = {}
+        prev_shot_ref: PodcastShot | None = None
+        prev_canvas: np.ndarray | None = None
+        has_mask_wipe = bool(
+            editorial_plan
+            and any(ev.kind == "transition" and ev.decision == "mask_wipe" for ev in editorial_plan.editorial_events)
+        )
 
         try:
             assert dec_proc.stdout is not None
@@ -2841,6 +3225,7 @@ class EditorService:
                 frame = np.frombuffer(raw, dtype=np.uint8).reshape((dec_h, dec_w, 3))
                 manual_pair = vis["wide_portrait"]
                 pair_active = manual_pair is not None and manual_pair.includes(wanted)
+                active_shot: PodcastShot | None = None
                 # A manually approved reframe keeps the source camera and its real interaction.
                 # Managed campaign banners take precedence over the custom layout.
                 if pair_active and not (podcast_plan and podcast_plan["banner"]["detected"]):
@@ -2858,7 +3243,15 @@ class EditorService:
                         if sh_cand.out_start <= t_out <= sh_cand.out_end:
                             active_shot = sh_cand
                             break
-                    canvas = compose_podcast(frame, podcast_plan, active_shot, target_w, target_h, t_out=t_out)
+                    canvas = compose_podcast(
+                        frame,
+                        podcast_plan,
+                        active_shot,
+                        target_w,
+                        target_h,
+                        t_out=t_out,
+                        wide_framing_mode=vis["wide_framing_mode"],
+                    )
                     if active_shot in lanes:
                         sub_y0 = max(min_sub_top, min(max_safe_sub_y0, round(target_h*lanes[active_shot])-sub_strip_h//2))
                 else:
@@ -2871,6 +3264,11 @@ class EditorService:
                     )
                     canvas = self._crop_vertical_frame(frame, cx, target_w, target_h, dec_w, dec_h, crop_w, crop_h, zoom=zoom)
 
+                cut_reset = active_shot is not prev_shot_ref
+                if cut_reset:
+                    behind_state.pop("prev_alpha", None)
+                prev_shot_ref = active_shot
+
                 if has_broll and broll_proc is not None and broll_proc.stdout is not None and broll_start <= t_out <= broll_end:
                     braw = broll_proc.stdout.read(broll_frame_bytes)
                     if len(braw) == broll_frame_bytes:
@@ -2882,15 +3280,36 @@ class EditorService:
                         elif fade > 0.01:
                             cv2.addWeighted(bframe, fade, canvas, 1.0 - fade, 0.0, dst=canvas)
 
-                if behind_title_rgba is not None and 0.05 <= t_out <= behind_dur:
-                    b_fade = max(0.0, min(1.0, (t_out - 0.05) / 0.25, (behind_dur - t_out) / 0.28))
+                if has_mask_wipe and editorial_plan is not None:
+                    active_wipe = next(
+                        (
+                            ev
+                            for ev in editorial_plan.editorial_events
+                            if ev.kind == "transition" and ev.decision == "mask_wipe" and ev.start <= t_out < ev.end
+                        ),
+                        None,
+                    )
+                    if active_wipe is not None and prev_canvas is not None:
+                        canvas = apply_mask_wipe(prev_canvas, canvas, active_wipe, t_out=t_out)
+                    else:
+                        prev_canvas = canvas.copy()
+
+                if behind_title_rgba is not None and behind_start <= t_out <= behind_end:
+                    b_fade = max(0.0, min(1.0, (t_out - behind_start) / 0.25, (behind_end - t_out) / 0.28))
                     if b_fade > 0.02:
                         step_title = behind_title_rgba if b_fade >= 0.99 else np.stack(
                             [behind_title_rgba[:, :, 0], behind_title_rgba[:, :, 1], behind_title_rgba[:, :, 2],
                              np.clip(behind_title_rgba[:, :, 3].astype(np.float32) * b_fade, 0, 255).astype(np.uint8)],
                             axis=-1,
                         )
-                        canvas = apply_behind_subject_title(canvas, step_title)
+                        face_box = _resolve_behind_face_box(podcast_plan, active_shot, t_out, vis["wide_framing_mode"])
+                        canvas = apply_behind_subject_title(
+                            canvas,
+                            step_title,
+                            face_box=face_box,
+                            state=behind_state,
+                            cut_reset=cut_reset,
+                        )
 
                 if effects_cfg.has_any_effect():
                     is_burst = any(abs(t_out - ct) <= 0.26 for ct in cut_out_times)
@@ -2901,16 +3320,82 @@ class EditorService:
                         is_transition_burst=is_burst,
                     )
 
-                hook_ov = None if browser_layer and sub_style != "studio_podcast" else _get_hook_overlay(t_out)
+                active_stage_item: tuple[int, EditorialEvent] | None = None
+                active_ledger_item: tuple[int, EditorialEvent] | None = None
+                active_counter_item: tuple[int, EditorialEvent] | None = None
+                motion_overlays_allowed = (
+                    editorial_plan is not None
+                    and vis["overlay_allowed"]
+                    and not effects_cfg.preserve_original_edit
+                )
+                if motion_overlays_allowed and editorial_plan is not None:
+                    if vis["stage_header_enabled"]:
+                        diag_match = next(
+                            (
+                                (idx, ev)
+                                for idx, ev in enumerate(editorial_plan.editorial_events)
+                                if ev.kind == "diagram"
+                                and (ev.payload or {}).get("vox_kind") != "folder_diagram"
+                                and ev.start <= t_out < ev.end
+                            ),
+                            None,
+                        )
+                        title_match = next(
+                            (
+                                (idx, ev)
+                                for idx, ev in enumerate(editorial_plan.editorial_events)
+                                if ev.kind == "title" and ev.start <= t_out < ev.end
+                            ),
+                            None,
+                        )
+                        active_stage_item = diag_match or title_match
+                    if vis["analytical_ledger_enabled"]:
+                        active_ledger_item = next(
+                            (
+                                (idx, ev)
+                                for idx, ev in enumerate(editorial_plan.editorial_events)
+                                if ev.kind == "ledger" and ev.start <= t_out < ev.end
+                            ),
+                            None,
+                        )
+                    if vis["numeric_counter_enabled"]:
+                        active_counter_item = next(
+                            (
+                                (idx, ev)
+                                for idx, ev in enumerate(editorial_plan.editorial_events)
+                                if ev.kind == "diagram"
+                                and (ev.payload or {}).get("vox_kind") != "folder_diagram"
+                                and ev.start <= t_out < ev.end
+                            ),
+                            None,
+                        )
+
+                stage_owns_title = bool(motion_overlays_allowed and vis["stage_header_enabled"])
+                motion_handles_diagram = bool(
+                    (active_stage_item is not None and active_stage_item[1].kind == "diagram")
+                    or active_counter_item is not None
+                )
+
+                hook_ov = None if (stage_owns_title or (browser_layer and sub_style != "studio_podcast")) else _get_hook_overlay(t_out)
                 if hook_ov is not None:
                     _blend(canvas, hook_ov, 0)
 
-                if offer and offer.start_sec <= t_out < offer.end_sec:
-                    banner = podcast_plan["banner"] if podcast_plan else None
-                    protected_bottom = 0
-                    if banner and banner["detected"]:
-                        usable = int(dec_h * max(.5, banner["banner_top_pct"] - .015))
-                        protected_bottom = round((dec_h-usable)*target_w/dec_w)
+                if active_stage_item is not None:
+                    sh_ov = _get_motion_overlay("stage_header", active_stage_item[0], active_stage_item[1], t_out)
+                    if sh_ov is not None:
+                        _blend(canvas, sh_ov, 0)
+
+                if active_ledger_item is not None:
+                    lg_ov = _get_motion_overlay("ledger", active_ledger_item[0], active_ledger_item[1], t_out)
+                    if lg_ov is not None:
+                        _blend(canvas, lg_ov, 0)
+
+                if active_counter_item is not None:
+                    nc_ov = _get_motion_overlay("numeric_counter", active_counter_item[0], active_counter_item[1], t_out)
+                    if nc_ov is not None:
+                        _blend(canvas, nc_ov, 0)
+
+                if offer and offer.start_sec <= t_out < offer.end_sec and not motion_handles_diagram:
                     canvas = blend_offer_support(
                         canvas, offer, t_out, safe_left=scaled_sz.left_px,
                         safe_right=target_w-scaled_sz.right_px, safe_bottom=scaled_sz.bottom_px,
@@ -2919,6 +3404,8 @@ class EditorService:
                 elif vox_events:
                     for v_idx, v_ev in enumerate(vox_events):
                         if v_ev.start_sec <= t_out <= v_ev.end_sec:
+                            if motion_handles_diagram and v_ev.kind != "folder_diagram":
+                                continue
                             q_step = out_frame_idx if v_ev.kind == "offer_terms" else int(round((t_out - v_ev.start_sec) * 18.0))
                             v_key = (v_idx, q_step)
                             if v_key not in vox_cache:
@@ -2929,8 +3416,7 @@ class EditorService:
                                     target_h,
                                     v_ev,
                                     t_out,
-                                    protected_bottom=(round((dec_h-int(dec_h*max(.5,podcast_plan["banner"]["banner_top_pct"]-.015)))*target_w/dec_w)
-                                                      if podcast_plan and podcast_plan["banner"]["detected"] else 0),
+                                    protected_bottom=protected_bottom,
                                     safe_top=scaled_sz.top_px + int(round(20 * scale_factor)),
                                     scale_factor=scale_factor,
                                 )
@@ -2942,9 +3428,15 @@ class EditorService:
 
                 if top_overlay is not None:
                     _blend(canvas, top_overlay)
+                if attr_overlay is not None:
+                    _blend(canvas, attr_overlay)
 
                 caption_y = sub_y0
-                offer_active = offer is not None and offer.start_sec <= t_out < offer.end_sec
+                offer_active = (
+                    offer is not None
+                    and offer.start_sec <= t_out < offer.end_sec
+                    and not motion_handles_diagram
+                )
                 if offer_active or pair_active:
                     caption_y = min(max_safe_sub_y0, round(target_h * CAPTION_LANE) - sub_strip_h//2)
                 if out_frame_idx % 6 == 0:
@@ -2956,10 +3448,10 @@ class EditorService:
                         max(scaled_sz.left_px + 40, target_w - scaled_sz.right_px),
                     )
                 # Resolve single-word visibility at the center of the presented frame.
-                caption_time = t_out + .5 / out_fps if sub_style == "studio_podcast" else t_out
+                caption_time = t_out + 0.5 / out_fps if is_single_word else t_out
                 sub_ov = None if browser_layer else _get_subtitle_overlay(caption_time, last_bg_luma)
                 if sub_ov is not None:
-                    if sub_style in clean_single_styles:
+                    if is_single_word or sub_style in clean_single_styles:
                         shade_behind_glyphs(canvas, sub_ov, caption_y)
                     _blend(canvas, sub_ov, caption_y)
 
@@ -3168,8 +3660,9 @@ class EditorService:
                 pad_ms=tpl.silence_pad_ms if tpl else 160,
             )
             dur = keeps[-1].out_end
+            src_fps = float(src.fps or 30.0)
             t_off = float(time_offset_sec) if time_offset_sec is not None else min(1.4, dur * 0.25)
-            t_off = max(0.0, min(max(0.0, dur - 1 / max(1, src.fps or 30)), t_off))
+            t_off = max(0.0, min(max(0.0, dur - 1 / max(1, src_fps)), t_off))
             keep = next((part for part in keeps if t_off < part.out_end), keeps[-1])
             source_time = keep.src_start + t_off - keep.out_start
             crop_mode = clip.crop_mode
@@ -3211,6 +3704,7 @@ class EditorService:
 
         dec_h, dec_w = frame.shape[:2]
         preview_podcast_plan = None
+        preview_shot = None
         manual_pair = vis["wide_portrait"]
         pair_active = manual_pair is not None and manual_pair.includes(source_time)
         if pair_active:
@@ -3240,13 +3734,41 @@ class EditorService:
                         detected_centers.append((fcx, fcy, fh))
                 detected_centers.sort(key=lambda item: item[0])
             shot_type = "wide_twoshot" if len(detected_centers) >= 2 else ("single_closeup" if detected_centers else "wide_twoshot")
-            preview_shot = PodcastShot(0.0, max(1.0, dur), shot_type, 0.5, 1.0, 1.0, 1.0, "Preview frame")
+            preview_shot = PodcastShot(
+                0.0,
+                max(1.0, dur),
+                shot_type,
+                0.5,
+                1.0,
+                1.0,
+                1.0,
+                "Preview frame",
+                wide_framing_mode=vis["wide_framing_mode"],
+            )
+            preview_samples = (
+                [
+                    (round(k * 0.5, 2), True, [(c[0], c[1], c[2], 0.05) for c in detected_centers[:2]])
+                    for k in range(int(max(1.0, dur) / 0.5) + 2)
+                ]
+                if detected_centers
+                else []
+            )
             preview_podcast_plan = {
                 "banner": banner_info,
                 "face_centers": detected_centers[:2],
                 "shots": [preview_shot],
+                "wide_framing_mode": vis["wide_framing_mode"],
+                **({"speaker_samples": preview_samples} if preview_samples else {}),
             }
-            canvas = compose_podcast(frame, preview_podcast_plan, preview_shot, target_w, target_h)
+            canvas = compose_podcast(
+                frame,
+                preview_podcast_plan,
+                preview_shot,
+                target_w,
+                target_h,
+                t_out=t_off,
+                wide_framing_mode=vis["wide_framing_mode"],
+            )
         else:
             crop_h = dec_h
             crop_w = min(dec_w, max(2, int(round((crop_h * target_w / target_h) / 2.0)) * 2))
@@ -3278,6 +3800,18 @@ class EditorService:
                 protected_bottom=protected,
             )
 
+        is_single_word = (
+            vis["caption_mode"] == "single_word"
+            or vis["max_words_per_line"] == 1
+            or (vis["caption_mode"] == "auto" and vis["subtitle_style"] in SINGLE_WORD_STYLES)
+        )
+        preview_fps = min(24.0, max(15.0, src_fps))
+        sub_strip_h = (
+            max(72, int(round(128 * scale_factor)))
+            if is_single_word
+            else max(110, int(round(320 * scale_factor)))
+        )
+
         browser_preview = False
         if not offer and vis["graphics_renderer"] == "browser":
             words = captions_override if captions_override is not None else remapped
@@ -3285,14 +3819,13 @@ class EditorService:
                 words = [{"word": word, "start": t_off+i*.35, "end": t_off+(i+1)*.35}
                          for i, word in enumerate(preview_text.split())]
             groups = _group_word_chunks(words, max_words=vis["max_words_per_line"], style=vis["subtitle_style"], caption_mode=vis["caption_mode"])
-            sub_strip_h = max(110, round(320*scale_factor))
             min_y = scaled_sz.top_px + round(120*scale_factor)
             max_y = max(min_y, target_h-scaled_sz.bottom_px-sub_strip_h)
             y = vis["subtitle_position_y_pct"]
             if crop_mode == "gaming_facecam_top":
                 y = max(y, .72)
             y = (max(min_y, min(max_y, int(target_h*y)-sub_strip_h//2))+sub_strip_h/2)/target_h
-            fps = min(24., max(15., float(src.fps or 30.)))
+            fps = preview_fps
             spec = dict(**self._graphics_type(vis), width=target_w, height=target_h, fps=fps, frames=[int(t_off*fps)],
                         hook_text=eff_hook_text if eff_hook_style != "none" and vis["subtitle_style"] != "studio_podcast" else "", hook_duration_sec=eff_hook_dur,
                         subtitle_position_y_pct=y, groups=groups if not tpl or tpl.subtitle_enabled else [])
@@ -3342,33 +3875,93 @@ class EditorService:
         )
         if top_overlay is not None:
             _blend(canvas, top_overlay)
+        if (
+            vis["overlay_allowed"]
+            and not effects_cfg.preserve_original_edit
+            and vis.get("source_attribution")
+            and not brand_badge
+        ):
+            attr_ov = _render_source_attribution_overlay(
+                target_w,
+                vis["source_attribution"],
+                safe_zone=safe_zone,
+                scale_factor=scale_factor,
+            )
+            if attr_ov is not None:
+                _blend(canvas, attr_ov)
 
         # Show an explicit preview phrase or the caption active on the edited timeline.
+        sample_t = t_off + 0.5 / preview_fps if is_single_word else t_off
         if preview_text and preview_text.strip():
             custom_words = [
                 {"word": w, "start": i * 0.35, "end": (i + 1) * 0.35}
                 for i, w in enumerate(preview_text.strip().split())
             ]
-            chosen_chunk = {
-                "start": 0.0,
-                "end": max(1.0, len(custom_words) * 0.35),
-                "words": custom_words,
-            }
+            if is_single_word:
+                preview_chunks = _group_word_chunks(
+                    custom_words,
+                    max_words=vis["max_words_per_line"],
+                    style=vis["subtitle_style"],
+                    caption_mode=vis["caption_mode"],
+                )
+                chosen_chunk = preview_chunks[0] if preview_chunks else None
+            else:
+                chosen_chunk = {
+                    "start": 0.0,
+                    "end": max(1.0, len(custom_words) * 0.35),
+                    "words": custom_words,
+                }
         else:
             words = captions_override if captions_override is not None else remapped
+            if words:
+                words = repair_word_timings(words, min_duration_sec=0.12, max_end_sec=dur)
             chunks = _group_word_chunks(
                 words,
                 max_words=vis["max_words_per_line"],
                 style=vis["subtitle_style"],
                 caption_mode=vis["caption_mode"],
             )
-            chosen_chunk = next((c for c in chunks if c["start"] - (0 if c.get("single") else .08) <= t_off < c["end"] + (0 if c.get("single") else .12)), None)
+            chosen_chunk = next(
+                (
+                    c
+                    for c in chunks
+                    if c["start"] - (0 if c.get("single") else 0.08)
+                    <= sample_t
+                    < c["end"] + (0 if c.get("single") else 0.12)
+                ),
+                None,
+            )
 
+        clean_single_styles = {
+            "studio_podcast",
+            "modern_podcast",
+            "cinematic_editorial",
+            "emotional_storytelling",
+            "luxury_editorial",
+            "documentary",
+            "kinetic_typography",
+            "minimalist",
+        }
         if not browser_preview and chosen_chunk and (tpl is None or tpl.subtitle_enabled):
-            sub_strip_h = max(110, int(round(320 * scale_factor)))
             min_sub_top = scaled_sz.top_px + int(round(120 * scale_factor))
             max_safe_sub_y0 = max(min_sub_top, target_h - scaled_sz.bottom_px - sub_strip_h)
             position = CAPTION_LANE if offer_active or pair_active else vis["subtitle_position_y_pct"]
+            if (
+                not offer_active
+                and not pair_active
+                and preview_podcast_plan is not None
+                and preview_shot is not None
+                and not vis.get("has_explicit_sub_y")
+                and (is_single_word or vis["subtitle_style"] in clean_single_styles)
+            ):
+                p_lanes = caption_lanes(
+                    video_path,
+                    preview_podcast_plan,
+                    keeps,
+                    wide_framing_mode=vis["wide_framing_mode"],
+                )
+                if preview_shot in p_lanes:
+                    position = p_lanes[preview_shot]
             sub_y0 = max(min_sub_top, min(max_safe_sub_y0, round(target_h * position) - sub_strip_h // 2))
             bg_luma = sample_region_luminance(
                 canvas,
@@ -3379,7 +3972,7 @@ class EditorService:
             )
             w_idx = 0
             for wi, w in enumerate(chosen_chunk["words"]):
-                if t_off >= float(w.get("start", 0.0)):
+                if sample_t >= float(w.get("start", 0.0)):
                     w_idx = wi
             sub_ov = _render_subtitle_strip(
                 target_w,
@@ -3402,7 +3995,7 @@ class EditorService:
                 bg_luminance=bg_luma,
                 auto_contrast=vis["caption_auto_contrast"],
             )
-            if vis["subtitle_style"] == "studio_podcast":
+            if is_single_word or vis["subtitle_style"] in clean_single_styles:
                 shade_behind_glyphs(canvas, sub_ov, sub_y0)
             _blend(canvas, sub_ov, sub_y0)
 

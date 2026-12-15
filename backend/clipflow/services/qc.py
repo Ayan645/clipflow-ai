@@ -68,18 +68,40 @@ class ClipsQCService:
                 except Exception:
                     tpl_effects = {}
             eff_cfg = {**tpl_effects, **(style_ov.get("effects") or {})}
-            sub_y_pct = float(
-                style_ov.get("subtitle_position_y_pct")
-                or (tpl.subtitle_position_y_pct if tpl else 0.74)
-            )
+            wide_framing_mode = str(style_ov.get("wide_framing_mode") or "auto")
+            has_explicit_sub_y = "subtitle_position_y_pct" in style_ov and style_ov.get("subtitle_position_y_pct") is not None
+            if has_explicit_sub_y:
+                sub_y_pct = float(style_ov["subtitle_position_y_pct"])
+            elif wide_framing_mode == "editorial_stage":
+                sub_y_pct = 0.740
+            else:
+                sub_y_pct = float(tpl.subtitle_position_y_pct if tpl else 0.74)
             sub_style = str(style_ov.get("subtitle_style") or (tpl.subtitle_style if tpl else "modern_podcast"))
+            caption_mode = str(style_ov.get("caption_mode") or "auto").lower()
             sub_enabled = bool(tpl.subtitle_enabled) if tpl else True
+
+        single_word_styles = {
+            "studio_podcast",
+            "modern_podcast",
+            "cinematic_editorial",
+            "emotional_storytelling",
+            "luxury_editorial",
+            "documentary",
+            "minimalist",
+            "kinetic_typography",
+            "streamer_reaction",
+            "gaming",
+        }
+        is_single_word = sub_style in single_word_styles or caption_mode == "single_word"
+        glyph_half_h = 64.0 if is_single_word else 75.0
 
         issues: list[dict[str, Any]] = []
         metrics: dict[str, Any] = {
             "clip_id": clip_id,
             "platform_target": platform_target,
             "subtitle_style": sub_style,
+            "wide_framing_mode": wide_framing_mode,
+            "resolved_caption_y_pct": round(sub_y_pct, 3),
         }
 
         def _add(severity: str, code: str, message: str, time_sec: float | None = None) -> None:
@@ -109,13 +131,13 @@ class ClipsQCService:
         # 2. Safe zone check for configured caption placement
         sz = get_platform_safe_zone(platform_target)
         sub_y_px = sub_y_pct * 1920.0
-        if sub_y_px + 75.0 > 1920.0 - sz.bottom_px:
+        if sub_y_px + glyph_half_h > 1920.0 - sz.bottom_px:
             _add(
                 "warning",
                 "caption_safe_zone_bottom",
                 f"Subtitle placement ({sub_y_pct:.0%}) sits inside the {platform_target} bottom UI safe zone.",
             )
-        elif sub_y_px - 75.0 < sz.top_px:
+        elif sub_y_px - glyph_half_h < sz.top_px:
             _add(
                 "warning",
                 "caption_safe_zone_top",
@@ -139,6 +161,18 @@ class ClipsQCService:
             w for w in source_words if trim_s <= float(w.get("end", 0.0)) and float(w.get("start", 0.0)) <= trim_e
         ]
         if sub_enabled and active_words:
+            zero_dur_words = [
+                w for w in active_words
+                if float(w.get("end", 0.0)) <= float(w.get("start", 0.0))
+            ]
+            metrics["zero_duration_word_count"] = len(zero_dur_words)
+            if zero_dur_words:
+                _add(
+                    "warning",
+                    "zero_duration_words",
+                    f"{len(zero_dur_words)} transcript word(s) have 0ms duration (start >= end) before timing repair.",
+                    time_sec=float(zero_dur_words[0].get("start", 0.0)),
+                )
             groups = group_semantic_phrases(active_words, style=sub_style, max_words=5)
             long_groups = [g for g in groups if len(" ".join(w["word"] for w in g["words"])) > 54]
             if long_groups:

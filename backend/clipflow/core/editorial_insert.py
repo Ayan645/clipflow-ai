@@ -13,16 +13,20 @@ CAPTION_LANE = .628
 
 
 def plan_offer_support(words, duration):
-    event=plan_offer_terms(words,duration)
+    event = plan_offer_terms(words, duration)
     if event is None or event.sharing_sec is None:
         return event
-    # Clear the illustration at a short, isolated reply so the reaction gets the frame.
-    for previous,word in zip(words,words[1:]):
-        token=word["word"].strip().casefold()
-        start=word["start"]
-        if (event.sharing_sec+.6 <= start < event.end_sec
-                and start-previous["end"] >= .22 and token in {"hard.","yes.","no.","exactly."}):
-            return replace(event,end_sec=start)
+    # Clear the illustration at any short, isolated reply so the reaction gets the frame.
+    for previous, word in zip(words, words[1:]):
+        clean_tok = str(word.get("word", "")).strip()
+        start = float(word["start"])
+        if (
+            event.sharing_sec + 0.6 <= start < event.end_sec
+            and start - float(previous["end"]) >= 0.22
+            and 1 < len(clean_tok) <= 10
+            and clean_tok.endswith((".", "!", "?"))
+        ):
+            return replace(event, end_sec=start)
     return event
 
 
