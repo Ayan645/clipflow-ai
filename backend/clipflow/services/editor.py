@@ -1082,9 +1082,17 @@ def analyze_framing_timeline(
     except Exception as exc:
         logger.warning("MediaPipe initialization fallback to OpenCV: %s", exc)
 
-    haar_xml = Path(cv2.__file__).parent / "data" / "haarcascade_frontalface_default.xml"
+    haar_xml = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+    if not haar_xml.exists():
+        haar_xml = Path(cv2.__file__).parent / "data" / "haarcascade_frontalface_default.xml"
     if haar_xml.exists():
         haar = cv2.CascadeClassifier(str(haar_xml))
+    haar_profile = None
+    prof_xml = Path(cv2.data.haarcascades) / "haarcascade_profileface.xml"
+    if not prof_xml.exists():
+        prof_xml = Path(cv2.__file__).parent / "data" / "haarcascade_profileface.xml"
+    if prof_xml.exists():
+        haar_profile = cv2.CascadeClassifier(str(prof_xml))
 
     cap = cv2.VideoCapture(str(video_path))
     speaker_samples = []
@@ -1098,6 +1106,7 @@ def analyze_framing_timeline(
     candidate_track_id: int | None = None
     candidate_streak = 0
     prev_gray_small: np.ndarray | None = None
+    prev_gray_hi: np.ndarray | None = None
 
     try:
         for i in range(n_samples):
@@ -1131,17 +1140,27 @@ def analyze_framing_timeline(
                 mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
                 res = landmarker.detect(mp_img)
                 # A wide studio camera can make each face too small for the detector.
-                # Inspect its two halves only when the whole-frame pass missed a guest.
+                # Inspect its two halves at higher resolution only when the whole-frame pass missed a guest.
                 if crop_mode == "auto_podcast_director" and fw > 1.4 * fh and len(res.face_landmarks) < 2:
                     existing = [np.mean([point.x for point in face]) for face in res.face_landmarks]
-                    for left, right in ((0, sw // 2), (sw // 2, sw)):
-                        tile = np.ascontiguousarray(rgb[:, left:right])
+                    hi_scale = min(1.0, 1280.0 / max(1, fw))
+                    rgb_hi = (
+                        cv2.cvtColor(
+                            cv2.resize(frame, (int(fw * hi_scale), max(2, int(fh * hi_scale))), interpolation=cv2.INTER_AREA),
+                            cv2.COLOR_BGR2RGB,
+                        )
+                        if hi_scale < 1.0
+                        else cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    )
+                    hi_w = rgb_hi.shape[1]
+                    for left, right in ((0, hi_w // 2), (hi_w // 2, hi_w)):
+                        tile = np.ascontiguousarray(rgb_hi[:, left:right])
                         local = landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=tile))
                         for index, face in enumerate(local.face_landmarks):
                             for point in face:
-                                point.x = (left + point.x * (right-left)) / sw
+                                point.x = (left + point.x * (right - left)) / hi_w
                             center = np.mean([point.x for point in face])
-                            if all(abs(center - other) > .09 for other in existing):
+                            if all(abs(center - other) > 0.09 for other in existing):
                                 existing.append(center)
                                 res.face_landmarks.append(face)
                                 res.face_blendshapes.append(local.face_blendshapes[index])
@@ -1257,6 +1276,55 @@ def analyze_framing_timeline(
                 det_xs.sort()
                 if len(det_xs) >= 2 and (det_xs[-1] - det_xs[0]) >= 0.22:
                     detected_pair = (det_xs[0], det_xs[-1])
+
+            if crop_mode == "auto_podcast_director" and fw > 1.4 * fh and len(measured_faces) < 2 and (haar is not None or haar_profile is not None):
+                hi_w = min(fw, 960)
+                hi_h = max(2, int(round(fh * hi_w / max(1, fw))))
+                gray_hi = cv2.cvtColor(
+                    frame if hi_w == fw else cv2.resize(frame, (hi_w, hi_h), interpolation=cv2.INTER_AREA),
+                    cv2.COLOR_BGR2GRAY,
+                )
+                min_sz = max(32, hi_w // 28)
+                cand_haar: list[tuple[int, int, int, int]] = []
+                if haar is not None and not haar.empty():
+                    for (fx, fy, fbw, fbh) in haar.detectMultiScale(gray_hi, scaleFactor=1.08, minNeighbors=4, minSize=(min_sz, min_sz)):
+                        cand_haar.append((int(fx), int(fy), int(fbw), int(fbh)))
+                if haar_profile is not None and not haar_profile.empty():
+                    for (fx, fy, fbw, fbh) in haar_profile.detectMultiScale(gray_hi, scaleFactor=1.08, minNeighbors=4, minSize=(min_sz, min_sz)):
+                        cand_haar.append((int(fx), int(fy), int(fbw), int(fbh)))
+                    for (fx, fy, fbw, fbh) in haar_profile.detectMultiScale(cv2.flip(gray_hi, 1), scaleFactor=1.08, minNeighbors=4, minSize=(min_sz, min_sz)):
+                        cand_haar.append((int(hi_w - fx - fbw), int(fy), int(fbw), int(fbh)))
+                existing_xs = [f[0] for f in measured_faces]
+                for (fx, fy, fbw, fbh) in cand_haar:
+                    cx = (fx + fbw * 0.5) / max(1, hi_w)
+                    cy = (fy + fbh * 0.5) / max(1, hi_h)
+                    fh_n = fbh / max(1, hi_h)
+                    if not all(abs(cx - ox) > 0.14 for ox in existing_xs):
+                        continue
+                    motion = 0.0
+                    if prev_gray_hi is not None and prev_gray_hi.shape == gray_hi.shape:
+                        my0 = fy + int(fbh * 0.55)
+                        my1 = min(hi_h, fy + fbh)
+                        mx0 = fx + int(fbw * 0.2)
+                        mx1 = min(hi_w, fx + int(fbw * 0.8))
+                        if my1 > my0 and mx1 > mx0:
+                            diff = np.abs(
+                                gray_hi[my0:my1, mx0:mx1].astype(np.int16)
+                                - prev_gray_hi[my0:my1, mx0:mx1].astype(np.int16)
+                            )
+                            motion = float(np.mean(diff)) / 255.0
+                    measured_faces.append((float(cx), float(cy), float(fh_n), float(motion)))
+                    existing_xs.append(float(cx))
+                prev_gray_hi = gray_hi
+                if len(measured_faces) >= 2:
+                    xs_m = sorted(f[0] for f in measured_faces)
+                    if (xs_m[-1] - xs_m[0]) >= 0.22:
+                        detected_pair = (float(xs_m[0]), float(xs_m[-1]))
+                    if detected_cx is None:
+                        best_f = max(measured_faces, key=lambda f: f[3] * 2.0 + f[2])
+                        detected_cx = float(best_f[0])
+                elif detected_cx is None and measured_faces:
+                    detected_cx = float(measured_faces[0][0])
 
             if detected_cx is None and haar is not None:
                 gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
@@ -1528,9 +1596,9 @@ def _render_source_attribution_overlay(
     if not text:
         return None
     sz = _scale_safe_zone(safe_zone or PLATFORM_SAFE_ZONES["universal_vertical"], scale_factor)
-    font_sz = max(10, int(round(22 * scale_factor)))
+    font_sz = max(11, int(round(24 * scale_factor)))
     font = load_editorial_font("Inter", font_sz, weight=600, devanagari=_contains_devanagari(text))
-    y0 = max(sz.top_px + int(round(8 * scale_factor)), int(round(118 * scale_factor)))
+    y0 = max(sz.top_px + int(round(8 * scale_factor)), int(round(112 * scale_factor)))
     min_x = max(sz.left_px, int(round(72 * scale_factor)))
     max_x = min(int(round(990 * scale_factor)), width - min_x)
     if max_x <= min_x + 40:
@@ -1539,16 +1607,15 @@ def _render_source_attribution_overlay(
     draw = ImageDraw.Draw(img)
     bbox = draw.textbbox((0, 0), text, font=font)
     tw = bbox[2] - bbox[0]
-    while font_sz > 10 and tw > (max_x - min_x):
-        font_sz = max(10, int(round(font_sz * 0.88)))
+    while font_sz > 11 and tw > (max_x - min_x):
+        font_sz = max(11, int(round(font_sz * 0.88)))
         font = load_editorial_font("Inter", font_sz, weight=600, devanagari=_contains_devanagari(text))
         bbox = draw.textbbox((0, 0), text, font=font)
         tw = bbox[2] - bbox[0]
     x0 = max(min_x, max_x - tw)
-    alpha = int(round(255 * 0.72))
-    shadow_alpha = int(round(255 * 0.50))
-    off = max(1, int(round(1.5 * scale_factor)))
-    draw.text((x0 + off, y0 + off), text, font=font, fill=(10, 12, 16, shadow_alpha))
+    alpha = int(round(255 * 0.78))
+    off = max(1, int(round(1.0 * scale_factor)))
+    draw.text((x0 + off, y0 + off), text, font=font, fill=(8, 10, 14, 160))
     draw.text((x0, y0), text, font=font, fill=(248, 246, 240, alpha))
     return _prepare_cached_overlay(img)
 
@@ -2025,16 +2092,31 @@ class EditorService:
         )
 
         # Merge Effects: template effects_json -> clip effects_json / nested effects dict -> direct keys
+        _grade_aliases = {
+            "documentary_warm": "kodak_warm",
+            "editorial_contrast": "clean_commercial",
+        }
+
+        def _norm_eff(d: dict[str, Any] | None) -> dict[str, Any]:
+            if not isinstance(d, dict):
+                return {}
+            out = dict(d)
+            if isinstance(out.get("color_grade_preset"), str):
+                g_key = out["color_grade_preset"].lower().strip()
+                if g_key in _grade_aliases:
+                    out["color_grade_preset"] = _grade_aliases[g_key]
+            return out
+
         tpl_eff_raw: dict[str, Any] = {}
         if tpl and getattr(tpl, "effects_json", None):
             try:
                 tpl_eff_raw = json.loads(tpl.effects_json or "{}")
             except Exception:
                 tpl_eff_raw = {}
-        eff_cfg = EffectsConfig.from_dict(tpl_eff_raw)
+        eff_cfg = EffectsConfig.from_dict(_norm_eff(tpl_eff_raw))
         if isinstance(style_ov.get("effects"), dict):
-            eff_cfg = eff_cfg.merged_with(style_ov["effects"])
-        eff_cfg = eff_cfg.merged_with(style_ov)
+            eff_cfg = eff_cfg.merged_with(_norm_eff(style_ov["effects"]))
+        eff_cfg = eff_cfg.merged_with(_norm_eff(style_ov))
 
         tpl_punch_zoom = (
             bool(style_ov["punch_in_zoom"])
@@ -2406,7 +2488,9 @@ class EditorService:
 
         # Compute meaningful transition & reaction beats upfront for both film burns and synchronized SFX
         beat_times: list[float] = []
-        if effects_cfg.film_burn_intensity > 0.0 or (sound_cfg.sound_design_enabled and sound_cfg.film_burn_sfx):
+        if effects_cfg.film_burn_intensity > 0.0 or (
+            sound_cfg.sound_design_enabled and sound_cfg.film_burn_sfx and not sound_cfg.structural_sfx_only
+        ):
             if hook_text and hook_duration_sec > 0.4:
                 beat_times.append(round(hook_duration_sec, 3))
             beat_times.extend(cut_out_times[:6])
@@ -2661,6 +2745,8 @@ class EditorService:
                 out_duration,
                 hook_duration_sec=hook_duration_sec if hook_text else 0.0,
             )
+            if vis["stage_header_enabled"] or vis["numeric_counter_enabled"]:
+                vox_events = [e for e in vox_events if e.kind == "folder_diagram"]
         if sub_style == "studio_podcast":
             offer = plan_offer_support(words_for_captions,out_duration) if vis["vox_callouts_enabled"] and vis["overlay_allowed"] and not effects_cfg.preserve_original_edit else None
             if offer:
@@ -3226,6 +3312,7 @@ class EditorService:
                 manual_pair = vis["wide_portrait"]
                 pair_active = manual_pair is not None and manual_pair.includes(wanted)
                 active_shot: PodcastShot | None = None
+                eff_shot: PodcastShot | None = None
                 # A manually approved reframe keeps the source camera and its real interaction.
                 # Managed campaign banners take precedence over the custom layout.
                 if pair_active and not (podcast_plan and podcast_plan["banner"]["detected"]):
@@ -3243,17 +3330,28 @@ class EditorService:
                         if sh_cand.out_start <= t_out <= sh_cand.out_end:
                             active_shot = sh_cand
                             break
+                    eff_shot = active_shot
+                    if active_shot.shot_type != "wide_twoshot":
+                        live_now = _live_faces_at(podcast_plan, t_out)
+                        if live_now is not None and len(live_now) >= 2 and (live_now[-1][0] - live_now[0][0]) >= 0.20:
+                            dom_face = max(live_now, key=lambda f: float(f[3]) * 2.0 + float(f[2]))
+                            eff_shot = replace(active_shot, shot_type="wide_twoshot", cx=float(dom_face[0]))
                     canvas = compose_podcast(
                         frame,
                         podcast_plan,
-                        active_shot,
+                        eff_shot,
                         target_w,
                         target_h,
                         t_out=t_out,
                         wide_framing_mode=vis["wide_framing_mode"],
                     )
-                    if active_shot in lanes:
-                        sub_y0 = max(min_sub_top, min(max_safe_sub_y0, round(target_h*lanes[active_shot])-sub_strip_h//2))
+                    if eff_shot is not active_shot and not vis.get("has_explicit_sub_y"):
+                        if vis["wide_framing_mode"] == "editorial_stage":
+                            sub_y0 = max(min_sub_top, min(max_safe_sub_y0, round(target_h * 0.740) - sub_strip_h // 2))
+                        elif vis["wide_framing_mode"] in {"auto", "dual_stack"}:
+                            sub_y0 = max(min_sub_top, min(max_safe_sub_y0, round(target_h * 0.50) - sub_strip_h // 2))
+                    elif active_shot in lanes:
+                        sub_y0 = max(min_sub_top, min(max_safe_sub_y0, round(target_h * lanes[active_shot]) - sub_strip_h // 2))
                 else:
                     cx = interpolate_crop_center(cx_samples, cx_dt, t_out, cut_out_times)
                     zoom = compute_punch_zoom_factor(
@@ -3349,7 +3447,12 @@ class EditorService:
                             None,
                         )
                         active_stage_item = diag_match or title_match
-                    if vis["analytical_ledger_enabled"]:
+                    if (
+                        vis["analytical_ledger_enabled"]
+                        and eff_shot is not None
+                        and eff_shot.shot_type == "wide_twoshot"
+                        and vis["wide_framing_mode"] == "editorial_stage"
+                    ):
                         active_ledger_item = next(
                             (
                                 (idx, ev)

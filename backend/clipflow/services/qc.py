@@ -304,16 +304,27 @@ class ClipsQCService:
                 prev_frame_small = small
 
                 # Caption ROI contrast check
-                cy0 = max(0, int((sub_y_pct - 0.07) * fh))
-                cy1 = min(fh, int((sub_y_pct + 0.07) * fh))
-                cx0 = int(fw * 0.12)
-                cx1 = int(fw * 0.88)
-                roi = frame[cy0:cy1, cx0:cx1]
-                if roi.size:
-                    rgb = roi[:, :, ::-1].astype(np.float32) / 255.0
-                    lum = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
-                    lo, hi = np.percentile(lum, [10, 95])
-                    contrasts.append(float((hi + 0.05) / (lo + 0.05)))
+                cand_ys = [sub_y_pct]
+                if wide_framing_mode == "dual_stack":
+                    cand_ys.append(0.50)
+                best_frame_contrast: float | None = None
+                for y_cand in cand_ys:
+                    cy0 = max(0, int((y_cand - 0.07) * fh))
+                    cy1 = min(fh, int((y_cand + 0.07) * fh))
+                    cx0 = int(fw * 0.12)
+                    cx1 = int(fw * 0.88)
+                    roi = frame[cy0:cy1, cx0:cx1]
+                    if roi.size:
+                        rgb = roi[:, :, ::-1].astype(np.float32) / 255.0
+                        lum = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
+                        lo, hi = np.percentile(lum, [10, 99.5 if is_single_word else 95])
+                        c_val = float((hi + 0.05) / (lo + 0.05))
+                        if best_frame_contrast is None or c_val > best_frame_contrast:
+                            best_frame_contrast = c_val
+                if best_frame_contrast is not None:
+                    # In single-word mode, skip silent-pause frames over solid dark margins when checking contrast
+                    if not (is_single_word and active_words and not any(float(w.get("start", 0.0)) <= ts <= float(w.get("end", 0.0)) for w in active_words)):
+                        contrasts.append(best_frame_contrast)
 
                 # Face obstruction check vs subtitle vertical band
                 if not haar.empty():

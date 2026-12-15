@@ -155,15 +155,16 @@ def plan_offer_terms(words: list[dict[str, Any]], duration: float) -> VoxCallout
             continue
         prefix_words = len(match.group(0).split())
         currency_idx = i + prefix_words - 1
+        num_idx = max(i, currency_idx - 2)
         if currency_idx >= len(words):
             continue
         for position in range(currency_idx + 1, min(i + 25, len(tokens) - 1)):
             count = _NUMBER_WORDS.get(tokens[position], tokens[position])
             if not count.isdecimal() or tokens[position + 1] not in {"years", "year", "months", "month", "seasons", "season"}:
                 continue
-            start = float(words[currency_idx]["end"])
-            reveal = float(words[position + 1]["end"])
-            if not start < reveal < min(start + 8.0, duration - 1.0):
+            start = float(words[num_idx]["start"])
+            reveal = float(words[position]["start"])
+            if not start < reveal < min(start + 10.0, duration - 0.8):
                 continue
             amount, magnitude, currency = match.groups()
             symbol = {"pounds": "£", "dollars": "$", "euros": "€"}[currency]
@@ -286,12 +287,28 @@ def plan_analytical_pillars(
     clause_starts = {"want", "continue", "keep", "need", "have", "still", "can", "will", "never", "always"}
     clauses: list[dict[str, Any]] = []
     cur: list[dict[str, Any]] = []
-    for w in words:
+    for idx_w, w in enumerate(words):
         tok = str(w.get("word", "")).strip()
         if not tok:
             continue
+        low_tok = re.sub(r"[^a-z]", "", tok.lower())
+        next_low = (
+            re.sub(r"[^a-z]", "", str(words[idx_w + 1].get("word", "")).lower())
+            if idx_w + 1 < len(words)
+            else ""
+        )
+        if cur and len(cur) >= 3 and low_tok in {"and", "but"} and next_low in clause_starts:
+            clauses.append(
+                {
+                    "words": list(cur),
+                    "text": " ".join(str(x["word"]).strip(" ,.!?:;") for x in cur),
+                    "start": float(cur[0]["start"]),
+                    "end": float(cur[-1]["end"]),
+                }
+            )
+            cur = []
         cur.append(w)
-        if tok.endswith((".", "!", "?", ",", ";", ":")) or len(cur) >= 7:
+        if tok.endswith((".", "!", "?", ",", ";", ":")) or len(cur) >= 12:
             if len(cur) >= 2:
                 clauses.append(
                     {
@@ -312,32 +329,54 @@ def plan_analytical_pillars(
             }
         )
 
-    # Detect 2-3 consecutive clauses with parallel predicate starters or tight multi-pillar cadence
+    # Detect 2-3 consecutive clauses with parallel predicate starters, keeping the longest run
+    aux_stop = {
+        "i", "we", "you", "they", "it", "the", "a", "an", "and", "but", "so", "that",
+        "to", "for", "of", "in", "at", "do", "also", "want", "continue", "keep",
+        "play", "playing", "need", "have", "still", "can", "will", "never", "always",
+    }
+    best_parallel: list[dict[str, Any]] = []
     parallel_nodes: list[dict[str, Any]] = []
     for cl in clauses:
         cl_tokens = [re.sub(r"[^a-z]", "", str(x["word"]).lower()) for x in cl["words"]]
-        has_parallel = any(t in clause_starts for t in cl_tokens[:4])
-        if not has_parallel and not (2 <= len(cl["words"]) <= 6):
-            if len(parallel_nodes) >= 2:
-                break
+        has_parallel = any(t in clause_starts for t in cl_tokens[:6])
+        if not has_parallel:
+            if len(parallel_nodes) > len(best_parallel):
+                best_parallel = list(parallel_nodes)
             parallel_nodes = []
             continue
         if parallel_nodes and cl["start"] - parallel_nodes[-1]["start"] > 10.0:
-            if len(parallel_nodes) >= 2:
-                break
+            if len(parallel_nodes) > len(best_parallel):
+                best_parallel = list(parallel_nodes)
             parallel_nodes = []
-        # Condense clause to concise <= 4 word verbatim pillar label
-        content_words = [
-            str(x["word"]).strip(" ,.!?:;")
+        concrete_words = [
+            (str(x["word"]).strip(" ,.!?:;"), float(x["start"]))
             for x in cl["words"]
-            if re.sub(r"[^a-z0-9]", "", str(x["word"]).lower()) not in {"i", "we", "you", "they", "it", "the", "a", "an", "and", "but", "so", "that", "to", "for", "of", "in"}
+            if re.sub(r"[^a-z0-9]", "", str(x["word"]).lower()) not in aux_stop
         ]
-        label_words = content_words[:3] if len(content_words) >= 2 else [str(x["word"]).strip(" ,.!?:;") for x in cl["words"][:3]]
+        if len(concrete_words) >= 2:
+            chosen = concrete_words[-3:] if len(concrete_words) <= 3 else concrete_words[:3]
+            label_words = [cw[0] for cw in chosen]
+            node_t = chosen[0][1]
+        else:
+            fallback_words = [
+                (str(x["word"]).strip(" ,.!?:;"), float(x["start"]))
+                for x in cl["words"]
+                if re.sub(r"[^a-z0-9]", "", str(x["word"]).lower()) not in {"i", "we", "you", "they", "it", "the", "a", "an", "and", "but", "so", "that", "to", "for", "of", "in", "at", "do", "also"}
+            ]
+            chosen = fallback_words[:3] or [(str(x["word"]).strip(" ,.!?:;"), float(x["start"])) for x in cl["words"][:3]]
+            label_words = [cw[0] for cw in chosen]
+            node_t = chosen[0][1]
         label = " ".join(label_words).strip()
         if len(label) >= 4:
-            parallel_nodes.append({"label": label[:26], "start": round(cl["start"], 3), "end": round(cl["end"], 3)})
+            parallel_nodes.append({"label": label[:26], "start": round(node_t, 3), "end": round(cl["end"], 3)})
         if len(parallel_nodes) >= max_pillars:
-            break
+            if len(parallel_nodes) > len(best_parallel):
+                best_parallel = list(parallel_nodes)
+            parallel_nodes = []
+    if len(parallel_nodes) > len(best_parallel):
+        best_parallel = list(parallel_nodes)
+    parallel_nodes = best_parallel
 
     if len(parallel_nodes) >= 2 and (parallel_nodes[-1]["start"] - parallel_nodes[0]["start"]) >= 1.5:
         ev_start = round(max(0.0, parallel_nodes[0]["start"]), 3)
@@ -430,27 +469,32 @@ def extract_behind_subject_anchor(
     words: list[dict[str, Any]],
     duration: float,
     face_obs: list[Any] | None = None,
+    *,
+    skip_ranges: list[tuple[float, float]] | None = None,
 ) -> EditorialEvent | None:
     """Pick at most 1 concise high-salience spoken anchor when face geometry allows behind-subject depth."""
     if not words or duration < 3.0:
         return None
     if face_obs:
-        # Check face_width_ratio <= 0.40 assuming display headline spans ~0.85 of frame width
+        # Check face_width_ratio <= 0.40 on clear/wide shots assuming display headline spans ~0.85 of frame width
         widths = [float(f[2]) * 0.78 for f in face_obs if len(f) >= 3]
-        if widths and (max(widths) / 0.85) > 0.40:
+        if widths and (float(np.percentile(widths, 25)) / 0.85) > 0.40:
             return None
 
     for w in words:
         t = float(w.get("start", 0.0))
         if t < 0.8 or t > duration - 1.6:
             continue
-        raw = str(w.get("word", "")).strip(" ,.!?:;\"'")
+        if skip_ranges and any(s0 - 0.3 <= t <= s1 + 0.3 for s0, s1 in skip_ranges):
+            continue
+        raw_orig = str(w.get("word", "")).strip()
+        raw = raw_orig.strip(" ,.!?:;\"'")
         clean = re.sub(r"[^A-Za-z0-9£$€%]+", "", raw)
         if not (4 <= len(clean) <= 12):
             continue
-        if clean.casefold() in _STOPWORDS:
+        if clean.casefold() in _STOPWORDS or clean.casefold() in {"million", "billion", "thousand", "percent"}:
             continue
-        if is_emphasis_token(raw) or clean.casefold() in EMPHASIS_WORDS:
+        if is_emphasis_token(raw_orig) or clean.casefold() in EMPHASIS_WORDS:
             ev_s = round(max(0.15, t - 0.10), 3)
             ev_e = round(min(duration, t + 2.4), 3)
             if ev_e > ev_s + 0.8:

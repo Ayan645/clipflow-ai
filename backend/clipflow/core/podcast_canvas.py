@@ -140,24 +140,30 @@ def compose_podcast(
         usable_src_h = max(1, round(h * top))
         faces_ref = live_faces if (live_faces and len(live_faces) >= 1) else clip_faces
         if len(faces_ref) >= 2:
-            mid_cx = 0.5 * (faces_ref[0][0] + faces_ref[-1][0])
+            span_x0 = max(0.0, min(float(f[0]) for f in faces_ref) - 0.14)
+            span_x1 = min(1.0, max(float(f[0]) for f in faces_ref) + 0.14)
+            target_frac = max(0.82, min(0.98, span_x1 - span_x0))
+            mid_cx = 0.5 * (span_x0 + span_x1)
         elif len(faces_ref) == 1:
-            mid_cx = max(0.41, min(0.59, faces_ref[0][0]))
+            target_frac = 0.82
+            mid_cx = max(0.41, min(0.59, float(faces_ref[0][0])))
         else:
+            target_frac = 0.82
             mid_cx = 0.5
-        crop_w = max(2, min(w, round(0.82 * w)))
+        crop_w = max(2, min(w, round(target_frac * w)))
         crop_h = max(2, round(crop_w * (stage_h / max(1, width))))
         if crop_h > usable_src_h:
             crop_h = usable_src_h
-            crop_w = max(2, min(w, round(crop_h * width / max(1, stage_h))))
+        disp_h = min(stage_h, max(2, round(width * (crop_h / max(1, crop_w)))))
+        y_fit = stage_y0 + (stage_h - disp_h) // 2
         cx0 = max(0, min(w - crop_w, round(mid_cx * w - crop_w * 0.5)))
         cy0 = max(0, min(usable_src_h - crop_h, round(0.04 * h)))
         stage_crop = frame[cy0 : cy0 + crop_h, cx0 : cx0 + crop_w]
-        canvas[stage_y0:stage_y1] = cv2.resize(stage_crop, (width, stage_h), interpolation=cv2.INTER_AREA)
+        canvas[y_fit : y_fit + disp_h] = cv2.resize(stage_crop, (width, disp_h), interpolation=cv2.INTER_AREA)
         # 2px hairline champagne rules (#C8B89A @ 35% alpha over #111214)
         line_h = max(1, round(2 * height / 1920))
-        canvas[max(0, stage_y0 - line_h) : stage_y0] = (67, 76, 81)
-        canvas[stage_y1 : min(main_h, stage_y1 + line_h)] = (67, 76, 81)
+        canvas[max(0, y_fit - line_h) : y_fit] = (67, 76, 81)
+        canvas[y_fit + disp_h : min(main_h, y_fit + disp_h + line_h)] = (67, 76, 81)
     elif shot.shot_type == "wide_twoshot" and eff_mode == "kinetic_rack":
         rack_x, rack_scale, blur_px = _eval_camera_rack(plan, shot, t_out, sh_zoom)
         usable_src_h = max(1, round(h * top))
@@ -182,6 +188,8 @@ def compose_podcast(
         canvas[:top_h] = subject_panel(frame, pair[0], width, top_h, top, 0.30, cy_anchor=0.44)
         canvas[top_h : top_h + div_h] = (32, 29, 26)
         canvas[top_h + div_h : main_h] = subject_panel(frame, pair[1], width, bot_h, top, 0.31, cy_anchor=0.41)
+    elif shot.shot_type == "wide_twoshot" and eff_mode in {"auto", "dual_stack"} and live_faces is not None and len(live_faces) == 1:
+        canvas[:main_h] = subject_panel(frame, live_faces[0], width, main_h, top, 0.275, zoom=sh_zoom, cy_anchor=0.395)
     elif live_faces is None and shot.shot_type != "wide_twoshot" and clip_faces:
         face = min(clip_faces, key=lambda f: abs(f[0] - shot.cx))
         canvas[:main_h] = subject_panel(frame, face, width, main_h, top, 0.275, zoom=sh_zoom, cy_anchor=0.395)
