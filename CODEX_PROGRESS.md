@@ -113,3 +113,5 @@ Stable regression checkpoint on the M1: `124 passed in 164.23 s` with outbound m
 ### Dialogue-led Elvis trailer
 
 The separate trailer operation is available at `POST /api/sources/{id}/trailer-plan` and `POST /api/sources/{id}/trailer-render`. It uses the existing GraphicsTimeline with explicit sequencing, approved music-relative snap points, source dialogue with timed ducking, procedural sound accents and an output-clock typography pass. The M1 finished the 59.810-second final trailer in 62.60 seconds. The draft and final, reference scouting frames, a local transcription of the final mix and both edit plans are under ignored `data/trailer/`. Start with `hollywood-trailer-1080p.mp4`. See [the trailer study, API workflow and evidence](TRAILER_EDITING.md).
+
+Trailer regression checkpoint on the M1: `127 passed in 279.53 s`. The trailer integration test exercises the registered-source HTTP endpoints, time-reordered picture, motion-title pixels and a measured dialogue-to-music ratio on a real FFmpeg export.
