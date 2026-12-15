@@ -17,7 +17,8 @@ from clipflow.config import Settings
 from clipflow.core.hardware import detect_hardware
 from clipflow.db.database import DatabaseManager
 from clipflow.db.models import SourceMedia, TranscriptSegment
-from clipflow.services.ingestion import extract_audio_wav, staged_file, verify_source_file
+from clipflow.core.language import normalize_language
+from clipflow.services.ingestion import extract_audio_wav, probe_media, staged_file, verify_source_file
 
 logger = logging.getLogger("clipflow.transcription")
 
@@ -40,7 +41,7 @@ def select_whisper_model(
     Resolve (model_name, whisper_language_arg, initial_prompt) cleanly.
     Never forces an English-only (.en) model when multilingual, Hindi, or Hinglish is requested.
     """
-    hint = (language_hint or settings.transcription_language or "auto").strip().lower()
+    hint = normalize_language(language_hint or settings.transcription_language)
     is_mlx = whisper_backend == "mlx_whisper"
 
     if hint == "en":
@@ -56,9 +57,9 @@ def select_whisper_model(
         if model.endswith(".en"):
             model = model[:-3] or "small"
 
-    if hint in ("", "auto"):
+    if hint == "auto":
         return model, None, None
-    if hint in ("hinglish", "hi-en", "hi_en"):
+    if hint == "hinglish":
         return model, None, HINGLISH_PROMPT
     if hint == "hi":
         return model, "hi", None
@@ -149,6 +150,7 @@ class TranscriptionService:
         kwargs: dict[str, Any] = {
             "path_or_hf_repo": model_name,
             "word_timestamps": True,
+            "task": "transcribe",
             "verbose": False,
         }
         if language:
@@ -191,7 +193,7 @@ class TranscriptionService:
         )
         model = WhisperModel(model_name, device=device, compute_type=compute_type)
         try:
-            kwargs: dict[str, Any] = {"word_timestamps": True}
+            kwargs: dict[str, Any] = {"word_timestamps": True, "task": "transcribe"}
             if language:
                 kwargs["language"] = language
             if initial_prompt:
@@ -377,7 +379,7 @@ class TranscriptionService:
             managed_path = verify_source_file(src)
             has_audio = src.has_audio
             existing_wav = Path(src.audio_wav_path) if src.audio_wav_path else None
-            effective_hint = language_hint or src.language_hint or self.settings.transcription_language
+            effective_hint = normalize_language(language_hint or src.language_hint or self.settings.transcription_language)
 
         if not has_audio:
             with self.db.session() as session:
@@ -389,6 +391,15 @@ class TranscriptionService:
 
         if progress_cb:
             progress_cb(10.0, "extracting_audio_wav")
+
+        if effective_hint == "auto":
+            # Recognize a tagged English track. For other languages Whisper's
+            # multilingual auto detection avoids trusting unsupported container tags.
+            try:
+                if normalize_language(probe_media(managed_path).audio_language) == "en":
+                    effective_hint = "en"
+            except ValueError:
+                pass
 
         wav_path = existing_wav or (self.settings.audio_cache_dir / f"{sha256}.wav")
 

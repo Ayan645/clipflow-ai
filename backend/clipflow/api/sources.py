@@ -17,6 +17,7 @@ from clipflow.api.schemas import (
 )
 from clipflow.container import AppContainer
 from clipflow.db.models import SourceMedia
+from clipflow.services.creative import CreativePlanRequest, CreativeRenderRequest, build_creative_plan, render_creative
 from clipflow.services.ingestion import ALLOWED_VIDEO_EXTENSIONS, staged_file, verify_source_file
 
 router = APIRouter(prefix="/api/sources", tags=["sources"])
@@ -54,6 +55,33 @@ def get_transcript(source_id: int, ctx: AppContainer = Depends(get_ctx)):
         return ctx.ingestion.get_transcript(source_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+
+
+def _run_creative(source_id: int, ctx: AppContainer, request, operation):
+    with ctx.db.session() as session:
+        source = session.get(SourceMedia, source_id)
+        if source is None:
+            raise HTTPException(status_code=404, detail="Source not found")
+        session.expunge(source)
+    try:
+        return operation(ctx.settings, source, request)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post("/{source_id}/creative-plan")
+def plan_creative_source(source_id: int, request: CreativePlanRequest, ctx: AppContainer = Depends(get_ctx)):
+    return _run_creative(source_id, ctx, request, build_creative_plan)
+
+
+@router.post("/{source_id}/creative-render")
+def render_creative_source(source_id: int, request: CreativeRenderRequest, ctx: AppContainer = Depends(get_ctx)):
+    path = _run_creative(source_id, ctx, request, render_creative)
+    return FileResponse(path, media_type="video/mp4", filename=path.name)
 
 
 @router.post("/ingest-local", status_code=201)

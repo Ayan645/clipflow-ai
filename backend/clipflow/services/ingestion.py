@@ -43,6 +43,7 @@ class MediaProbeInfo:
     color_primaries: str = ""
     pix_fmt: str = ""
     is_hdr: bool = False
+    audio_language: str | None = None
 
 
 @contextmanager
@@ -121,7 +122,12 @@ def probe_media(path: Path, ffprobe_path: str | None = None) -> MediaProbeInfo:
     fmt = data.get("format", {})
 
     v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
-    a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    # Match FFmpeg automatic audio selection, which prefers the most channels
+    # and breaks ties by stream order. This also matches existing WAV caches.
+    a_stream = max(
+        (s for s in streams if s.get("codec_type") == "audio"),
+        key=lambda stream: int(stream.get("channels") or 0), default=None,
+    )
 
     duration = float(fmt.get("duration") or (v_stream or {}).get("duration") or (a_stream or {}).get("duration") or 0.0)
     width = int((v_stream or {}).get("width") or 0)
@@ -139,12 +145,9 @@ def probe_media(path: Path, ffprobe_path: str | None = None) -> MediaProbeInfo:
     color_transfer = str((v_stream or {}).get("color_transfer") or "").lower()
     color_primaries = str((v_stream or {}).get("color_primaries") or "").lower()
     pix_fmt = str((v_stream or {}).get("pix_fmt") or "").lower()
-    is_hdr = (
-        color_transfer in {"smpte2084", "arib-std-b67", "smpte428"}
-        or color_primaries == "bt2020"
-        or "10le" in pix_fmt
-        or "10be" in pix_fmt
-    )
+    is_hdr = color_transfer in {"smpte2084", "arib-std-b67"}
+    if color_transfer in {"", "unknown", "unspecified"}:
+        is_hdr = color_primaries == "bt2020"
     return MediaProbeInfo(
         duration_sec=duration,
         width=width,
@@ -158,6 +161,7 @@ def probe_media(path: Path, ffprobe_path: str | None = None) -> MediaProbeInfo:
         color_primaries=color_primaries,
         pix_fmt=pix_fmt,
         is_hdr=is_hdr,
+        audio_language=(a_stream or {}).get("tags", {}).get("language"),
     )
 
 
@@ -175,6 +179,8 @@ def extract_audio_wav(source_path: Path, dest_wav_path: Path, ffmpeg_path: str |
         cmd = [
             ffmpeg,
             "-y",
+            "-protocol_whitelist", "file,pipe",
+            "-format_whitelist", "mov,matroska,webm,avi",
             "-i", str(source_path),
             "-vn", "-af", "aresample=async=1:first_pts=0",
             "-ac", "1",

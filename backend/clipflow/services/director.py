@@ -14,7 +14,6 @@ import re
 from pathlib import Path
 from typing import Any
 
-import cv2
 import numpy as np
 
 from clipflow.core.effects import EffectsConfig, build_default_effects_for_style
@@ -56,52 +55,6 @@ def infer_content_category(
     if any(k in blob for k in ("youtube", "creator", "vlog", "deep dive", "long-form", "longform")):
         return "youtube_longform"
     return "general"
-
-
-def detect_already_edited_promo(
-    source_path: Path | None,
-    *,
-    start_sec: float = 0.0,
-    end_sec: float = 10.0,
-    scene_cuts: list[float] | None = None,
-) -> tuple[bool, str]:
-    """Heuristically detect already professionally edited promotional footage.
-
-    Looks for rapid commercial cut cadence alongside glossy letterbox bars or
-    high contrast/vignette grading so we preserve existing composition and audio.
-    """
-    cuts_in_window = [
-        c for c in (scene_cuts or []) if start_sec <= float(c) <= end_sec
-    ]
-    dur = max(1.0, end_sec - start_sec)
-    cuts_per_10s = (len(cuts_in_window) / dur) * 10.0
-    if cuts_per_10s >= 4.2:
-        return True, f"High commercial cut cadence ({cuts_per_10s:.1f} cuts/10s) detected"
-
-    if source_path is None or not source_path.exists():
-        return False, ""
-
-    cap = cv2.VideoCapture(str(source_path))
-    if not cap.isOpened():
-        return False, ""
-    try:
-        cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, (start_sec + min(2.0, dur * 0.3)) * 1000.0))
-        ok, frame = cap.read()
-        if not ok or frame is None:
-            return False, ""
-        h, w = frame.shape[:2]
-        if h < 120 or w < 120:
-            return False, ""
-        # Check crisp cinema letterboxing (pure black top & bottom strips)
-        top_mean = float(np.mean(frame[: max(8, int(h * 0.07)), :, :]))
-        bot_mean = float(np.mean(frame[h - max(8, int(h * 0.07)) :, :, :]))
-        mid_mean = float(np.mean(frame[int(h * 0.25) : int(h * 0.75), :, :]))
-        has_letterbox = top_mean < 8.5 and bot_mean < 8.5 and mid_mean > 32.0
-        if has_letterbox and cuts_per_10s >= 2.0:
-            return True, "Cinema letterbox + multi-cut editorial grading detected"
-        return False, ""
-    finally:
-        cap.release()
 
 
 def build_concise_hook_suggestion(moment: MomentCandidate | None, fallback_title: str = "") -> str:
@@ -279,17 +232,11 @@ class EditingDirector:
         dur = float(moment.duration_sec if moment else 30.0)
         wps = len(transcript.split()) / max(1.0, dur)
 
-        scene_cuts: list[float] = []
-        if moment and moment.scene_boundaries_json:
-            try:
-                scene_cuts = [float(x) for x in json.loads(moment.scene_boundaries_json)]
-            except Exception:
-                scene_cuts = []
-
         start_s = float(moment.start_sec) if moment else 0.0
         end_s = float(moment.end_sec) if moment else min(12.0, dur)
-        is_promo, promo_reason = detect_already_edited_promo(
-            source_path, start_sec=start_s, end_sec=end_s, scene_cuts=scene_cuts
+        campaign_title = campaign.title if campaign else ""
+        is_promo = getattr(campaign, "content_category", None) == "promo" or (
+            bool(re.search(r"\b(?:pre[- ]edited promo|commercial spot|official trailer)\b", campaign_title, re.I))
         )
 
         # Compute vocal excitement / reaction spike ratio
@@ -310,7 +257,7 @@ class EditingDirector:
             hook_style = "none"
             hook_dur = 0.0
             effects = EffectsConfig(preserve_original_edit=True)
-            notes.append(f"Preservation mode active: {promo_reason}")
+            notes.append("Preservation mode active for identified promotional footage")
         elif (m_cat == "gaming" and cat not in {"podcast", "interview", "storytelling"}) or cat == "gaming":
             style = "gaming"
             framing = "gaming_facecam_top"
@@ -319,7 +266,7 @@ class EditingDirector:
             hook_dur = 2.4
             effects = build_default_effects_for_style("gaming")
             notes.append("Gaming layout: HUD-safe captions + facecam/gameplay framing")
-        elif (m_cat == "streamer_reaction" and cat not in {"podcast", "interview"}) or cat == "streamer_vod" or (crest_ratio >= 2.2 and cat not in {"podcast", "interview"}):
+        elif (m_cat == "streamer_reaction" and cat not in {"podcast", "interview"}) or cat == "streamer_vod":
             style = "streamer_reaction"
             framing = "single_speaker"
             punch = True

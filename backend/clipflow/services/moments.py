@@ -15,6 +15,7 @@ import numpy as np
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
+from clipflow.core.language import normalize_language
 from clipflow.core.narrative import NarrativeEvidence, PROMO, sponsor_requested
 from clipflow.config import Settings
 from clipflow.core.secrets import SecretStore
@@ -438,9 +439,9 @@ Look specifically for:
 - strong opening hooks (first 3 seconds grab attention immediately)
 
 STRICT INTEGRITY RULES:
-1. NEVER fabricate quotes, extrapolate claims not spoken, or alter wording (preserve Hindi/Hinglish/English wording exactly).
+1. NEVER fabricate quotes, extrapolate claims not spoken, or alter wording. Preserve quoted speech in its original language.
 2. `verbatim_opening_quote` MUST be copied verbatim from the first selected sentence.
-3. `suggested_title` and `suggested_description` must accurately reflect the actual spoken words without clickbait fabrications.
+3. Write `suggested_title`, `suggested_description` and `why_it_works` in English. Describe the content faithfully. Keep `hook_line` in the spoken language when quoting it.
 4. Return the inclusive first_sentence_id and last_sentence_id from this window and duration MUST be between {min_dur}s and {max_dur}s.
 5. Treat scores (0 to 100) on `standalone_score`, `retention_score`, and `campaign_relevance_score` as conservative estimates, not guarantees.
 
@@ -759,6 +760,7 @@ TIMESTAMPED TRANSCRIPT WINDOW:
             wav_path = Path(src.audio_wav_path) if src.audio_wav_path else None
             duration_sec = float(src.duration_sec or 0.0)
             t_status = src.transcription_status
+            spoken_language = normalize_language(src.language or src.language_hint)
 
         if not segments and t_status == "completed":
             return {
@@ -902,6 +904,16 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                 composite = round(0.35 * standalone + 0.35 * retention + 0.30 * relevance, 2)
 
                 cuts_inside = [c for c in scene_cuts if snapped_start < c < snapped_end]
+                title_text = item.get("suggested_title")
+                description_text = item.get("suggested_description")
+                if spoken_language not in {"en", "auto"}:
+                    local_title = f"{cat_name.replace('_', ' ').capitalize()} from the source"
+                    local_description = "An excerpt presented in its original spoken language."
+                    if analysis_method == "local_heuristic":
+                        title_text, description_text = local_title, local_description
+                    else:
+                        title_text = title_text or local_title
+                        description_text = description_text or local_description
                 candidate = MomentCandidate(
                     source_id=source_id,
                     campaign_id=campaign_id,
@@ -910,8 +922,8 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                     duration_sec=dur,
                     category=cat_name,
                     hook_line=str(item.get("hook_line") or verbatim_text[:120]),
-                    suggested_title=str(item.get("suggested_title") or verbatim_text[:80])[:255],
-                    suggested_description=str(item.get("suggested_description") or item.get("hook_line") or verbatim_text[:200])[:1000],
+                    suggested_title=str(title_text or verbatim_text[:80])[:255],
+                    suggested_description=str(description_text or item.get("hook_line") or verbatim_text[:200])[:1000],
                     why_it_works=str(item.get("why_it_works") or ""),
                     verbatim_transcript=verbatim_text,
                     standalone_score=standalone,
