@@ -217,3 +217,50 @@ def test_encoded_transition_windows_and_overlapping_stereo_effects(client, sampl
     assert np.all(peak > .02)
     tail = abs(stereo[120000:140000]).max(axis=0)
     assert tail[0] > .03 and tail[1] < .005
+
+
+def test_percussion_onset_preserves_rest_and_finds_bright_attack():
+    from clipflow.services.trailer import _percussion_onset
+
+    t = np.arange(16000) / 16000
+    samples = .2 * np.sin(2*np.pi*240*t)
+    assert _percussion_onset(samples, .5) is None
+    samples[8320:8600] += np.random.default_rng(4).normal(0, .18, 280)
+    assert _percussion_onset(samples, .5) == pytest.approx(.52, abs=.015)
+
+
+def test_four_drums_match_four_picture_cuts(client, sample_video_path, tmp_path):
+    media = client.post("/api/sources/ingest-local", json={
+        "file_path": str(sample_video_path), "permission_verified": True, "auto_transcribe": False,
+    }).json()["source"]["id"]
+    route = f"/api/sources/{media}/trailer"
+    shots = [{"start_sec": 0, "end_sec": 1, "reason": "Hold"}]
+    for start in (4, 1, 4, 1):
+        shots.append({"start_sec": start, "end_sec": start+.3, "beat_hit_db": -8, "reason": "Strike"})
+    shots.append({"start_sec": 4, "end_sec": 5, "reason": "Resolve"})
+    request = {"concept": "Four cuts after the hold", "shots": shots, "music_source_id": media,
+               "music": {"at": 0, "start_sec": 1.8, "end_sec": 3.0, "reason": "Silent fixture"}}
+    plan = client.post(route+"-plan", json=request)
+    assert plan.status_code == 200, plan.text
+    events = plan.json()["timeline"]["editorial_events"]
+    times = [e["start"] for e in events if e["decision"] == "Cut-synchronized drum"]
+    assert times == pytest.approx([1, 1.3, 1.6, 1.9])
+    rendered = client.post(route+"-render", json=request)
+    assert rendered.status_code == 200, rendered.text[:400]
+    path = tmp_path/"hits.mp4"
+    path.write_bytes(rendered.content)
+    rgb = np.frombuffer(subprocess.check_output([
+        "ffmpeg", "-v", "error", "-i", str(path), "-vf", "scale=2:2,format=rgb24",
+        "-f", "rawvideo", "-",
+    ]), dtype=np.uint8).reshape(-1, 2, 2, 3)
+    red = rgb[:, 0, 0, 0] > rgb[:, 0, 0, 2]
+    assert (np.flatnonzero(np.diff(red))+1).tolist() == [30, 39, 48, 57, 66]
+    pcm = np.frombuffer(subprocess.check_output([
+        "ffmpeg", "-v", "error", "-i", str(path), "-ac", "1", "-ar", "48000", "-f", "f32le", "-",
+    ]), dtype="<f4")
+    for t in times:
+        sample = round(t*48000)
+        assert abs(pcm[sample-1200:sample-200]).max() < .002
+        assert abs(pcm[sample:sample+800]).max() > .1
+    shots[1].pop("beat_hit_db")
+    assert client.post(route+"-plan", json=request).status_code in (400, 422)

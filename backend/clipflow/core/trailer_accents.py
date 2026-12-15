@@ -27,7 +27,7 @@ class OpticalAccent(BaseModel):
 SFX_LENGTH = {
     "impact": .55, "sweep": .75, "whoosh": .56, "film_burn": .65, "swoosh": .36,
     "projector": 1.85, "shutter": .26, "pass_by": 1.42, "footfall": .24,
-    "downbeat": 1.6, "swell": 1.15,
+    "downbeat": 1.6, "swell": 1.15, "drum": .24,
 }
 
 
@@ -71,6 +71,12 @@ def sound_samples(kind: str) -> np.ndarray:
     elif kind == "footfall":
         mono = (_glide_phase(91+112*np.exp(-t*48))*.64 + noise(450, 2)) * np.exp(-t*25)
         mono += .44*noise(2600, 2)*np.exp(-abs(t-.038)*65)
+    elif kind == "drum":
+        # Short low tom with a beater and a midrange skin resonance for phone playback.
+        body = _glide_phase(62 + 108*np.exp(-t*54))
+        skin = _glide_phase(155 + 82*np.exp(-t*87))
+        mono = np.tanh(1.85*(body + .45*skin)*np.exp(-t*14))
+        mono += .64*noise(1080, 2.5)*np.exp(-t*42) + .55*noise(230, 1.8)*np.exp(-t*22)
     elif kind == "downbeat":
         mono = _glide_phase(43+67*np.exp(-t*27))*np.exp(-3.6*t)
         mono += .45*_glide_phase(86+35*np.exp(-t*12))*np.exp(-5.7*t)

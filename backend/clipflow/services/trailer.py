@@ -32,6 +32,11 @@ from clipflow.services.ingestion import probe_media, staged_file
 
 class TrailerShot(ShotWindow):
     snap_to_accent: bool = False
+    beat_hit_db: float | None = Field(default=None, ge=-24, le=-6)
+
+    @property
+    def minimum_duration(self) -> float:
+        return .25 if self.beat_hit_db is not None else .35
 
 
 class SidePanel(BaseModel):
@@ -93,7 +98,7 @@ class SoundAccent(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     at: float = Field(ge=0)
     kind: Literal["impact", "sweep", "whoosh", "film_burn", "swoosh", "projector",
-                  "shutter", "pass_by", "footfall", "downbeat", "swell"]
+                  "shutter", "pass_by", "footfall", "downbeat", "swell", "drum"]
     gain_db: float = Field(default=-14, ge=-36, le=-6)
     pan: float = Field(default=0, ge=-1, le=1)
     reason: str = Field(min_length=1, max_length=200)
@@ -157,7 +162,23 @@ def music_accents(samples: np.ndarray, sample_rate: int = 16000) -> list[float]:
     return sorted(round(hit, 3) for hit in selected)
 
 
-def _observe_music(settings: Settings, path: Path, music: AudioBeat) -> list[float]:
+def _percussion_onset(pcm: np.ndarray, target: float) -> float | None:
+    """Search only around an authored subdivision. Ignore sustained vocals and quiet beds."""
+    rate, size, hop = 16000, 768, 64
+    first = max(0, round((target-.08)*rate))
+    part = pcm[first:round((target+.08)*rate)]
+    if len(part) < size+4*hop:
+        return None
+    frames = np.lib.stride_tricks.sliding_window_view(part, size)[::hop]
+    band = np.abs(np.fft.rfft(frames * np.hanning(size), axis=1))[:, 135:365]
+    flux = np.maximum(0, np.log1p(band[4:])-np.log1p(band[:-4])).mean(axis=1)
+    peak = int(np.argmax(flux))
+    if flux[peak] < max(.006, 1.2*np.median(flux)):
+        return None
+    return (first + (peak+2)*hop + size//2) / rate
+
+
+def _observe_music(settings: Settings, path: Path, music: AudioBeat, targets: list[float]):
     caps = _ffmpeg(settings)
     with tempfile.TemporaryDirectory() as tmp:
         try:
@@ -170,7 +191,13 @@ def _observe_music(settings: Settings, path: Path, music: AudioBeat) -> list[flo
         except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
             raise RuntimeError("Unable to read the selected soundtrack range.") from exc
     pcm = np.frombuffer(result.stdout, dtype="<i2").astype(np.float32) / 32768.0
-    return [round(music.at + hit, 3) for hit in music_accents(pcm)]
+    hits = {}
+    for target in targets:
+        if music.at <= target < music.at + music.duration:
+            onset = _percussion_onset(pcm, target - music.at)
+            if onset is not None:
+                hits[target] = music.at + onset
+    return [round(music.at + hit, 3) for hit in music_accents(pcm)], hits
 
 
 def _validate(source: SourceMedia, music_source: SourceMedia, request: TrailerRequest) -> float:
@@ -178,10 +205,10 @@ def _validate(source: SourceMedia, music_source: SourceMedia, request: TrailerRe
     duration = sum(lengths)
     if (
         not 3 <= duration <= 65
-        or any(not 0.35 <= length <= 20 for length in lengths)
+        or any(not shot.minimum_duration-1e-7 <= length <= 20 for shot, length in zip(request.shots, lengths))
         or any(shot.end_sec > source.duration_sec for shot in request.shots)
     ):
-        raise ValueError("Use shots of 0.35 to 20 seconds within the source and a total of 3 to 65 seconds.")
+        raise ValueError("Use shots of 0.35 to 20 seconds (0.25 for drum hits) and a total of 3 to 65 seconds.")
     if request.music_source_id != music_source.id or not music_source.has_audio:
         raise ValueError("Choose a registered music source containing audio.")
     if len({p.side for p in request.side_panels}) != len(request.side_panels):
@@ -218,15 +245,22 @@ def plan_trailer(settings: Settings, source: SourceMedia, music_source: SourceMe
     music_path = permitted_source(music_source)
     _validate(source, music_source, request)
     fps = min(60.0, source.fps or 30.0)
-    accents = [hit for cue in request.score for hit in _observe_music(settings, music_path, cue)]
     boundaries = [0.0]
     cursor = 0.0
     for shot in request.shots:
         cursor += shot.end_sec - shot.start_sec
         boundaries.append(round(cursor * fps) / fps)
+    targets = [at for shot, at in zip(request.shots, boundaries) if shot.beat_hit_db is not None]
+    accents, percussion = [], {}
+    for cue in request.score:
+        onsets, hits = _observe_music(settings, music_path, cue, targets)
+        accents.extend(onsets)
+        percussion.update(hits)
     snapped = []
     for index, shot in enumerate(request.shots[:-1], 1):
-        if not shot.snap_to_accent or not accents:
+        following = request.shots[index]
+        drum = following.beat_hit_db is not None
+        if not drum and (not shot.snap_to_accent or not accents):
             continue
         original = boundaries[index]
         if any(cue.at - 0.35 <= original <= cue.at + cue.duration + 0.35 for cue in request.dialogue):
@@ -238,11 +272,13 @@ def plan_trailer(settings: Settings, source: SourceMedia, music_source: SourceMe
         phrase = next((cue for cue in request.score if cue.at <= original < cue.at + cue.duration), None)
         if phrase is None:
             continue
-        nearest = min((hit for hit in accents if phrase.at <= hit < phrase.at + phrase.duration),
-                      key=lambda hit: abs(original - hit), default=original)
+        nearest = percussion.get(original, original) if drum else min(
+            (hit for hit in accents if phrase.at <= hit < phrase.at + phrase.duration),
+            key=lambda hit: abs(original - hit), default=original)
         aligned = round(nearest * fps) / fps
         if (0 < abs(aligned - original) <= 0.16
-                and aligned - boundaries[index-1] >= 0.35 and boundaries[index+1] - aligned >= 0.35
+                and aligned - boundaries[index-1] >= shot.minimum_duration
+                and boundaries[index+1] - aligned >= following.minimum_duration
                 and shot.start_sec + aligned - boundaries[index-1] <= source.duration_sec
                 and request.shots[index].start_sec + boundaries[index+1] - aligned <= source.duration_sec):
             boundaries[index] = aligned
@@ -278,6 +314,11 @@ def plan_trailer(settings: Settings, source: SourceMedia, music_source: SourceMe
         add("sound", "Source ambience or practical effect", cue)
     for cue in request.titles:
         add("title", "Motion title", cue)
+    for shot, at in zip(request.shots, boundaries):
+        if shot.beat_hit_db is not None:
+            add("sound", "Cut-synchronized drum", SoundAccent(
+                at=at, kind="drum", gain_db=shot.beat_hit_db, reason=shot.reason,
+            ))
     for cue in request.sound_effects:
         add("sound", f"Procedural {cue.kind}", cue)
     for cue in request.optical_effects:
@@ -417,7 +458,8 @@ def _duck(dialogue: list[AudioBeat], source_sound: list[SourceSound], dialogue_d
     return f"*pow(10,-({strongest})/20)"
 
 
-def _finish(settings, source, film, music_path, request, duration, picture, scratch):
+def _finish(settings, source, film, music_path, request, timeline, picture, scratch):
+    duration = timeline.plate_duration_sec
     caps = _ffmpeg(settings)
     probe = probe_media(picture)
     args = ["-loglevel", "error", "-y", "-filter_complex_threads", "1", "-i", str(picture)]
@@ -541,9 +583,12 @@ def _finish(settings, source, film, music_path, request, duration, picture, scra
         )
         stems.append(f"[{label}]")
         index += 1
-    if request.sound_effects:
+    # Mix the resolved timeline. Recalculating positions from the encoder's FPS can drift.
+    effects = [SoundAccent.model_validate(event.payload) for event in timeline.editorial_events
+               if event.kind == "sound" and event.payload.get("kind") in SFX_LENGTH]
+    if effects:
         fx = scratch / "accents.f32le"
-        _write_accents(fx, request.sound_effects)
+        _write_accents(fx, effects)
         args += ["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", str(fx)]
         stems.append(f"[{index}:a]")
     filters.append(
@@ -577,7 +622,7 @@ def render_trailer(settings: Settings, source: SourceMedia, music_source: Source
                 timeline=timeline, quality=request.quality, audio="silence",
             ), duration)
             try:
-                return _finish(settings, source, film, music, request, duration, picture, Path(tmp))
+                return _finish(settings, source, film, music, request, timeline, picture, Path(tmp))
             finally:
                 picture.unlink(missing_ok=True)
     finally:
