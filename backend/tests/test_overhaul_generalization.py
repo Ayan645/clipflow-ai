@@ -643,3 +643,69 @@ def test_editor_sub_strip_clamping_and_universal_editorial_plan(container, sampl
     assert tl.subtitle_position_y_pct == pytest.approx(0.740, abs=0.015)
     assert any(ev.kind == "diagram" for ev in tl.editorial_events)
     assert any(ev.kind == "color" for ev in tl.editorial_events)
+
+
+def test_compose_podcast_filters_tiny_false_faces_from_dual_stack():
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    frame[:, 80:240] = (60, 140, 220)   # real foreground speaker on left
+    frame[:, 480:600] = (20, 20, 20)    # dark room / tiny reflection noise on right
+
+    plan = {
+        "banner": {"detected": False, "banner_top_pct": 1.0},
+        "face_centers": [(0.25, 0.40, 0.24), (0.85, 0.30, 0.06)],
+        "speaker_samples": [(1.0, True, [(0.25, 0.40, 0.24), (0.85, 0.30, 0.06)])],
+    }
+    shot = PodcastShot(0.0, 4.0, "wide_twoshot", 0.25, 1.0, 1.0, 1.0, "test")
+    out = compose_podcast(frame, plan, shot, 270, 480, t_out=1.0, wide_framing_mode="dual_stack")
+    # Real foreground speaker fills portrait subject_panel cleanly (no empty bottom half or letterbox matte)
+    assert int(out[:200].mean()) > 40
+    assert int(out[280:].mean()) > 40
+
+
+def test_qc_evaluates_split_seam_for_stacked_podcast_frames(container, tmp_path, monkeypatch):
+    import cv2
+
+    # Build a valid short 540x960 MP4 so ffprobe/OpenCV pass stream checks
+    mp4 = tmp_path / "stacked.mp4"
+    vw = cv2.VideoWriter(str(mp4), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (540, 960))
+    for _ in range(15):
+        img = np.full((960, 540, 3), 24, dtype=np.uint8)
+        img[120:320, 170:370] = (140, 160, 180)
+        img[620:820, 170:370] = (140, 160, 180)
+        vw.write(img)
+    vw.release()
+
+    ing = container.ingestion.ingest_local_file(mp4, permission_verified=True)
+    src_id = ing["source"]["id"]
+    with container.db.session() as s:
+        from clipflow.db.models import Clip
+        clip = Clip(
+            source_id=src_id,
+            title="Split Test",
+            trim_start_sec=0.0,
+            trim_end_sec=1.5,
+            crop_mode="auto_podcast_director",
+            hook_style="none",
+            render_status="completed",
+            output_video_path=str(mp4),
+            style_overrides_json=json.dumps({"subtitle_style": "studio_podcast", "wide_framing_mode": "auto"}),
+        )
+        s.add(clip)
+        s.flush()
+        cid = clip.id
+
+    # Simulate Haar detecting upper + lower speaker faces right around y=0.23 and y=0.75
+    class FakeCascade:
+        def empty(self):
+            return False
+
+        def detectMultiScale(self, gray, *args, **kwargs):
+            h = gray.shape[0]
+            return np.array([
+                [140, int(h * 0.14), 160, int(h * 0.20)],  # top speaker (0.14..0.34)
+                [140, int(h * 0.65), 160, int(h * 0.20)],  # bottom speaker (0.65..0.85) — overlaps 0.74, NOT seam 0.48!
+            ])
+
+    monkeypatch.setattr(cv2, "CascadeClassifier", lambda *_a, **_kw: FakeCascade())
+    res = container.qc.inspect_clip(cid)
+    assert not any(i["code"] == "face_caption_overlap" for i in res["issues"])
