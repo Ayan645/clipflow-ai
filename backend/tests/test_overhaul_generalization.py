@@ -643,3 +643,257 @@ def test_editor_sub_strip_clamping_and_universal_editorial_plan(container, sampl
     assert tl.subtitle_position_y_pct == pytest.approx(0.740, abs=0.015)
     assert any(ev.kind == "diagram" for ev in tl.editorial_events)
     assert any(ev.kind == "color" for ev in tl.editorial_events)
+
+
+def test_compose_podcast_filters_tiny_false_faces_from_dual_stack():
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    frame[:, 80:240] = (60, 140, 220)   # real foreground speaker on left
+    frame[:, 480:600] = (20, 20, 20)    # dark room / tiny reflection noise on right
+
+    plan = {
+        "banner": {"detected": False, "banner_top_pct": 1.0},
+        "face_centers": [(0.25, 0.40, 0.24), (0.85, 0.30, 0.06)],
+        "speaker_samples": [(1.0, True, [(0.25, 0.40, 0.24), (0.85, 0.30, 0.06)])],
+    }
+    shot = PodcastShot(0.0, 4.0, "wide_twoshot", 0.25, 1.0, 1.0, 1.0, "test")
+    out = compose_podcast(frame, plan, shot, 270, 480, t_out=1.0, wide_framing_mode="dual_stack")
+    # Real foreground speaker fills portrait subject_panel cleanly (no empty bottom half or letterbox matte)
+    assert int(out[:200].mean()) > 40
+    assert int(out[280:].mean()) > 40
+
+
+def test_qc_evaluates_split_seam_for_stacked_podcast_frames(container, tmp_path, monkeypatch):
+    import cv2
+
+    # Build a valid short 540x960 MP4 so ffprobe/OpenCV pass stream checks
+    mp4 = tmp_path / "stacked.mp4"
+    vw = cv2.VideoWriter(str(mp4), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (540, 960))
+    for _ in range(15):
+        img = np.full((960, 540, 3), 24, dtype=np.uint8)
+        img[120:320, 170:370] = (140, 160, 180)
+        img[620:820, 170:370] = (140, 160, 180)
+        vw.write(img)
+    vw.release()
+
+    ing = container.ingestion.ingest_local_file(mp4, permission_verified=True)
+    src_id = ing["source"]["id"]
+    with container.db.session() as s:
+        from clipflow.db.models import Clip
+        clip = Clip(
+            source_id=src_id,
+            title="Split Test",
+            trim_start_sec=0.0,
+            trim_end_sec=1.5,
+            crop_mode="auto_podcast_director",
+            hook_style="none",
+            render_status="completed",
+            output_video_path=str(mp4),
+            style_overrides_json=json.dumps({"subtitle_style": "studio_podcast", "wide_framing_mode": "auto"}),
+        )
+        s.add(clip)
+        s.flush()
+        cid = clip.id
+
+    # Simulate Haar detecting upper + lower speaker faces right around y=0.23 and y=0.75
+    class FakeCascade:
+        def empty(self):
+            return False
+
+        def detectMultiScale(self, gray, *args, **kwargs):
+            h = gray.shape[0]
+            return np.array([
+                [140, int(h * 0.14), 160, int(h * 0.20)],  # top speaker (0.14..0.34)
+                [140, int(h * 0.65), 160, int(h * 0.20)],  # bottom speaker (0.65..0.85) — overlaps 0.74, NOT seam 0.48!
+            ])
+
+    monkeypatch.setattr(cv2, "CascadeClassifier", lambda *_a, **_kw: FakeCascade())
+    res = container.qc.inspect_clip(cid)
+    assert not any(i["code"] == "face_caption_overlap" for i in res["issues"])
+
+
+def test_letterbox_detection_and_vertical_crop_strips_black_bars():
+    from clipflow.core.portrait_reframe import detect_letterbox_bounds
+    from clipflow.services.editor import EditorService
+
+    # 2.39:1 letterboxed 640x360 frames (top 45px & bottom 45px pure black)
+    lb_frames = []
+    for i in range(6):
+        f = np.zeros((360, 640, 3), dtype=np.uint8)
+        f[45:315, :] = (70 + i * 10, 130, 185)
+        lb_frames.append(f)
+
+    bounds = detect_letterbox_bounds(lb_frames)
+    assert bounds is not None
+    assert bounds[0] == pytest.approx(45 / 360, abs=0.01)
+    assert bounds[1] == pytest.approx(315 / 360, abs=0.01)
+
+    # Full-bleed frames with a single dark night frame must NOT trigger false letterbox cropping
+    full_frames = [np.full((360, 640, 3), 120, dtype=np.uint8) for _ in range(5)]
+    night = np.full((360, 640, 3), 4, dtype=np.uint8)
+    night[120:240, :] = 40
+    full_frames.append(night)
+    assert detect_letterbox_bounds(full_frames) is None
+
+    # _crop_vertical_frame removes letterbox bars on matching frames, keeps full-bleed frames intact
+    cropped = EditorService._crop_vertical_frame(
+        lb_frames[0], 0.5, 270, 480, 640, 360, 202, 360, zoom=1.0, letterbox_bounds=bounds
+    )
+    assert cropped.shape == (480, 270, 3)
+    assert float(cropped[:40].mean()) > 60.0
+    assert float(cropped[-40:].mean()) > 60.0
+
+    full_bleed = np.full((360, 640, 3), 140, dtype=np.uint8)
+    full_kept = EditorService._crop_vertical_frame(
+        full_bleed, 0.5, 270, 480, 640, 360, 202, 360, zoom=1.0, letterbox_bounds=bounds
+    )
+    assert float(full_kept.mean()) == pytest.approx(140.0, abs=1.0)
+
+
+def test_compose_podcast_trims_letterbox_bars_in_editorial_stage():
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    frame[48:312, :] = (60, 145, 210)  # warm cinema content inside 2.39:1 bars
+    shot = PodcastShot(0.0, 2.0, "wide_twoshot", 0.5, 1.0, 1.0, 1.0, "wide")
+    plan = {
+        "banner": {"detected": False, "banner_top_pct": 1.0},
+        "letterbox_bounds": (48 / 360, 312 / 360),
+        "face_centers": [(0.35, 0.50, 0.22), (0.65, 0.50, 0.22)],
+        "speaker_samples": [(1.0, True, [(0.35, 0.50, 0.22, 0.04), (0.65, 0.50, 0.22, 0.04)])],
+        "shots": [shot],
+    }
+    stage = compose_podcast(frame, plan, shot, 360, 640, t_out=1.0, wide_framing_mode="editorial_stage")
+    # Stage middle viewport contains warm cinema pixels with no pure-black letterbox strip inside stage
+    stage_band = stage[200:360]
+    assert float(stage_band[:, :, 2].mean()) > 120.0
+    assert int(stage_band.min(axis=(1, 2)).max()) > 50
+
+
+def test_preserve_original_edit_disables_silence_removal_in_timeline(container, tmp_path):
+    import shutil
+    import subprocess
+    import wave
+
+    ffmpeg = shutil.which("ffmpeg")
+    assert ffmpeg is not None
+    vid = tmp_path / "trailer_pause.mp4"
+    wav = tmp_path / "trailer_pause.wav"
+    # 5s silent video with synthetic silent wav so remove_silence=True would normally trim to 1.5s
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-f", "lavfi", "-i", "color=c=0x223344:s=320x180:r=10:d=5",
+            "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "5",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(vid),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    with wave.open(str(wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * (16000 * 5))
+
+    ing = container.ingestion.ingest_local_file(vid, permission_verified=True)
+    src_id = ing["source"]["id"]
+    with container.db.session() as s:
+        from clipflow.db.models import Clip, SourceMedia, TranscriptSegment
+        src = s.get(SourceMedia, src_id)
+        src.audio_wav_path = str(wav)
+        s.add(
+            TranscriptSegment(
+                source_id=src_id,
+                segment_index=0,
+                start_sec=0.2,
+                end_sec=4.6,
+                text="Wait for it",
+                words_json=json.dumps([
+                    {"word": "Wait", "start": 0.2, "end": 0.6},
+                    {"word": "for", "start": 3.8, "end": 4.2},
+                    {"word": "it", "start": 4.2, "end": 4.6},
+                ]),
+            )
+        )
+        clip = Clip(
+            source_id=src_id,
+            title="Preserved Trailer",
+            trim_start_sec=0.0,
+            trim_end_sec=5.0,
+            remove_silence=True,
+            hook_style="none",
+        )
+        s.add(clip)
+        s.flush()
+        cid = clip.id
+
+    trimmed = container.editor.graphics_timeline(cid)
+    assert len(trimmed.source_ranges) > 1
+    assert trimmed.plate_duration_sec < 5.0
+
+    with container.db.session() as s:
+        s.get(Clip, cid).style_overrides_json = json.dumps({"effects": {"preserve_original_edit": True}})
+
+    tl = container.editor.graphics_timeline(cid)
+    assert tl.source_ranges == [(0.0, 5.0)]
+    assert tl.plate_duration_sec == pytest.approx(5.0, abs=0.05)
+
+
+def test_director_requires_explicit_preservation_intent():
+    from clipflow.db.models import Campaign
+    from clipflow.services.director import EditingDirector
+
+    campaign = Campaign(title="Official Trailer Reaction", content_category="streamer_vod", overlay_logo_allowed=True)
+    director = EditingDirector()
+    assert not director.direct_clip(campaign=campaign, moment=None).effects.preserve_original_edit
+
+    campaign.editing_rules = "Preserve original pacing"
+    assert director.direct_clip(campaign=campaign, moment=None).effects.preserve_original_edit
+
+    campaign.editing_rules = ""
+    campaign.content_category = "promo"
+    assert director.direct_clip(campaign=campaign, moment=None).effects.preserve_original_edit
+
+
+def test_probe_media_selects_real_video_and_audio_metadata(tmp_path, monkeypatch):
+    from clipflow.services.ingestion import probe_media
+
+    ffmpeg = shutil.which("ffmpeg")
+    assert ffmpeg is not None
+    cover = tmp_path / "cover.png"
+    Image.new("RGB", (320, 180), (200, 40, 40)).save(cover)
+    mp4 = tmp_path / "with_cover.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y",
+            "-i", str(cover),
+            "-f", "lavfi", "-i", "color=c=0x102030:s=640x360:r=24:d=1",
+            "-f", "lavfi", "-i", "anullsrc=cl=mono:d=1",
+            "-f", "lavfi", "-i", "anullsrc=cl=stereo:d=1",
+            "-map", "0:v:0", "-map", "1:v:0", "-map", "2:a:0", "-map", "3:a:0",
+            "-c:v:0", "png", "-disposition:v:0", "attached_pic",
+            "-c:v:1", "libx264", "-pix_fmt", "yuv420p",
+            "-x264-params:v:1", "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+            "-c:a", "aac", "-metadata:s:a:0", "language=spa", "-metadata:s:a:1", "language=eng",
+            str(mp4),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    info = probe_media(mp4)
+    assert info.width == 640
+    assert info.height == 360
+    assert info.video_codec == "h264"
+    assert info.audio_codec == "aac"
+    assert info.audio_language == "eng"
+    assert info.is_hdr
+    assert info.color_transfer == "smpte2084"
+
+    ffprobe = shutil.which("ffprobe")
+    assert ffprobe is not None
+    payload = json.loads(subprocess.check_output([
+        ffprobe, "-v", "error", "-show_format", "-show_streams", "-of", "json", str(mp4),
+    ]))
+    # MP4 muxers may return cover art last. Test the same real metadata with cover art first.
+    cover_stream = next(stream for stream in payload["streams"] if stream["disposition"]["attached_pic"])
+    payload["streams"].remove(cover_stream)
+    payload["streams"].insert(0, cover_stream)
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: json.dumps(payload))
+    assert probe_media(mp4) == info

@@ -56,6 +56,7 @@ class ClipsQCService:
             hook_text = (getattr(clip, "hook_text", None) or "").strip()
             hook_style = str(getattr(clip, "hook_style", "animated_headline") or "animated_headline")
             platform_target = str(getattr(clip, "platform_target", "universal_vertical") or "universal_vertical")
+            crop_mode = str(getattr(clip, "crop_mode", "") or "")
             style_ov = json.loads(getattr(clip, "style_overrides_json", "") or "{}")
             caps_ov = json.loads(clip.captions_override_json) if clip.captions_override_json else None
             source_words = [w for seg in segments for w in json.loads(seg.words_json or "[]")]
@@ -305,8 +306,8 @@ class ClipsQCService:
 
                 # Caption ROI contrast check
                 cand_ys = [sub_y_pct]
-                if wide_framing_mode == "dual_stack":
-                    cand_ys.append(0.50)
+                if wide_framing_mode == "dual_stack" or crop_mode in {"auto_podcast_director", "split_screen"}:
+                    cand_ys.append(0.48)
                 best_frame_contrast: float | None = None
                 for y_cand in cand_ys:
                     cy0 = max(0, int((y_cand - 0.07) * fh))
@@ -326,15 +327,23 @@ class ClipsQCService:
                     if not (is_single_word and active_words and not any(float(w.get("start", 0.0)) <= ts <= float(w.get("end", 0.0)) for w in active_words)):
                         contrasts.append(best_frame_contrast)
 
-                # Face obstruction check vs subtitle vertical band
+                # Face obstruction check vs effective subtitle vertical band
                 if not haar.empty():
                     sh_s, sw_s = small.shape[:2]
                     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
                     faces = haar.detectMultiScale(gray, 1.12, 4, minSize=(24, 24))
-                    for (fx, fy, fbw, fbh) in faces:
-                        top_n = fy / max(1, sh_s)
-                        bot_n = (fy + fbh) / max(1, sh_s)
-                        inter_h = max(0.0, min(bot_n, sub_y_pct + 0.065) - max(top_n, sub_y_pct - 0.065))
+                    norm_faces = [(fy / max(1, sh_s), (fy + fbh) / max(1, sh_s)) for (_, fy, _, fbh) in faces]
+                    has_upper = any((top_n + bot_n) * 0.5 < 0.44 for top_n, bot_n in norm_faces)
+                    has_lower = any((top_n + bot_n) * 0.5 > 0.54 for top_n, bot_n in norm_faces)
+                    is_stacked_frame = (
+                        len(norm_faces) >= 2
+                        and has_upper
+                        and has_lower
+                        and (wide_framing_mode == "dual_stack" or (wide_framing_mode == "auto" and crop_mode in {"auto_podcast_director", "split_screen"}))
+                    )
+                    eff_sub_y = 0.48 if is_stacked_frame else sub_y_pct
+                    for top_n, bot_n in norm_faces:
+                        inter_h = max(0.0, min(bot_n, eff_sub_y + 0.065) - max(top_n, eff_sub_y - 0.065))
                         ratio = inter_h / max(0.01, bot_n - top_n)
                         face_overlaps.append(ratio)
                         if ratio > 0.35:

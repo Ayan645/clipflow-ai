@@ -121,7 +121,11 @@ def probe_media(path: Path, ffprobe_path: str | None = None) -> MediaProbeInfo:
     streams = data.get("streams", [])
     fmt = data.get("format", {})
 
-    v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    video_streams = [s for s in streams if s.get("codec_type") == "video"]
+    v_stream = next(
+        (s for s in video_streams if not (s.get("disposition") or {}).get("attached_pic")),
+        video_streams[0] if video_streams else None,
+    )
     # Match FFmpeg automatic audio selection, which prefers the most channels
     # and breaks ties by stream order. This also matches existing WAV caches.
     a_stream = max(

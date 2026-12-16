@@ -3,6 +3,8 @@ from bisect import bisect_left, bisect_right
 import cv2
 import numpy as np
 
+from clipflow.core.portrait_reframe import resolve_active_vertical_bounds
+
 
 def subject_panel(
     frame,
@@ -112,6 +114,30 @@ def compose_podcast(
     main_h = height - footer_h
     clip_faces = plan.get("face_centers") or []
     live_faces = _live_faces_at(plan, t_out)
+    # Filter sub-0.11 background/poster false-detections while keeping explicit None/empty semantics
+    eff_live = [f for f in live_faces if float(f[2]) >= 0.11] if live_faces is not None else None
+
+    # Trim confirmed horizontal cinema letterbox bars inside the active picture area
+    y_top, y_bot = resolve_active_vertical_bounds(
+        frame,
+        plan.get("letterbox_bounds"),
+        crop_bottom_limit=top,
+    )
+    if y_top > 0 or y_bot < int(round(h * top)):
+        active_h = max(2, y_bot - y_top)
+
+        def _remap_face(face):
+            cy_new = max(0.0, min(1.0, (float(face[1]) * h - y_top) / active_h))
+            fh_new = max(0.01, float(face[2]) * h / active_h)
+            return (face[0], cy_new, fh_new, *face[3:])
+
+        frame = frame[y_top:y_bot]
+        h = frame.shape[0]
+        top = 1.0
+        clip_faces = [_remap_face(f) for f in clip_faces]
+        if eff_live is not None:
+            eff_live = [_remap_face(f) for f in eff_live]
+
     canvas = np.zeros((height, width, 3), np.uint8)
     eff_mode = wide_framing_mode if wide_framing_mode != "auto" else plan.get("wide_framing_mode", "auto")
 
@@ -120,16 +146,16 @@ def compose_podcast(
     sh_zoom = float(getattr(shot, "zoom_start", 1.0)) + (float(getattr(shot, "zoom_end", 1.0)) - float(getattr(shot, "zoom_start", 1.0))) * sh_prog
 
     has_two_live = (
-        live_faces is not None
-        and len(live_faces) >= 2
-        and min(face[2] for face in live_faces) >= 0.12
-        and (live_faces[-1][0] - live_faces[0][0]) >= 0.20
+        eff_live is not None
+        and len(eff_live) >= 2
+        and min(face[2] for face in eff_live) >= 0.12
+        and (eff_live[-1][0] - eff_live[0][0]) >= 0.20
     )
-    has_two_clip = live_faces is None and len(clip_faces) == 2
+    has_two_clip = eff_live is None and len(clip_faces) == 2
 
     # Multi-cam awareness: never slice a 1-person shot 50/50 or fallback to closeup coords on an empty wide frame
-    if live_faces is not None and len(live_faces) == 1 and live_faces[0][2] >= 0.14:
-        canvas[:main_h] = subject_panel(frame, live_faces[0], width, main_h, top, 0.275, zoom=sh_zoom, cy_anchor=0.395)
+    if eff_live is not None and len(eff_live) == 1 and eff_live[0][2] >= 0.14:
+        canvas[:main_h] = subject_panel(frame, eff_live[0], width, main_h, top, 0.275, zoom=sh_zoom, cy_anchor=0.395)
     elif shot.shot_type == "wide_twoshot" and eff_mode == "editorial_stage":
         # Deep warm charcoal canvas (#111214 = BGR 20,18,17): 19% top / 51% stage / 30% bottom
         canvas[:main_h] = (20, 18, 17)
@@ -138,7 +164,7 @@ def compose_podcast(
         stage_y1 = min(main_h, stage_y0 + stage_h)
         stage_h = max(2, stage_y1 - stage_y0)
         usable_src_h = max(1, round(h * top))
-        faces_ref = live_faces if (live_faces and len(live_faces) >= 1) else clip_faces
+        faces_ref = eff_live if (eff_live and len(eff_live) >= 1) else clip_faces
         if len(faces_ref) >= 2:
             span_x0 = max(0.0, min(float(f[0]) for f in faces_ref) - 0.14)
             span_x1 = min(1.0, max(float(f[0]) for f in faces_ref) + 0.14)
@@ -181,16 +207,16 @@ def compose_podcast(
             crop_img = cv2.filter2D(crop_img, -1, kernel)
         canvas[:main_h] = cv2.resize(crop_img, (width, main_h), interpolation=cv2.INTER_LINEAR)
     elif shot.shot_type == "wide_twoshot" and eff_mode in {"auto", "dual_stack"} and (has_two_live or has_two_clip):
-        pair = (live_faces[0], live_faces[-1]) if has_two_live else (clip_faces[0], clip_faces[1])
+        pair = (eff_live[0], eff_live[-1]) if has_two_live else (clip_faces[0], clip_faces[1])
         div_h = max(2, round(4 * height / 1920))
         top_h = (main_h - div_h) // 2
         bot_h = main_h - div_h - top_h
         canvas[:top_h] = subject_panel(frame, pair[0], width, top_h, top, 0.30, cy_anchor=0.44)
         canvas[top_h : top_h + div_h] = (32, 29, 26)
         canvas[top_h + div_h : main_h] = subject_panel(frame, pair[1], width, bot_h, top, 0.31, cy_anchor=0.41)
-    elif shot.shot_type == "wide_twoshot" and eff_mode in {"auto", "dual_stack"} and live_faces is not None and len(live_faces) == 1:
-        canvas[:main_h] = subject_panel(frame, live_faces[0], width, main_h, top, 0.275, zoom=sh_zoom, cy_anchor=0.395)
-    elif live_faces is None and shot.shot_type != "wide_twoshot" and clip_faces:
+    elif shot.shot_type == "wide_twoshot" and eff_mode in {"auto", "dual_stack"} and eff_live is not None and len(eff_live) == 1:
+        canvas[:main_h] = subject_panel(frame, eff_live[0], width, main_h, top, 0.275, zoom=sh_zoom, cy_anchor=0.395)
+    elif eff_live is None and shot.shot_type != "wide_twoshot" and clip_faces:
         face = min(clip_faces, key=lambda f: abs(f[0] - shot.cx))
         canvas[:main_h] = subject_panel(frame, face, width, main_h, top, 0.275, zoom=sh_zoom, cy_anchor=0.395)
     else:

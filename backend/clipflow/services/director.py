@@ -234,10 +234,8 @@ class EditingDirector:
 
         start_s = float(moment.start_sec) if moment else 0.0
         end_s = float(moment.end_sec) if moment else min(12.0, dur)
-        campaign_title = campaign.title if campaign else ""
-        is_promo = getattr(campaign, "content_category", None) == "promo" or (
-            bool(re.search(r"\b(?:pre[- ]edited promo|commercial spot|official trailer)\b", campaign_title, re.I))
-        )
+        # Preservation changes clip timing, so require an explicit category here.
+        is_promo = getattr(campaign, "content_category", None) == "promo"
 
         # Compute vocal excitement / reaction spike ratio
         crest_ratio = 1.0
@@ -257,7 +255,7 @@ class EditingDirector:
             hook_style = "none"
             hook_dur = 0.0
             effects = EffectsConfig(preserve_original_edit=True)
-            notes.append("Preservation mode active for identified promotional footage")
+            notes.append("Preservation mode active for the explicit promo campaign category")
         elif (m_cat == "gaming" and cat not in {"podcast", "interview", "storytelling"}) or cat == "gaming":
             style = "gaming"
             framing = "gaming_facecam_top"
