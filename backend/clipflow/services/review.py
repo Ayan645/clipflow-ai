@@ -360,6 +360,16 @@ class ReviewService:
                         "message": f"Source permission verified ({src.ownership_type}).",
                     })
 
+                if getattr(src, "transcription_reliability", "unknown") == "unreliable" and not clip.captions_override_json:
+                    checks.append({
+                        "rule_id": "transcript_reliability",
+                        "severity": "warning",
+                        "message": (
+                            "Source transcript reliability is low; automatic captions and hooks were withheld. "
+                            "Verify audio language or supply edited captions before publishing."
+                        ),
+                    })
+
             # 2. Rendered output check
             video_exists = bool(clip.output_video_path and Path(clip.output_video_path).exists())
             if clip.render_status != "rendered" or not video_exists:

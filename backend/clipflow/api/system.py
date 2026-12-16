@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse
 from clipflow.api.deps import get_ctx
 from clipflow.api.schemas import RuntimeSettingsUpdateRequest, SecretSetRequest
 from clipflow.container import AppContainer
+from clipflow.core.browser_graphics import inspect_graphics_environment
 from clipflow.core.hardware import detect_hardware
 from clipflow.core.maintenance import cleanup_stale_staging_files, enforce_cache_quota
 from clipflow.core.secrets import SUPPORTED_SECRET_KEYS
@@ -65,6 +66,7 @@ def system_status(ctx: AppContainer = Depends(get_ctx)):
             "cache_max_gb": ctx.settings.cache_max_gb,
         },
         "hardware": caps.to_dict(),
+        "graphics": inspect_graphics_environment(),
         "queue": queue_counts,
         "disk_mb": disk_mb,
         "secrets": ctx.secrets.list_status(),

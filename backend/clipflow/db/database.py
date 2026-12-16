@@ -95,6 +95,9 @@ class DatabaseManager:
                     ("pix_fmt", "VARCHAR(64) DEFAULT '' NOT NULL"),
                     ("is_hdr", "BOOLEAN DEFAULT 0 NOT NULL"),
                     ("language_hint", "VARCHAR(32)"),
+                    ("container_language_hint", "VARCHAR(32)"),
+                    ("transcription_reliability", "VARCHAR(32) DEFAULT 'unknown' NOT NULL"),
+                    ("transcription_diagnostics_json", "TEXT DEFAULT '{}' NOT NULL"),
                 ],
             )
             self._ensure_columns(

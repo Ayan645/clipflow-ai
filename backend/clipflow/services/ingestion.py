@@ -44,6 +44,8 @@ class MediaProbeInfo:
     pix_fmt: str = ""
     is_hdr: bool = False
     audio_language: str | None = None
+    audio_stream_index: int | None = None
+    audio_channels: int = 0
 
 
 @contextmanager
@@ -166,6 +168,8 @@ def probe_media(path: Path, ffprobe_path: str | None = None) -> MediaProbeInfo:
         pix_fmt=pix_fmt,
         is_hdr=is_hdr,
         audio_language=(a_stream or {}).get("tags", {}).get("language"),
+        audio_stream_index=(int(a_stream["index"]) if a_stream and "index" in a_stream else None),
+        audio_channels=int((a_stream or {}).get("channels") or 0),
     )
 
 
@@ -212,6 +216,10 @@ def serialize_source(source: SourceMedia, segments_count: int = 0) -> dict[str, 
         allowed_campaigns = json.loads(source.allowed_campaign_ids_json or "[]")
     except Exception:
         allowed_campaigns = []
+    try:
+        diagnostics = json.loads(getattr(source, "transcription_diagnostics_json", "{}") or "{}")
+    except Exception:
+        diagnostics = {}
     return {
         "id": source.id,
         "title": source.title,
@@ -234,6 +242,7 @@ def serialize_source(source: SourceMedia, segments_count: int = 0) -> dict[str, 
         "pix_fmt": source.pix_fmt,
         "is_hdr": source.is_hdr,
         "language_hint": source.language_hint,
+        "container_language_hint": getattr(source, "container_language_hint", None),
         "ownership_type": source.ownership_type,
         "rights_holder": source.rights_holder,
         "license_reference": source.license_reference,
@@ -246,6 +255,8 @@ def serialize_source(source: SourceMedia, segments_count: int = 0) -> dict[str, 
         "transcription_status": source.transcription_status,
         "whisper_model_used": source.whisper_model_used,
         "language": source.language,
+        "transcription_reliability": getattr(source, "transcription_reliability", "unknown"),
+        "transcription_diagnostics": diagnostics,
         "segments_count": segments_count,
         "created_at": source.created_at.isoformat(),
         "updated_at": source.updated_at.isoformat(),
@@ -290,10 +301,18 @@ class IngestionService:
                 .where(TranscriptSegment.source_id == source_id)
                 .order_by(TranscriptSegment.segment_index.asc())
             ).all()
+            try:
+                diagnostics = json.loads(getattr(src, "transcription_diagnostics_json", "{}") or "{}")
+            except Exception:
+                diagnostics = {}
             return {
                 "source_id": source_id,
                 "transcription_status": src.transcription_status,
                 "language": src.language,
+                "language_hint": src.language_hint,
+                "container_language_hint": getattr(src, "container_language_hint", None),
+                "transcription_reliability": getattr(src, "transcription_reliability", "unknown"),
+                "transcription_diagnostics": diagnostics,
                 "whisper_model_used": src.whisper_model_used,
                 "segments": [
                     {
@@ -402,6 +421,7 @@ class IngestionService:
                 pix_fmt=probe.pix_fmt,
                 is_hdr=probe.is_hdr,
                 language_hint=language_hint,
+                container_language_hint=probe.audio_language,
                 ownership_type=ownership_type,
                 rights_holder=rights_holder,
                 license_reference=license_reference,
@@ -409,6 +429,7 @@ class IngestionService:
                 allowed_campaign_ids_json=json.dumps(allowed_campaign_ids or []),
                 permission_notes=permission_notes,
                 transcription_status="completed" if not probe.has_audio else "pending",
+                transcription_reliability="no_speech" if not probe.has_audio else "unknown",
             )
             session.add(src)
             session.flush()

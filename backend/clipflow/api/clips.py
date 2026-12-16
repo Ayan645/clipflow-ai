@@ -250,7 +250,7 @@ def preview_clip_frame(clip_id: int, req: ClipPreviewFrameRequest, ctx: AppConta
             if v is not None
         }
         preview_film_burn = bool((req.effects or {}).get("film_burn_intensity", 0.0) > 0.0)
-        jpg_bytes = ctx.editor.render_preview_frame(
+        jpg_bytes, preview_meta = ctx.editor.render_preview_frame_with_meta(
             clip_id,
             time_offset_sec=req.time_sec,
             template_id=req.template_id,
@@ -262,11 +262,18 @@ def preview_clip_frame(clip_id: int, req: ClipPreviewFrameRequest, ctx: AppConta
             preview_text=req.preview_text,
             preview_film_burn=preview_film_burn,
         )
-        return Response(content=jpg_bytes, media_type="image/jpeg")
+        headers = {
+            "X-ClipFlow-Graphics-Renderer": str(preview_meta.get("graphics_renderer") or "editorial"),
+        }
+        if preview_meta.get("graphics_warning"):
+            headers["X-ClipFlow-Graphics-Warning"] = str(preview_meta["graphics_warning"])[:512]
+        return Response(content=jpg_bytes, media_type="image/jpeg", headers=headers)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
 
 
 @router.post("/{clip_id}/export")

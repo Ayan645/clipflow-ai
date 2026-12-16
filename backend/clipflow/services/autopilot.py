@@ -160,6 +160,21 @@ class AutopilotService:
         if t_status != "completed":
             self.transcription.transcribe_source(source_id, language_hint=language_hint)
 
+        with self.db.session() as session:
+            src_after = session.get(SourceMedia, source_id)
+            rel_status = getattr(src_after, "transcription_reliability", "unknown") if src_after else "unknown"
+            rel_diag_raw = getattr(src_after, "transcription_diagnostics_json", "{}") if src_after else "{}"
+        if rel_status == "unreliable":
+            try:
+                reasons = (json.loads(rel_diag_raw or "{}").get("reliability") or {}).get("reasons") or []
+            except Exception:
+                reasons = []
+            reason_str = ", ".join(str(r) for r in reasons) or "low acoustic/language confidence"
+            raise ValueError(
+                f"Transcript is unreliable ({reason_str}); blocked automatic hook, title, and caption generation. "
+                "Verify spoken audio or specify an explicit language_hint and re-transcribe."
+            )
+
         # Steps 3-4: Full-video highlight detection + ranking (or reuse persisted retry manifest)
         if progress_cb:
             progress_cb(38.0, "step3_4_analyzing_full_video_moments")

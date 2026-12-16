@@ -115,6 +115,7 @@ class SourceMedia(Base):
     pix_fmt: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     is_hdr: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     language_hint: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    container_language_hint: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
 
     # Ownership and usage permission ledger
     ownership_type: Mapped[str] = mapped_column(String(64), default="campaign_asset", nullable=False)
@@ -131,6 +132,8 @@ class SourceMedia(Base):
     transcription_status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
     whisper_model_used: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     language: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    transcription_reliability: Mapped[str] = mapped_column(String(32), default="unknown", nullable=False)
+    transcription_diagnostics_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)

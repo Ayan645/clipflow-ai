@@ -1947,8 +1947,16 @@ class EditorService:
                 raise ValueError("trim_end_sec must be greater than trim_start_sec.")
 
             hashtags = json.loads(campaign.required_hashtags_json or "[]") if campaign else []
-            clip_title = (title or (moment.suggested_title if moment else f"Clip from {src.title}"))[:255]
-            desc_base = (getattr(moment, "suggested_description", "") or moment.hook_line) if moment else src.title
+            transcript_unreliable = getattr(src, "transcription_reliability", "unknown") == "unreliable"
+            clip_title = (
+                title
+                or (f"Clip from {src.title}" if transcript_unreliable else (moment.suggested_title if moment else f"Clip from {src.title}"))
+            )[:255]
+            desc_base = (
+                src.title
+                if transcript_unreliable
+                else ((getattr(moment, "suggested_description", "") or moment.hook_line) if moment else src.title)
+            )
             if hashtags:
                 desc_base = f"{desc_base}\n\n{' '.join(hashtags)}"
 
@@ -1963,8 +1971,11 @@ class EditorService:
                 else float(getattr(tpl, "hook_duration_default_sec", 2.5) if tpl else 2.5)
             )
             eff_hook_text = (hook_text if hook_text is not None else "").strip()
-            if not eff_hook_text and moment is not None and eff_hook_style != "none":
+            if not eff_hook_text and moment is not None and eff_hook_style != "none" and not transcript_unreliable:
                 eff_hook_text = " ".join((moment.hook_line or "").strip().split()[:6])
+            if transcript_unreliable and not eff_hook_text:
+                eff_hook_style = "none"
+                eff_hook_dur = 0.0
 
             eff_crop_mode = (
                 crop_mode
@@ -2212,6 +2223,7 @@ class EditorService:
         return {
             "wide_portrait": reframing,
             "graphics_renderer": style_ov.get("graphics_renderer", "editorial"),
+            "strict_graphics_renderer": bool(style_ov.get("strict_graphics_renderer", False)),
             "subtitle_style": sub_style,
             "caption_mode": str(style_ov.get("caption_mode") or "auto"),
             "font_family": font_family,
@@ -2297,10 +2309,14 @@ class EditorService:
                 tpl = session.scalar(select(EditingTemplate).where(EditingTemplate.is_default.is_(True)))
             campaign = session.get(Campaign, clip.campaign_id) if clip.campaign_id else None
             vis = self._resolve_clip_visual_config(tpl, clip, campaign)
-            segments = session.scalars(select(TranscriptSegment).where(
-                TranscriptSegment.source_id == src.id, TranscriptSegment.end_sec >= clip.trim_start_sec,
-                TranscriptSegment.start_sec <= clip.trim_end_sec).order_by(TranscriptSegment.segment_index))
-            words = [w for seg in segments for w in json.loads(seg.words_json or "[]")]
+            transcript_unreliable = getattr(src, "transcription_reliability", "unknown") == "unreliable"
+            if transcript_unreliable and not clip.captions_override_json:
+                words = []
+            else:
+                segments = session.scalars(select(TranscriptSegment).where(
+                    TranscriptSegment.source_id == src.id, TranscriptSegment.end_sec >= clip.trim_start_sec,
+                    TranscriptSegment.start_sec <= clip.trim_end_sec).order_by(TranscriptSegment.segment_index))
+                words = [w for seg in segments for w in json.loads(seg.words_json or "[]")]
             keeps, remapped = compute_keep_segments(
                 words, Path(src.audio_wav_path) if src.audio_wav_path else None,
                 clip.trim_start_sec, clip.trim_end_sec,
@@ -2371,7 +2387,8 @@ class EditorService:
             tpl = session.get(EditingTemplate, clip.template_id) if clip.template_id else None
             if not tpl:
                 tpl = session.scalar(select(EditingTemplate).where(EditingTemplate.is_default.is_(True)))
-            segments = session.scalars(
+            transcript_unreliable = getattr(src, "transcription_reliability", "unknown") == "unreliable"
+            segments = [] if (transcript_unreliable and not clip.captions_override_json) else session.scalars(
                 select(TranscriptSegment)
                 .where(TranscriptSegment.source_id == src.id, TranscriptSegment.end_sec >= clip.trim_start_sec, TranscriptSegment.start_sec <= clip.trim_end_sec)
                 .order_by(TranscriptSegment.segment_index.asc())
@@ -3251,6 +3268,12 @@ class EditorService:
         graphics_warning = None
         if offer and vis["graphics_renderer"] == "browser":
             graphics_warning = "The offer insert uses native compositing to place live footage and contrast-aware captions."
+            if vis.get("strict_graphics_renderer"):
+                raise RuntimeError(graphics_warning)
+        elif vis["graphics_renderer"] == "browser" and not (chunks or (hook_text and hook_style != "none")):
+            graphics_warning = "Browser graphics skipped because no captions or opening hook were active; used editorial compositor."
+            if vis.get("strict_graphics_renderer"):
+                raise RuntimeError(graphics_warning)
         if not offer and vis["graphics_renderer"] == "browser" and (chunks or (hook_text and hook_style != "none")):
             try:
                 layer = resources.enter_context(staged_file(self.settings.renders_dir, ".mov"))
@@ -3264,6 +3287,8 @@ class EditorService:
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 graphics_warning = f"Browser graphics unavailable; used editorial captions. {exc}"
                 logger.warning("%s", graphics_warning)
+                if vis.get("strict_graphics_renderer"):
+                    raise RuntimeError(graphics_warning) from exc
 
         if browser_layer:
             encode_cmd.extend(["-i", str(browser_layer)])
@@ -3811,6 +3836,37 @@ class EditorService:
         preview_film_burn: bool = False,
     ) -> bytes:
         """Render a single live JPEG frame for Style Studio without full MP4 re-encoding."""
+        jpg_bytes, _meta = self.render_preview_frame_with_meta(
+            clip_id,
+            time_offset_sec=time_offset_sec,
+            template_id=template_id,
+            subtitle_style=subtitle_style,
+            hook_text=hook_text,
+            hook_style=hook_style,
+            hook_duration_sec=hook_duration_sec,
+            style_overrides=style_overrides,
+            preview_text=preview_text,
+            preview_width=preview_width,
+            preview_film_burn=preview_film_burn,
+        )
+        return jpg_bytes
+
+    def render_preview_frame_with_meta(
+        self,
+        clip_id: int,
+        *,
+        time_offset_sec: float | None = None,
+        template_id: int | None = None,
+        subtitle_style: str | None = None,
+        hook_text: str | None = None,
+        hook_style: str | None = None,
+        hook_duration_sec: float | None = None,
+        style_overrides: dict[str, Any] | None = None,
+        preview_text: str | None = None,
+        preview_width: int = 540,
+        preview_film_burn: bool = False,
+    ) -> tuple[bytes, dict[str, str | None]]:
+        """Render a live JPEG preview frame and return renderer diagnostics."""
         with self.db.session() as session:
             clip = session.get(Clip, clip_id)
             if not clip:
@@ -3823,7 +3879,8 @@ class EditorService:
             tpl = session.get(EditingTemplate, eff_tpl_id) if eff_tpl_id else None
             if not tpl:
                 tpl = session.scalar(select(EditingTemplate).where(EditingTemplate.is_default.is_(True)))
-            segments = session.scalars(
+            transcript_unreliable = getattr(src, "transcription_reliability", "unknown") == "unreliable"
+            segments = [] if (transcript_unreliable and not clip.captions_override_json) else session.scalars(
                 select(TranscriptSegment)
                 .where(
                     TranscriptSegment.source_id == src.id,
@@ -4024,6 +4081,11 @@ class EditorService:
         )
 
         browser_preview = False
+        preview_warning: str | None = None
+        if offer and vis["graphics_renderer"] == "browser":
+            preview_warning = "The offer insert uses native compositing to place live footage and contrast-aware captions."
+            if vis.get("strict_graphics_renderer"):
+                raise RuntimeError(preview_warning)
         if not offer and vis["graphics_renderer"] == "browser":
             words = captions_override if captions_override is not None else remapped
             if preview_text and preview_text.strip():
@@ -4048,7 +4110,10 @@ class EditorService:
                         _blend(canvas, _prepare_cached_overlay(overlay.convert("RGBA")))
                 browser_preview = True
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                logger.warning("Browser preview unavailable; using editorial captions: %s", exc)
+                preview_warning = f"Browser graphics preview unavailable; used editorial captions. {exc}"
+                logger.warning("%s", preview_warning)
+                if vis.get("strict_graphics_renderer"):
+                    raise RuntimeError(preview_warning) from exc
 
         if eff_hook_style != "none" and vis["subtitle_style"] == "studio_podcast":
             title = editorial_headline(eff_hook_text, t_off, eff_hook_dur, target_w, target_h, scaled_sz.left_px,
@@ -4213,7 +4278,10 @@ class EditorService:
         ok_enc, buf = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
         if not ok_enc:
             raise RuntimeError("Failed to encode live preview frame.")
-        return bytes(buf)
+        return bytes(buf), {
+            "graphics_renderer": "browser" if browser_preview else "editorial",
+            "graphics_warning": preview_warning,
+        }
 
     def get_clip_waveform(self, clip_id: int, bins: int = 120) -> dict[str, Any]:
         """Compute normalized waveform peaks, keep segments, and planned SFX events for timeline UI."""
