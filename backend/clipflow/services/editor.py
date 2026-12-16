@@ -46,7 +46,11 @@ from clipflow.core.podcast_canvas import (
     lock_camera_composition,
     shade_behind_glyphs,
 )
-from clipflow.core.portrait_reframe import WidePortrait
+from clipflow.core.portrait_reframe import (
+    WidePortrait,
+    detect_letterbox_bounds,
+    resolve_active_vertical_bounds,
+)
 from clipflow.core.podcast_director import PodcastShot, plan_podcast_camera_shots
 from clipflow.core.sound_design import (
     SoundDesignConfig,
@@ -909,15 +913,47 @@ def compute_punch_zoom_factor(
     return min(1.09, base_zoom + 0.045 * smooth_push)
 
 
+def _sample_letterbox_bounds(
+    video_path: Path,
+    timestamps_sec: list[float],
+    *,
+    max_width: int = 480,
+) -> tuple[float, float] | None:
+    """Sample a small set of source timestamps to detect consistent horizontal cinema letterbox bars."""
+    if not timestamps_sec or not video_path.exists():
+        return None
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return None
+    frames: list[np.ndarray] = []
+    try:
+        for ts in timestamps_sec:
+            cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, float(ts)) * 1000.0)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            fh, fw = frame.shape[:2]
+            if fw > max_width:
+                scale = max_width / max(1, fw)
+                frame = cv2.resize(frame, (max_width, max(2, int(fh * scale))), interpolation=cv2.INTER_AREA)
+            frames.append(frame)
+    finally:
+        cap.release()
+    return detect_letterbox_bounds(frames)
+
+
 def _compose_dual_split_frame(
     frame: np.ndarray,
     left_cx: float,
     right_cx: float,
     target_w: int,
     target_h: int,
+    letterbox_bounds: tuple[float, float] | None = None,
 ) -> np.ndarray:
     """Render stacked top/bottom 9:16 split-screen framing left speaker above right speaker with 4px divider."""
-    src_h, src_w = frame.shape[:2]
+    y_top, y_bot = resolve_active_vertical_bounds(frame, letterbox_bounds)
+    active_frame = frame[y_top:y_bot] if (y_top > 0 or y_bot < frame.shape[0]) else frame
+    src_h, src_w = active_frame.shape[:2]
     div_h = max(2, min(6, target_h // 400))
     top_h = (target_h - div_h) // 2
     bot_h = target_h - div_h - top_h
@@ -929,7 +965,7 @@ def _compose_dual_split_frame(
         x_center = int(round(max(0.0, min(1.0, cx_norm)) * src_w))
         x0 = max(0, min(src_w - cw, x_center - cw // 2))
         y0 = max(0, min(src_h - ch, int(round((src_h - ch) * 0.25))))
-        sub = frame[y0 : y0 + ch, x0 : x0 + cw]
+        sub = active_frame[y0 : y0 + ch, x0 : x0 + cw]
         return cv2.resize(sub, (target_w, out_h), interpolation=cv2.INTER_LINEAR)
 
     canvas = np.zeros((target_h, target_w, 3), dtype=np.uint8)
@@ -984,11 +1020,13 @@ def _compose_wide_twoshot_frame(
     target_w: int,
     target_h: int,
     crop_bottom_limit: float = 1.0,
+    letterbox_bounds: tuple[float, float] | None = None,
 ) -> np.ndarray:
     """Present a full wide multi-speaker table shot gracefully inside 9:16 over blurred dark backdrop."""
-    src_h, src_w = frame.shape[:2]
-    usable_h = max(int(src_h * 0.65), min(src_h, int(round(src_h * crop_bottom_limit))))
-    clean_frame = frame[:usable_h, :]
+    src_w = frame.shape[1]
+    y_top, y_bot = resolve_active_vertical_bounds(frame, letterbox_bounds, crop_bottom_limit=crop_bottom_limit)
+    clean_frame = frame[y_top:y_bot, :]
+    usable_h = max(2, clean_frame.shape[0])
 
     # Blurred dark studio fill background (never duplicates sponsor bars cleanly)
     bg_scale = max(target_w / max(1, src_w), target_h / max(1, usable_h))
@@ -1032,24 +1070,31 @@ def analyze_framing_timeline(
     dt = 1.0 / max(1.0, sample_fps)
     n_samples = max(2, int(np.ceil(total_out_dur / dt)) + 1)
 
-    if crop_mode == "center":
-        cx = [max(0.0, min(1.0, 0.5 + crop_x_bias * 0.35))] * n_samples
-        return {"cx_samples": cx, "left_samples": [0.28] * n_samples, "right_samples": [0.72] * n_samples, "dual_speaker_ratio": 0.0, "dt": dt}
-    if crop_mode == "left":
-        cx = [0.28] * n_samples
-        return {"cx_samples": cx, "left_samples": [0.28] * n_samples, "right_samples": [0.72] * n_samples, "dual_speaker_ratio": 0.0, "dt": dt}
-    if crop_mode == "right":
-        cx = [0.72] * n_samples
-        return {"cx_samples": cx, "left_samples": [0.28] * n_samples, "right_samples": [0.72] * n_samples, "dual_speaker_ratio": 0.0, "dt": dt}
-    if crop_mode == "custom":
-        cx = [max(0.0, min(1.0, 0.5 + crop_x_bias * 0.45))] * n_samples
-        return {"cx_samples": cx, "left_samples": [0.28] * n_samples, "right_samples": [0.72] * n_samples, "dual_speaker_ratio": 0.0, "dt": dt}
-
     def _out_to_src(t_out: float) -> float:
         for ks in keep_segments:
             if ks.out_start <= t_out <= ks.out_end:
                 return ks.src_start + (t_out - ks.out_start)
         return keep_segments[-1].src_end
+
+    if crop_mode in {"center", "left", "right", "custom"}:
+        if crop_mode == "center":
+            cx = [max(0.0, min(1.0, 0.5 + crop_x_bias * 0.35))] * n_samples
+        elif crop_mode == "left":
+            cx = [0.28] * n_samples
+        elif crop_mode == "right":
+            cx = [0.72] * n_samples
+        else:
+            cx = [max(0.0, min(1.0, 0.5 + crop_x_bias * 0.45))] * n_samples
+        sample_ts = [_out_to_src(total_out_dur * f) for f in np.linspace(0.05, 0.95, 8)] if keep_segments else []
+        lb_bounds = _sample_letterbox_bounds(video_path, sample_ts)
+        return {
+            "cx_samples": cx,
+            "left_samples": [0.28] * n_samples,
+            "right_samples": [0.72] * n_samples,
+            "dual_speaker_ratio": 0.0,
+            "letterbox_bounds": lb_bounds,
+            "dt": dt,
+        }
 
     landmarker = None
     detector = None
@@ -1096,6 +1141,8 @@ def analyze_framing_timeline(
 
     cap = cv2.VideoCapture(str(video_path))
     speaker_samples = []
+    lb_frames: list[np.ndarray] = []
+    lb_stride = max(1, n_samples // 16)
     raw_targets: list[tuple[float, float | None, tuple[float, float] | None]] = []
     corner_face_boxes: list[tuple[float, float, float, float]] = []
     # Tracked face identities: list of (track_id, last_cx, last_lip_gap)
@@ -1128,6 +1175,8 @@ def analyze_framing_timeline(
                 small = cv2.resize(frame, (int(fw * scale), max(2, int(fh * scale))), interpolation=cv2.INTER_AREA)
             else:
                 small = frame
+            if i % lb_stride == 0 and len(lb_frames) < 16:
+                lb_frames.append(small)
 
             detected_cx: float | None = None
             detected_pair: tuple[float, float] | None = None
@@ -1429,6 +1478,7 @@ def analyze_framing_timeline(
         "right_samples": right_samples,
         "dual_speaker_ratio": round(dual_frames / max(1, len(raw_targets)), 3),
         "facecam_box": facecam_box,
+        "letterbox_bounds": detect_letterbox_bounds(lb_frames),
         "dt": dt,
     }
 
@@ -2253,7 +2303,8 @@ class EditorService:
             words = [w for seg in segments for w in json.loads(seg.words_json or "[]")]
             keeps, remapped = compute_keep_segments(
                 words, Path(src.audio_wav_path) if src.audio_wav_path else None,
-                clip.trim_start_sec, clip.trim_end_sec, remove_silence=clip.remove_silence,
+                clip.trim_start_sec, clip.trim_end_sec,
+                remove_silence=bool(clip.remove_silence) and not vis["effects"].preserve_original_edit,
                 min_silence_ms=tpl.min_silence_ms if tpl else 750,
                 silence_threshold_db=tpl.silence_threshold_db if tpl else -38,
                 pad_ms=tpl.silence_pad_ms if tpl else 160)
@@ -2370,6 +2421,8 @@ class EditorService:
             max_words_line = vis["max_words_per_line"]
             tpl_punch_zoom = bool(vis["punch_in_zoom"])
             effects_cfg: EffectsConfig = vis["effects"]
+            if effects_cfg.preserve_original_edit:
+                remove_silence = False
             sound_cfg: SoundDesignConfig = vis["sound"]
             hook_text = vis["hook_text"]
             hook_style = vis["hook_style"]
@@ -2474,6 +2527,7 @@ class EditorService:
         left_samples = framing["left_samples"]
         right_samples = framing["right_samples"]
         cx_dt = float(framing["dt"])
+        letterbox_bounds = framing.get("letterbox_bounds")
 
         if progress_cb:
             progress_cb(45.0, "preparing_audio_and_overlays")
@@ -2697,6 +2751,7 @@ class EditorService:
                 wide_framing_mode=vis["wide_framing_mode"],
             )
             podcast_plan["source_cuts"] = sorted(set(cut_out_times + segment_cut_times))
+            podcast_plan["letterbox_bounds"] = letterbox_bounds
             lock_camera_composition(podcast_plan, podcast_plan["source_cuts"], out_duration)
             podcast_shots = podcast_plan["shots"]
         gaming_facecam_box = framing.get("facecam_box")
@@ -3323,7 +3378,14 @@ class EditorService:
                 elif use_split_screen:
                     lx = interpolate_crop_center(left_samples, cx_dt, t_out, cut_out_times)
                     rx = interpolate_crop_center(right_samples, cx_dt, t_out, cut_out_times)
-                    canvas = _compose_dual_split_frame(frame, lx, rx, target_w, target_h)
+                    canvas = _compose_dual_split_frame(
+                        frame,
+                        lx,
+                        rx,
+                        target_w,
+                        target_h,
+                        letterbox_bounds=letterbox_bounds,
+                    )
                 elif podcast_shots:
                     active_shot = podcast_shots[-1]
                     for sh_cand in podcast_shots:
@@ -3360,7 +3422,18 @@ class EditorService:
                         segment_cut_times,
                         enabled=(tpl_punch_zoom and crop_mode not in {"center", "custom"} and dec_w >= dec_h),
                     )
-                    canvas = self._crop_vertical_frame(frame, cx, target_w, target_h, dec_w, dec_h, crop_w, crop_h, zoom=zoom)
+                    canvas = self._crop_vertical_frame(
+                        frame,
+                        cx,
+                        target_w,
+                        target_h,
+                        dec_w,
+                        dec_h,
+                        crop_w,
+                        crop_h,
+                        zoom=zoom,
+                        letterbox_bounds=letterbox_bounds,
+                    )
 
                 cut_reset = active_shot is not prev_shot_ref
                 if cut_reset:
@@ -3688,12 +3761,19 @@ class EditorService:
         crop_h: int,
         zoom: float = 1.0,
         crop_bottom_limit: float = 1.0,
+        letterbox_bounds: tuple[float, float] | None = None,
     ) -> np.ndarray:
-        usable_h = max(int(dec_h * 0.65), min(dec_h, int(round(dec_h * crop_bottom_limit))))
-        if usable_h < dec_h:
-            zh = min(usable_h, max(2, int(round((usable_h / zoom) / 2.0)) * 2))
+        y_top, y_bot = resolve_active_vertical_bounds(
+            frame,
+            letterbox_bounds,
+            crop_bottom_limit=crop_bottom_limit,
+        )
+        active_h = max(2, y_bot - y_top)
+        if active_h < dec_h:
+            zh = min(active_h, max(2, int(round((active_h / zoom) / 2.0)) * 2))
             zw = min(dec_w, max(2, int(round((zh * target_w / target_h) / 2.0)) * 2))
-            y0 = max(0, min(usable_h - zh, int(round((usable_h - zh) * 0.28))))
+            y_anchor = 0.28 if crop_bottom_limit < 1.0 else 0.32
+            y0 = y_top + max(0, min(active_h - zh, int(round((active_h - zh) * y_anchor))))
         else:
             zw = min(dec_w, max(2, int(round((crop_w / zoom) / 2.0)) * 2))
             zh = min(dec_h, max(2, int(round((crop_h / zoom) / 2.0)) * 2))
@@ -3756,9 +3836,16 @@ class EditorService:
             trim_start = max(0.0, float(clip.trim_start_sec))
             trim_end = min(float(src.duration_sec or clip.trim_end_sec), float(clip.trim_end_sec))
             words = [word for seg in segments for word in json.loads(seg.words_json or "[]")]
+            crop_mode = clip.crop_mode
+            crop_x_bias = float(clip.crop_x_bias or 0.0)
+            merged_ov = dict(style_overrides or {})
+            if subtitle_style:
+                merged_ov["subtitle_style"] = subtitle_style
+            vis = self._resolve_clip_visual_config(tpl, clip, campaign, override_dict=merged_ov)
             keeps, remapped = compute_keep_segments(
                 words, Path(src.audio_wav_path) if src.audio_wav_path else None, trim_start, trim_end,
-                remove_silence=clip.remove_silence, min_silence_ms=tpl.min_silence_ms if tpl else 750,
+                remove_silence=bool(clip.remove_silence) and not vis["effects"].preserve_original_edit,
+                min_silence_ms=tpl.min_silence_ms if tpl else 750,
                 silence_threshold_db=tpl.silence_threshold_db if tpl else -38.0,
                 pad_ms=tpl.silence_pad_ms if tpl else 160,
             )
@@ -3768,12 +3855,6 @@ class EditorService:
             t_off = max(0.0, min(max(0.0, dur - 1 / max(1, src_fps)), t_off))
             keep = next((part for part in keeps if t_off < part.out_end), keeps[-1])
             source_time = keep.src_start + t_off - keep.out_start
-            crop_mode = clip.crop_mode
-            crop_x_bias = float(clip.crop_x_bias or 0.0)
-            merged_ov = dict(style_overrides or {})
-            if subtitle_style:
-                merged_ov["subtitle_style"] = subtitle_style
-            vis = self._resolve_clip_visual_config(tpl, clip, campaign, override_dict=merged_ov)
             eff_hook_text = (hook_text if hook_text is not None else vis["hook_text"] or "").strip()
             eff_hook_style = (hook_style or vis["hook_style"]) if vis["overlay_allowed"] else "none"
             eff_hook_dur = float(hook_duration_sec) if hook_duration_sec is not None else vis["hook_duration_sec"]
@@ -3806,6 +3887,14 @@ class EditorService:
             raise ValueError("Could not decode this preview frame. Check the source file.")
 
         dec_h, dec_w = frame.shape[:2]
+        preview_lb_bounds = (
+            _sample_letterbox_bounds(
+                video_path,
+                [float(trim_start + (trim_end - trim_start) * f) for f in (0.1, 0.3, 0.5, 0.7, 0.9)],
+            )
+            if dec_w > dec_h
+            else None
+        )
         preview_podcast_plan = None
         preview_shot = None
         manual_pair = vis["wide_portrait"]
@@ -3815,7 +3904,14 @@ class EditorService:
         elif crop_mode == "gaming_facecam_top":
             canvas = _compose_gaming_split_frame(frame, None, 0.5 + crop_x_bias * 0.25, target_w, target_h)
         elif crop_mode == "split_screen":
-            canvas = _compose_dual_split_frame(frame, 0.28, 0.72, target_w, target_h)
+            canvas = _compose_dual_split_frame(
+                frame,
+                0.28,
+                0.72,
+                target_w,
+                target_h,
+                letterbox_bounds=preview_lb_bounds,
+            )
         elif crop_mode == "auto_podcast_director" and dec_w >= dec_h:
             from clipflow.core.reference_dna import detect_persistent_lower_banner
 
@@ -3861,6 +3957,7 @@ class EditorService:
                 "face_centers": detected_centers[:2],
                 "shots": [preview_shot],
                 "wide_framing_mode": vis["wide_framing_mode"],
+                "letterbox_bounds": preview_lb_bounds,
                 **({"speaker_samples": preview_samples} if preview_samples else {}),
             }
             canvas = compose_podcast(
@@ -3876,7 +3973,18 @@ class EditorService:
             crop_h = dec_h
             crop_w = min(dec_w, max(2, int(round((crop_h * target_w / target_h) / 2.0)) * 2))
             cx = 0.28 if crop_mode == "left" else (0.72 if crop_mode == "right" else max(0.0, min(1.0, 0.5 + crop_x_bias * 0.35)))
-            canvas = self._crop_vertical_frame(frame, cx, target_w, target_h, dec_w, dec_h, crop_w, crop_h, zoom=1.0)
+            canvas = self._crop_vertical_frame(
+                frame,
+                cx,
+                target_w,
+                target_h,
+                dec_w,
+                dec_h,
+                crop_w,
+                crop_h,
+                zoom=1.0,
+                letterbox_bounds=preview_lb_bounds,
+            )
 
         effects_cfg: EffectsConfig = vis["effects"]
         if effects_cfg.has_any_effect():
@@ -4138,7 +4246,7 @@ class EditorService:
                 wav_path,
                 clip.trim_start_sec,
                 clip.trim_end_sec,
-                remove_silence=clip.remove_silence,
+                remove_silence=bool(clip.remove_silence) and not vis["effects"].preserve_original_edit,
                 min_silence_ms=tpl.min_silence_ms if tpl else 750,
                 silence_threshold_db=tpl.silence_threshold_db if tpl else -38.0,
                 pad_ms=tpl.silence_pad_ms if tpl else 160,

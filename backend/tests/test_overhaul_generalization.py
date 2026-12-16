@@ -709,3 +709,153 @@ def test_qc_evaluates_split_seam_for_stacked_podcast_frames(container, tmp_path,
     monkeypatch.setattr(cv2, "CascadeClassifier", lambda *_a, **_kw: FakeCascade())
     res = container.qc.inspect_clip(cid)
     assert not any(i["code"] == "face_caption_overlap" for i in res["issues"])
+
+
+def test_letterbox_detection_and_vertical_crop_strips_black_bars():
+    from clipflow.core.portrait_reframe import detect_letterbox_bounds
+    from clipflow.services.editor import EditorService
+
+    # 2.39:1 letterboxed 640x360 frames (top 45px & bottom 45px pure black)
+    lb_frames = []
+    for i in range(6):
+        f = np.zeros((360, 640, 3), dtype=np.uint8)
+        f[45:315, :] = (70 + i * 10, 130, 185)
+        lb_frames.append(f)
+
+    bounds = detect_letterbox_bounds(lb_frames)
+    assert bounds is not None
+    assert bounds[0] == pytest.approx(45 / 360, abs=0.01)
+    assert bounds[1] == pytest.approx(315 / 360, abs=0.01)
+
+    # Full-bleed frames with a single dark night frame must NOT trigger false letterbox cropping
+    full_frames = [np.full((360, 640, 3), 120, dtype=np.uint8) for _ in range(5)]
+    night = np.full((360, 640, 3), 4, dtype=np.uint8)
+    night[120:240, :] = 40
+    full_frames.append(night)
+    assert detect_letterbox_bounds(full_frames) is None
+
+    # _crop_vertical_frame removes letterbox bars on matching frames, keeps full-bleed frames intact
+    cropped = EditorService._crop_vertical_frame(
+        lb_frames[0], 0.5, 270, 480, 640, 360, 202, 360, zoom=1.0, letterbox_bounds=bounds
+    )
+    assert cropped.shape == (480, 270, 3)
+    assert float(cropped[:40].mean()) > 60.0
+    assert float(cropped[-40:].mean()) > 60.0
+
+    full_bleed = np.full((360, 640, 3), 140, dtype=np.uint8)
+    full_kept = EditorService._crop_vertical_frame(
+        full_bleed, 0.5, 270, 480, 640, 360, 202, 360, zoom=1.0, letterbox_bounds=bounds
+    )
+    assert float(full_kept.mean()) == pytest.approx(140.0, abs=1.0)
+
+
+def test_compose_podcast_trims_letterbox_bars_in_editorial_stage():
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    frame[48:312, :] = (60, 145, 210)  # warm cinema content inside 2.39:1 bars
+    shot = PodcastShot(0.0, 2.0, "wide_twoshot", 0.5, 1.0, 1.0, 1.0, "wide")
+    plan = {
+        "banner": {"detected": False, "banner_top_pct": 1.0},
+        "letterbox_bounds": (48 / 360, 312 / 360),
+        "face_centers": [(0.35, 0.50, 0.22), (0.65, 0.50, 0.22)],
+        "speaker_samples": [(1.0, True, [(0.35, 0.50, 0.22, 0.04), (0.65, 0.50, 0.22, 0.04)])],
+        "shots": [shot],
+    }
+    stage = compose_podcast(frame, plan, shot, 360, 640, t_out=1.0, wide_framing_mode="editorial_stage")
+    # Stage middle viewport contains warm cinema pixels with no pure-black letterbox strip inside stage
+    stage_band = stage[200:360]
+    assert float(stage_band[:, :, 2].mean()) > 120.0
+    assert int(stage_band.min(axis=(1, 2)).max()) > 50
+
+
+def test_preserve_original_edit_disables_silence_removal_in_timeline(container, tmp_path):
+    import shutil
+    import subprocess
+    import wave
+
+    ffmpeg = shutil.which("ffmpeg")
+    assert ffmpeg is not None
+    vid = tmp_path / "trailer_pause.mp4"
+    wav = tmp_path / "trailer_pause.wav"
+    # 5s silent video with synthetic silent wav so remove_silence=True would normally trim to 1.5s
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-f", "lavfi", "-i", "color=c=0x223344:s=320x180:r=10:d=5",
+            "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "5",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(vid),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    with wave.open(str(wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * (16000 * 5))
+
+    ing = container.ingestion.ingest_local_file(vid, permission_verified=True)
+    src_id = ing["source"]["id"]
+    with container.db.session() as s:
+        from clipflow.db.models import Clip, SourceMedia, TranscriptSegment
+        src = s.get(SourceMedia, src_id)
+        src.audio_wav_path = str(wav)
+        s.add(
+            TranscriptSegment(
+                source_id=src_id,
+                segment_index=0,
+                start_sec=0.2,
+                end_sec=4.6,
+                text="Wait for it",
+                words_json=json.dumps([
+                    {"word": "Wait", "start": 0.2, "end": 0.6},
+                    {"word": "for", "start": 3.8, "end": 4.2},
+                    {"word": "it", "start": 4.2, "end": 4.6},
+                ]),
+            )
+        )
+        clip = Clip(
+            source_id=src_id,
+            title="Preserved Trailer",
+            trim_start_sec=0.0,
+            trim_end_sec=5.0,
+            remove_silence=True,
+            hook_style="none",
+            style_overrides_json=json.dumps({"effects": {"preserve_original_edit": True}}),
+        )
+        s.add(clip)
+        s.flush()
+        cid = clip.id
+
+    tl = container.editor.graphics_timeline(cid)
+    assert tl.source_ranges == [(0.0, 5.0)]
+    assert tl.plate_duration_sec == pytest.approx(5.0, abs=0.05)
+
+
+def test_probe_media_skips_attached_pic_cover_art(tmp_path):
+    import shutil
+    import subprocess
+    from PIL import Image
+    from clipflow.services.ingestion import probe_media
+
+    ffmpeg = shutil.which("ffmpeg")
+    assert ffmpeg is not None
+    cover = tmp_path / "cover.png"
+    Image.new("RGB", (320, 180), (200, 40, 40)).save(cover)
+    mp4 = tmp_path / "with_cover.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y",
+            "-i", str(cover),
+            "-f", "lavfi", "-i", "color=c=0x102030:s=640x360:r=24:d=1",
+            "-map", "0:v:0", "-map", "1:v:0",
+            "-c:v:0", "png", "-disposition:v:0", "attached_pic",
+            "-c:v:1", "libx264", "-pix_fmt", "yuv420p",
+            str(mp4),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    info = probe_media(mp4)
+    assert info.width == 640
+    assert info.height == 360
+    assert info.video_codec == "h264"
+

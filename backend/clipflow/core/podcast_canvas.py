@@ -3,6 +3,8 @@ from bisect import bisect_left, bisect_right
 import cv2
 import numpy as np
 
+from clipflow.core.portrait_reframe import resolve_active_vertical_bounds
+
 
 def subject_panel(
     frame,
@@ -114,6 +116,28 @@ def compose_podcast(
     live_faces = _live_faces_at(plan, t_out)
     # Filter sub-0.11 background/poster false-detections while keeping explicit None/empty semantics
     eff_live = [f for f in live_faces if float(f[2]) >= 0.11] if live_faces is not None else None
+
+    # Trim confirmed horizontal cinema letterbox bars inside the active picture area
+    y_top, y_bot = resolve_active_vertical_bounds(
+        frame,
+        plan.get("letterbox_bounds"),
+        crop_bottom_limit=top,
+    )
+    if y_top > 0 or y_bot < int(round(h * top)):
+        active_h = max(2, y_bot - y_top)
+
+        def _remap_face(face):
+            cy_new = max(0.0, min(1.0, (float(face[1]) * h - y_top) / active_h))
+            fh_new = max(0.01, float(face[2]) * h / active_h)
+            return (face[0], cy_new, fh_new, *face[3:])
+
+        frame = frame[y_top:y_bot]
+        h = frame.shape[0]
+        top = 1.0
+        clip_faces = [_remap_face(f) for f in clip_faces]
+        if eff_live is not None:
+            eff_live = [_remap_face(f) for f in eff_live]
+
     canvas = np.zeros((height, width, 3), np.uint8)
     eff_mode = wide_framing_mode if wide_framing_mode != "auto" else plan.get("wide_framing_mode", "auto")
 

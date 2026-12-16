@@ -120,7 +120,11 @@ def probe_media(path: Path, ffprobe_path: str | None = None) -> MediaProbeInfo:
     streams = data.get("streams", [])
     fmt = data.get("format", {})
 
-    v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    video_streams = [s for s in streams if s.get("codec_type") == "video"]
+    v_stream = next(
+        (s for s in video_streams if not (s.get("disposition") or {}).get("attached_pic")),
+        video_streams[0] if video_streams else None,
+    )
     a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
 
     duration = float(fmt.get("duration") or (v_stream or {}).get("duration") or (a_stream or {}).get("duration") or 0.0)
