@@ -90,6 +90,7 @@ class DirectorDecision:
     campaign_overrides: list[str]
     wide_framing_mode: str = "auto"
     professional_dialogue: bool = False
+    dialogue_accents: bool = False
 
     def clip_options(self) -> dict[str, Any]:
         """Persist the same automatic decisions for queued and direct production renders."""
@@ -108,6 +109,7 @@ class DirectorDecision:
         if self.professional_dialogue:
             style.update(
                 professional_dialogue=True,
+                dialogue_accents=self.dialogue_accents,
                 wide_framing_mode="auto",
                 subtitle_primary_color="#FAF5EB",
                 subtitle_highlight_color="#FAF5EB",
@@ -416,7 +418,14 @@ class EditingDirector:
             hook_style, hook_dur = "none", 0.0
             eff_final = eff_final.zeroed()
             notes.append("Preserve source camera cuts and dialogue pauses; use measured participant framing")
-        if professional_dialogue or cat in {"podcast", "interview"}:
+        dialogue_accents = professional_dialogue and overlay_allowed and (
+            cat == "streamer_vod" or m_cat == "streamer_reaction"
+        ) and (
+            not campaign or (campaign.music_policy or "").strip().lower() != "original_only"
+        )
+        if dialogue_accents:
+            sound_default = SoundDesignConfig(sound_design_enabled=True, structural_sfx_only=True)
+        elif professional_dialogue or cat in {"podcast", "interview"}:
             sound_default = SoundDesignConfig(sound_design_enabled=False, dialogue_enhance=True)
         else:
             sound_default = build_default_sound_for_style(style)
@@ -453,4 +462,5 @@ class EditingDirector:
             campaign_overrides=overrides,
             wide_framing_mode=wide_framing_mode,
             professional_dialogue=professional_dialogue,
+            dialogue_accents=dialogue_accents and sound_final.sound_design_enabled,
         )

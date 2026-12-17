@@ -10,12 +10,86 @@ from clipflow.core.graphics_timeline import (
     MotionKeyframe,
     MotionTrack,
 )
+from clipflow.core.typography import exclusive_word_timings
 from clipflow.core.vox_graphics import (
     extract_behind_subject_anchor,
     plan_analytical_pillars,
     plan_numeric_anchors,
     plan_offer_terms,
 )
+
+
+_REVERSAL = {
+    "didn't", "wasn't", "weren't", "couldn't", "wouldn't", "isn't", "aren't", "haven't",
+}
+_WEAK_PIVOT = {"get", "go", "have", "just", "know", "like", "really", "say", "think", "want", "even"}
+
+
+def plan_dialogue_accent(words: list[dict[str, Any]], duration: float) -> EditorialEvent | None:
+    """Accent a specific reversal in a question-and-answer exchange, at most once per clip."""
+    cues = exclusive_word_timings(words, duration)
+    question_end = None
+    last_stop = 0
+    for i, cue in enumerate(cues):
+        token = cue["word"].casefold().strip(".,!?\"“”").replace("’", "'")
+        if cue["word"].endswith("?"):
+            question_end = cue["end"]
+        if (
+            token in _REVERSAL and question_end is not None
+            and 0.35 <= cue["start"] - question_end <= 5.0
+            and 1 <= i < len(cues) - 2
+            and cues[i-1]["word"].casefold() in {"i", "we", "he", "she", "it", "they"}
+        ):
+            word = cues[i+1]
+            target = word["word"].strip(".,!?").casefold()
+            length = word["end"] - word["start"]
+            if len(target) >= 3 and target.isalpha() and target not in _WEAK_PIVOT and length >= .14:
+                # A useful reveal needs an actual statement, not the start of a second question.
+                last = next((j for j in range(i+2, min(len(cues), i+9))
+                             if cues[j]["word"].endswith((".", "!", "?"))), None)
+                if last is not None and not cues[last]["word"].endswith("?"):
+                    start, end = round(word["start"], 4), round(word["end"], 4)
+                    return EditorialEvent(
+                        kind="narrative", start=start, end=end, decision="dialogue_reversal",
+                        reason="A question establishes uncertainty; a later negative statement resolves it.",
+                        payload={"word": word["word"], "question_end": question_end, "answer_end": cues[last]["end"],
+                                 "clause": " ".join(w["word"] for w in cues[max(last_stop, i-1):last+1])},
+                        motion=[
+                            MotionTrack(property="reveal", keys=[
+                                MotionKeyframe(time=0, value=0),
+                                MotionKeyframe(time=min(0.16, length * 0.59), value=1, easing="out_cubic"),
+                            ]),
+                            MotionTrack(property="scale", keys=[
+                                MotionKeyframe(time=0, value=1.0),
+                                MotionKeyframe(time=length * 0.42, value=1.055, easing="out_cubic"),
+                                MotionKeyframe(time=length, value=1.0, easing="in_out_cubic"),
+                            ]),
+                        ],
+                    )
+        if cue["word"].endswith((".", "!", "?")):
+            last_stop = i + 1
+    return None
+
+
+def dialogue_accent_sfx(event: EditorialEvent) -> dict[str, Any]:
+    # The swell begins just before the caption arrives and the contact transient lands on it.
+    return {"t": max(0.0, event.start - 0.045), "name": "editorial_hit", "gain_db": -20.0}
+
+
+def plan_reveal_context(event: EditorialEvent | None, cut_times: list[float]) -> EditorialEvent | None:
+    """Preserve the original camera around the reveal when both edges are real source cuts."""
+    if event is None:
+        return None
+    question_end = event.payload["question_end"]
+    answer_end = event.payload["answer_end"]
+    start = max((cut for cut in cut_times if 0 <= question_end - cut <= 1.4), default=None)
+    end = min((cut for cut in cut_times if 0.1 <= cut - answer_end <= 1.45), default=None)
+    if start is None or end is None or not 1.5 <= end - start <= 7.5:
+        return None
+    return EditorialEvent(
+        kind="camera", start=start, end=end, decision="preserve_reveal_context",
+        reason="Keep the setup and reversal in source framing between adjacent camera cuts.",
+    )
 
 
 def direct_dialogue(timeline: GraphicsTimeline) -> dict:

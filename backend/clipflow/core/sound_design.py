@@ -23,6 +23,7 @@ SUPPORTED_SFX = (
     "swoosh",
     "film_burn",
     "impact",
+    "editorial_hit",
     "pop",
     "click",
     "riser",
@@ -207,6 +208,19 @@ def _synth_sfx_samples(name: str) -> np.ndarray:
         mono = (0.75 * sub + 0.45 * punch) * np.clip(t / 0.002, 0.0, 1.0)
         mono *= np.clip((dur - t) / 0.06, 0.0, 1.0)
         stereo = _pan_stereo(mono, 0.0)
+    elif key == "editorial_hit":
+        dur, contact = 0.34, 0.045
+        t = np.arange(int(dur * SAMPLE_RATE)) / SAMPLE_RATE
+        after = np.maximum(0.0, t - contact)
+        attack = np.minimum(1.0, after / 0.002)
+        sweep = np.clip(t / contact, 0.0, 1.0)
+        air = _shaped_band_noise(len(t), 540.0 + 1670.0 * sweep, np.full(len(t), 1.22), seed=801)
+        prelap = 0.18 * air * sweep**2 * np.exp(-after / 0.022)
+        body = _glide_phase(58 + 44 * np.exp(-after / .021)) * np.exp(-after / .073)
+        grain = _shaped_band_noise(len(t), np.full(len(t), 1260.0), np.full(len(t), 1.55), seed=802)
+        tap = (0.8 * body + 0.66 * grain * np.exp(-after / .028)) * attack
+        stereo = (_pan_stereo(prelap, -.42 + .42 * sweep) + _pan_stereo(tap, 0.0))
+        stereo *= np.clip((dur - t) / .04, 0.0, 1.0)[:, None]
     elif key == "pop":
         dur = 0.14
         t = np.arange(int(dur * SAMPLE_RATE)) / SAMPLE_RATE

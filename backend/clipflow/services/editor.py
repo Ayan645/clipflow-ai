@@ -28,11 +28,14 @@ from clipflow.core.graphics_qc import caption_position, sample_faces
 from clipflow.core.graphics_timeline import EditorialEvent, GraphicsTimeline
 from clipflow.core.effects import EffectsConfig, EffectsProcessor, build_default_effects_for_style
 from clipflow.core.hardware import build_ffmpeg_encoder_args, detect_hardware
-from clipflow.core.dialogue_direction import plan_editorial_events
+from clipflow.core.dialogue_direction import (
+    dialogue_accent_sfx, plan_dialogue_accent, plan_editorial_events, plan_reveal_context,
+)
 from clipflow.core.editorial_insert import CAPTION_LANE, blend_offer_support, plan_offer_support
 from clipflow.core.motion_layers import (
     apply_mask_wipe,
     editorial_headline,
+    finish_dialogue_accent,
     headline_event,
     render_analytical_ledger,
     render_editorial_stage_header,
@@ -1532,6 +1535,48 @@ def analyze_active_speaker_centers(
     return res["cx_samples"], res["dt"]
 
 
+def _resolve_dialogue_accent(vis, words, duration):
+    if not (vis["dialogue_accents"] and vis["sound"].sound_design_enabled
+            and vis["sound"].structural_sfx_only and vis["graphics_renderer"] == "editorial"):
+        return None
+    return plan_dialogue_accent(words, duration)
+
+
+def _clip_scene_cuts(source, legacy_path, evidence_dir=None):
+    if evidence_dir is not None:
+        timeline = EvidenceService(evidence_dir).get(source)
+        if timeline and timeline.layers["scenes"].status == "complete":
+            return [cue.start_sec for cue in timeline.layers["scenes"].events]
+    try:
+        return [float(cut) for cut in json.loads(legacy_path.read_text(encoding="utf-8"))] if legacy_path else []
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def _event_active(event, time):
+    return event is not None and event.start <= time < event.end
+
+
+def _accent_sound_config(config, event):
+    return replace(config, structural_sfx_events=[*config.structural_sfx_events, dialogue_accent_sfx(event)]) if event else config
+
+
+def _accent_timeline_events(event, duration, reveal_context=None):
+    if event is None:
+        return []
+    audio = dialogue_accent_sfx(event)
+    return ([reveal_context] if reveal_context else []) + [event, EditorialEvent(
+        kind="sound", start=audio["t"], end=min(duration, audio["t"] + 0.34),
+        decision=audio["name"], reason="The sound contact marks the dialogue reversal.", payload=audio,
+    )]
+
+
+def _accent_track(event, property_name, time, default):
+    if _event_active(event, time):
+        return next((track.at(time - event.start) for track in event.motion if track.property == property_name), default)
+    return default
+
+
 def _group_word_chunks(
     words: list[dict[str, Any]],
     max_words: int = 3,
@@ -2259,6 +2304,12 @@ class EditorService:
             "max_words_per_line": max_words,
             "effects": eff_cfg,
             "professional_dialogue": bool(style_ov.get("professional_dialogue")) and not eff_cfg.preserve_original_edit,
+            "dialogue_accents": (
+                bool(style_ov.get("professional_dialogue")) and bool(style_ov.get("dialogue_accents"))
+                and overlay_ok and not eff_cfg.preserve_original_edit
+                and (not campaign or (campaign.music_policy != "original_only"
+                                     and "no external audio" not in f"{campaign.editing_rules or ''} {campaign.footage_rules or ''}".lower()))
+            ),
             "retain_source_pacing": bool(style_ov.get("professional_dialogue")) or eff_cfg.preserve_original_edit,
             "sound": sound_cfg,
             "allow_broll": broll_ok,
@@ -2349,10 +2400,20 @@ class EditorService:
                 remapped = json.loads(clip.captions_override_json)
             if remapped and not vis["professional_dialogue"]:
                 remapped = repair_word_timings(remapped, min_duration_sec=0.12, max_end_sec=keeps[-1].out_end)
+            duration = keeps[-1].out_end
+            accent = _resolve_dialogue_accent(vis, remapped, duration) if src.has_audio and (not tpl or tpl.subtitle_enabled) else None
+            context = None
+            if accent and src.width >= src.height and clip.crop_mode == "auto_podcast_director":
+                cuts = _clip_scene_cuts(
+                    Path(src.managed_path), Path(src.scene_cache_path) if src.scene_cache_path else None,
+                    self.settings.cache_dir / "evidence",
+                )
+                context = plan_reveal_context(accent, _map_src_cuts_to_out_times(cuts, keeps))
             return GraphicsTimeline(
                 **self._graphics_type(vis),
                 source_ranges=[(k.src_start, k.src_end) for k in keeps],
                 plate_duration_sec=keeps[-1].out_end,
+                editorial_events=_accent_timeline_events(accent, duration, context),
                 captions_override=[{key: w[key] for key in ("word", "start", "end")} for w in remapped
                                    if w["end"] > w["start"]] if not tpl or tpl.subtitle_enabled else [],
                 hook_text=vis["hook_text"] if vis["hook_style"] != "none" else "",
@@ -2527,18 +2588,14 @@ class EditorService:
         )
         words_for_captions = captions_override if captions_override is not None else remapped_words
         out_duration = keep_segments[-1].out_end
+        dialogue_accent = _resolve_dialogue_accent(vis, words_for_captions, out_duration) if has_audio and sub_enabled else None
+        sound_cfg = _accent_sound_config(sound_cfg, dialogue_accent)
 
-        scene_cuts: list[float] = []
-        if scene_cache and scene_cache.exists():
-            try:
-                scene_cuts = [float(x) for x in json.loads(scene_cache.read_text(encoding="utf-8"))]
-            except Exception:
-                scene_cuts = []
-        if vis["professional_dialogue"]:
-            evidence = EvidenceService(self.settings.cache_dir / "evidence").get(video_path)
-            if evidence and evidence.layers["scenes"].status == "complete":
-                scene_cuts = [event.start_sec for event in evidence.layers["scenes"].events]
+        scene_cuts = _clip_scene_cuts(
+            video_path, scene_cache, self.settings.cache_dir / "evidence" if vis["professional_dialogue"] else None,
+        )
         cut_out_times = _map_src_cuts_to_out_times(scene_cuts, keep_segments)
+        reveal_context = plan_reveal_context(dialogue_accent, cut_out_times)
         segment_cut_times = [round(ks.out_start, 4) for ks in keep_segments[1:]]
 
         if progress_cb:
@@ -2984,6 +3041,7 @@ class EditorService:
                 face_obs=face_obs_flat,
                 camera_events=podcast_plan.get("camera_events") if podcast_plan else None,
             )
+            events.extend(_accent_timeline_events(dialogue_accent, out_duration, reveal_context if podcast_plan else None))
             for graphic in vox_events:
                 g_start = round(max(0.0, float(graphic.start_sec)), 3)
                 g_end = round(min(out_duration, float(graphic.end_sec)), 3)
@@ -3229,8 +3287,11 @@ class EditorService:
                     raw_prog = max(0.0, min(1.0, (t_out - ch["start"]) / attack))
                     # Quantize onset animation into 6 cached steps + dark/bright luma bucket
                     prog_q = round(raw_prog * 5.0) / 5.0
+                    accented = dialogue_accent is not None and dialogue_accent.start <= t_out < dialogue_accent.end
+                    if accented:
+                        prog_q = round(_accent_track(dialogue_accent, "reveal", t_out, 1.0) * 12) / 12
                     luma_bucket = 1 if bg_luma > 138.0 else 0
-                    key = (c_idx, w_idx, prog_q, luma_bucket)
+                    key = (c_idx, w_idx, prog_q, luma_bucket, accented)
                     if key not in sub_cache:
                         sub_cache.clear()
                         sub_cache[key] = _render_subtitle_strip(
@@ -3250,7 +3311,7 @@ class EditorService:
                             font_weight=vis["font_weight"],
                             letter_spacing=vis["letter_spacing"],
                             line_spacing=vis["line_spacing"],
-                            subtitle_animation=vis["subtitle_animation"],
+                            subtitle_animation="dialogue_accent" if accented else vis["subtitle_animation"],
                             anim_progress=prog_q,
                             bg_luminance=bg_luma,
                             auto_contrast=vis["caption_auto_contrast"],
@@ -3456,6 +3517,7 @@ class EditorService:
                         if live_now is not None and len(live_now) >= 2 and (live_now[-1][0] - live_now[0][0]) >= 0.20:
                             dom_face = max(live_now, key=lambda f: float(f[3]) * 2.0 + float(f[2]))
                             eff_shot = replace(active_shot, shot_type="wide_twoshot", cx=float(dom_face[0]))
+                    context_active = _event_active(reveal_context, t_out)
                     canvas = compose_podcast(
                         frame,
                         podcast_plan,
@@ -3464,9 +3526,12 @@ class EditorService:
                         target_h,
                         t_out=t_out,
                         wide_framing_mode=vis["wide_framing_mode"],
+                        editorial_zoom=_accent_track(dialogue_accent, "scale", t_out + .5 / out_fps, 1.0),
+                        keep_reveal_context=context_active,
+
                     )
                     if vis["professional_dialogue"] and not vis.get("has_explicit_sub_y"):
-                        lane = professional_caption_lane(podcast_plan, t_out)
+                        lane = .70 if context_active else professional_caption_lane(podcast_plan, t_out)
                         sub_y0 = max(min_sub_top, min(max_safe_sub_y0, round(target_h * lane) - sub_strip_h // 2))
                     elif eff_shot is not active_shot and not vis.get("has_explicit_sub_y"):
                         if vis["wide_framing_mode"] == "editorial_stage":
@@ -3551,6 +3616,10 @@ class EditorService:
                         t_out,
                         is_transition_burst=is_burst,
                     )
+
+                frame_time = t_out + .5 / out_fps
+                if dialogue_accent is not None and dialogue_accent.start <= frame_time < dialogue_accent.end:
+                    canvas = finish_dialogue_accent(canvas, dialogue_accent, frame_time)
 
                 active_stage_item: tuple[int, EditorialEvent] | None = None
                 active_ledger_item: tuple[int, EditorialEvent] | None = None
@@ -3989,6 +4058,19 @@ class EditorService:
             if dec_w > dec_h
             else None
         )
+        preview_accent = _resolve_dialogue_accent(
+            vis, captions_override if captions_override is not None else remapped, dur
+        ) if src.has_audio and (not tpl or tpl.subtitle_enabled) and not preview_text else None
+        preview_frame_time = t_off + .5 / min(24.0, max(15.0, src_fps))
+        preview_context_active = False
+        if preview_accent is not None and dec_w >= dec_h and crop_mode == "auto_podcast_director":
+            cuts = _clip_scene_cuts(
+                video_path, Path(src.scene_cache_path) if src.scene_cache_path else None,
+                self.settings.cache_dir / "evidence",
+            )
+            preview_context_active = _event_active(
+                plan_reveal_context(preview_accent, _map_src_cuts_to_out_times(cuts, keeps)), t_off,
+            )
         preview_podcast_plan = None
         preview_shot = None
         manual_pair = vis["wide_portrait"]
@@ -4063,6 +4145,8 @@ class EditorService:
                 target_h,
                 t_out=t_off,
                 wide_framing_mode=vis["wide_framing_mode"],
+                editorial_zoom=_accent_track(preview_accent, "scale", preview_frame_time, 1.0),
+                keep_reveal_context=preview_context_active,
             )
         else:
             crop_h = dec_h
@@ -4106,6 +4190,9 @@ class EditorService:
                 protected_bottom=protected,
             )
 
+        preview_accent_active = preview_accent is not None and preview_accent.start <= preview_frame_time < preview_accent.end
+        if preview_accent_active:
+            canvas = finish_dialogue_accent(canvas, preview_accent, preview_frame_time)
         is_single_word = (
             vis["caption_mode"] == "single_word"
             or vis["max_words_per_line"] == 1
@@ -4271,7 +4358,7 @@ class EditorService:
                 and (is_single_word or vis["subtitle_style"] in clean_single_styles)
             ):
                 if vis["professional_dialogue"]:
-                    position = professional_caption_lane(preview_podcast_plan, t_off)
+                    position = .70 if preview_context_active else professional_caption_lane(preview_podcast_plan, t_off)
                 else:
                     p_lanes = caption_lanes(
                         video_path,
@@ -4309,8 +4396,8 @@ class EditorService:
                 font_weight=vis["font_weight"],
                 letter_spacing=vis["letter_spacing"],
                 line_spacing=vis["line_spacing"],
-                subtitle_animation=vis["subtitle_animation"],
-                anim_progress=1.0,
+                subtitle_animation="dialogue_accent" if preview_accent_active else vis["subtitle_animation"],
+                anim_progress=_accent_track(preview_accent, "reveal", sample_t, 1.0),
                 bg_luminance=bg_luma,
                 auto_contrast=vis["caption_auto_contrast"],
             )
@@ -4450,7 +4537,9 @@ class EditorService:
             cut_times=[round(k.out_end, 3) for k in keeps[:-1]],
             beat_times=[],
             has_hook=bool(vis["hook_text"] and vis["hook_style"] != "none"),
-            cfg=vis["sound"],
+            cfg=_accent_sound_config(
+                vis["sound"], _resolve_dialogue_accent(vis, remapped, out_dur) if src.has_audio else None,
+            ),
         )
         return {
             "clip_id": clip_id,

@@ -596,7 +596,8 @@ def render_editorial_subtitle_strip(
         "minimalist",
         "vox_editorial",
     }
-    steady = subtitle_animation == "steady"
+    accent = subtitle_animation == "dialogue_accent"
+    steady = subtitle_animation == "steady" or accent
     if len(chunk_words) == 1 and (style in single_word_render_styles or steady):
         tok = chunk_words[0]
         text = str(tok["word"]).strip()
@@ -617,7 +618,9 @@ def render_editorial_subtitle_strip(
             italic_u = serif_emphasis
             weight_u = 700 if serif_emphasis else max(750, font_weight)
             col_u = (*hex_to_rgba(primary_color)[:3], round(240 + 15 * eased))
-            size = max(20, round(font_size * scale_factor))
+            size = max(20, round(font_size * scale_factor * (1.32 if accent else 1.0)))
+            if accent:
+                fam_u, weight_u, italic_u = "Montserrat", 850, False
             # Use the shaped word so font kerning and non-Latin clusters are preserved.
             trk_u = 0
         elif style in {"cinematic_editorial", "emotional_storytelling"}:
@@ -770,6 +773,17 @@ def render_editorial_subtitle_strip(
             glyph_layer = Image.fromarray(np.clip(gf, 0, 255).astype(np.uint8), mode="RGBA")
 
         img = Image.alpha_composite(shadow_layer, glyph_layer)
+        if accent:
+            # Reveal a single keyline under the current word. The baseline stays fixed.
+            length = min(width_px, max_w) * 0.82
+            rule_left = cx_p - length * 0.5
+            rule_y = min(strip_h - 4, cy_p + desc_bot + max(4, round(10 * scale_factor)))
+            rule_right = rule_left + length * p_raw
+            if rule_right > rule_left + 1:
+                ImageDraw.Draw(img).rounded_rectangle(
+                    (rule_left, rule_y, rule_right, rule_y + max(1, round(3 * scale_factor))),
+                    radius=max(1, round(2 * scale_factor)), fill=(233, 184, 116, 235),
+                )
         if underline_u:
             draw_u = ImageDraw.Draw(img)
             ux0 = cx_p - width_px * 0.5

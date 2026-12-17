@@ -109,19 +109,26 @@ def _distinct_participants(faces):
     )
 
 
-def _portrait_crop(frame, faces, width, height):
+def _portrait_crop(frame, faces, width, height, *, zoom=1.0):
     """Take a full-height crop when a stable solo face and its surroundings fit."""
     if len(faces) != 1:
         return None
     h, w = frame.shape[:2]
-    cx, _, fh = faces[0][:3]
+    cx, cy, fh = faces[0][:3]
     crop_w = min(w, round(h * width / height))
     if not 0.11 <= fh <= 0.65 or fh * h * 0.88 > crop_w:
         return None
+    zoom = min(1.06, max(1.0, zoom))
+    # A tight existing close-up has already supplied the emphasis.
+    if fh > .42:
+        zoom = 1.0
+    crop_h = max(1, round(h / zoom))
+    crop_w = min(w, max(1, round(crop_h * width / height)))
     # Leave a little looking room while retaining the source headroom and shoulder line.
     anchor = min(0.56, max(0.44, 0.5 + (cx - 0.5) * 0.16))
     x = max(0, min(w - crop_w, round(cx * w - crop_w * anchor)))
-    return frame[:, x:x + crop_w]
+    y = min(h - crop_h, max(0, round(cy * (h - crop_h))))
+    return frame[y:y + crop_h, x:x + crop_w]
 
 
 def professional_caption_lane(plan, t_out):
@@ -166,6 +173,8 @@ def compose_podcast(
     *,
     t_out: float | None = None,
     wide_framing_mode: str = "auto",
+    editorial_zoom: float = 1.0,
+    keep_reveal_context: bool = False,
 ):
     h, w = frame.shape[:2]
     banner = plan["banner"]
@@ -217,7 +226,10 @@ def compose_podcast(
     # Multi-cam awareness: never slice a 1-person shot 50/50 or fallback to closeup coords on an empty wide frame
     if plan.get("professional_dialogue"):
         picture = frame[:int(h * top)]
-        crop = _portrait_crop(picture, _distinct_participants(eff_live), width, main_h)
+        crop = None if keep_reveal_context else _portrait_crop(
+            picture, _distinct_participants(eff_live), width, main_h,
+            zoom=editorial_zoom if not banner["detected"] else 1.0,
+        )
         if crop is not None:
             canvas[:main_h] = cv2.resize(crop, (width, main_h), interpolation=cv2.INTER_LINEAR)
         else:

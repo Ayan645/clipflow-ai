@@ -3,6 +3,7 @@
 from functools import lru_cache
 
 import numpy as np
+import cv2
 from PIL import Image, ImageDraw, ImageFilter
 
 from clipflow.core.graphics_timeline import EditorialEvent, MotionKeyframe, MotionTrack
@@ -69,6 +70,15 @@ def _track_value(event: EditorialEvent, prop: str, local_t: float, default: floa
         if track.property == prop:
             return float(track.at(local_t))
     return default
+
+
+def finish_dialogue_accent(canvas: np.ndarray, event: EditorialEvent, t_out: float) -> np.ndarray:
+    """Brief midtone lift with fixed black and white endpoints. No flash or frame hold."""
+    scale = _track_value(event, "scale", t_out - event.start, 1.0)
+    amount = (scale - 1.0) * 4.2
+    x = np.arange(256, dtype=np.float32)
+    curve = np.clip(np.rint(x + amount * x * (1 - x / 255)), 0, 255).astype(np.uint8)
+    return cv2.LUT(canvas, curve)
 
 
 def _apply_layer_opacity(img: Image.Image, opacity: float) -> Image.Image:
