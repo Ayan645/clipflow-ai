@@ -113,6 +113,132 @@ def resolve_active_vertical_bounds(
     return y_top, y_bot
 
 
+def detect_corner_pip_and_screen_mode(
+    frames: Sequence[np.ndarray],
+    corner_boxes: Sequence[tuple[float, float, float, float]],
+) -> dict[str, object]:
+    """Confirm whether corner face detections belong to a PiP overlay and classify screen motion.
+
+    Returns a dict with:
+      - ``is_pip``: True when sampled frames show a straight axis-aligned PiP inset boundary.
+      - ``pip_rect``: Optional ``(x0, y0, x1, y1)`` normalized rectangle for the webcam PiP.
+      - ``screen_mode``: ``"fit_screen"`` for slides/screen recordings or ``"fill_center"`` for motion video.
+    """
+    valid_frames = [f for f in frames if f is not None and f.ndim == 3 and min(f.shape[:2]) >= 48]
+    if len(valid_frames) < 2 or not corner_boxes:
+        return {"is_pip": False, "pip_rect": None, "screen_mode": "fill_center"}
+
+    cx = float(np.median([b[0] for b in corner_boxes]))
+    cy = float(np.median([b[1] for b in corner_boxes]))
+    fw = max(0.04, float(np.median([b[2] for b in corner_boxes])))
+    fh = max(0.05, float(np.median([b[3] for b in corner_boxes])))
+    is_right = cx > 0.5
+    is_bottom = cy > 0.5
+
+    x_edges: list[float] = []
+    y_edges: list[float] = []
+    confirmed = 0
+
+    for frame in valid_frames:
+        h, w = frame.shape[:2]
+        gray = frame.mean(axis=2)
+
+        qx0 = int(round((max(0.50, cx - fw * 2.4) if is_right else 0.0) * w))
+        qx1 = int(round((1.0 if is_right else min(0.50, cx + fw * 2.4)) * w))
+        qy0 = int(round((max(0.45, cy - fh * 2.4) if is_bottom else 0.0) * h))
+        qy1 = int(round((1.0 if is_bottom else min(0.55, cy + fh * 2.4)) * h))
+
+        found_edge = False
+        # Horizontal PiP boundary (below top-corner face, or above bottom-corner face)
+        if not is_bottom:
+            ry0 = max(1, int(round((cy + fh * 0.52) * h)))
+            ry1 = min(h - 1, qy1)
+        else:
+            ry0 = max(1, qy0)
+            ry1 = min(h - 1, int(round((cy - fh * 0.52) * h)))
+        if ry1 > ry0 + 2 and qx1 > qx0 + 8:
+            # Restrict horizontal edge scan to the quadrant around the face
+            hx0 = int(round((max(0.55, cx - fw * 1.6) if is_right else 0.0) * w))
+            hx1 = int(round((1.0 if is_right else min(0.45, cx + fw * 1.6)) * w))
+            if hx1 > hx0 + 8:
+                band = gray[ry0 - 1 : ry1 + 1, hx0:hx1]
+                diffs = np.abs(np.diff(band, axis=0))
+                row_means = diffs.mean(axis=1)
+                best_i = int(np.argmax(row_means))
+                peak = float(row_means[best_i])
+                med = float(np.median(row_means))
+                coverage = float(np.mean(diffs[best_i] >= 10.0))
+                if peak >= 12.0 and peak >= 3.0 * (med + 0.5) and coverage >= 0.55:
+                    y_edges.append((ry0 + best_i) / h)
+                    found_edge = True
+
+        # Vertical PiP boundary (inboard of corner face)
+        if is_right:
+            vx0 = max(1, qx0)
+            vx1 = min(w - 1, int(round((cx - fw * 0.52) * w)))
+        else:
+            vx0 = max(1, int(round((cx + fw * 0.52) * w)))
+            vx1 = min(w - 1, qx1)
+        vy0 = int(round((max(0.55, cy - fh * 1.6) if is_bottom else 0.0) * h))
+        vy1 = int(round((1.0 if is_bottom else min(0.45, cy + fh * 1.6)) * h))
+        if vx1 > vx0 + 2 and vy1 > vy0 + 8:
+            band = gray[vy0:vy1, vx0 - 1 : vx1 + 1]
+            diffs = np.abs(np.diff(band, axis=1))
+            col_means = diffs.mean(axis=0)
+            best_j = int(np.argmax(col_means))
+            peak = float(col_means[best_j])
+            med = float(np.median(col_means))
+            coverage = float(np.mean(diffs[:, best_j] >= 10.0))
+            if peak >= 12.0 and peak >= 3.0 * (med + 0.5) and coverage >= 0.55:
+                x_edges.append((vx0 + best_j) / w)
+                found_edge = True
+
+        if found_edge:
+            confirmed += 1
+
+    is_pip = confirmed >= max(2, int(np.ceil(len(valid_frames) * 0.45)))
+    if not is_pip:
+        return {"is_pip": False, "pip_rect": None, "screen_mode": "fill_center"}
+
+    px0 = float(np.median(x_edges)) if (is_right and x_edges) else (0.0 if not is_right else max(0.55, cx - fw * 1.65))
+    px1 = 1.0 if is_right else (float(np.median(x_edges)) if x_edges else min(0.45, cx + fw * 1.65))
+    py0 = 0.0 if not is_bottom else (float(np.median(y_edges)) if y_edges else max(0.55, cy - fh * 1.65))
+    py1 = float(np.median(y_edges)) if (not is_bottom and y_edges) else (1.0 if is_bottom else min(0.45, cy + fh * 1.65))
+    pip_rect = (round(px0, 4), round(py0, 4), round(px1, 4), round(py1, 4))
+
+    # Measure background screen motion outside the PiP rectangle
+    pair_medians: list[float] = []
+    pair_means: list[float] = []
+    prev_gray: np.ndarray | None = None
+    mask: np.ndarray | None = None
+    for frame in valid_frames:
+        gray = frame.mean(axis=2)
+        if prev_gray is not None and prev_gray.shape == gray.shape:
+            if mask is None:
+                mh, mw = gray.shape
+                mask = np.ones((mh, mw), dtype=bool)
+                mask[
+                    max(0, int(py0 * mh)) : min(mh, int(np.ceil(py1 * mh))),
+                    max(0, int(px0 * mw)) : min(mw, int(np.ceil(px1 * mw))),
+                ] = False
+            diff = np.abs(gray - prev_gray)[mask]
+            if diff.size:
+                pair_medians.append(float(np.median(diff)))
+                pair_means.append(float(np.mean(diff)))
+        prev_gray = gray
+
+    is_static_screen = (
+        bool(pair_medians)
+        and float(np.median(pair_medians)) <= 2.2
+        and float(np.mean(pair_means)) <= 9.0
+    )
+    return {
+        "is_pip": True,
+        "pip_rect": pip_rect,
+        "screen_mode": "fit_screen" if is_static_screen else "fill_center",
+    }
+
+
 class WidePortrait(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 

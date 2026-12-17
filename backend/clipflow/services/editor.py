@@ -48,6 +48,7 @@ from clipflow.core.podcast_canvas import (
 )
 from clipflow.core.portrait_reframe import (
     WidePortrait,
+    detect_corner_pip_and_screen_mode,
     detect_letterbox_bounds,
     resolve_active_vertical_bounds,
 )
@@ -981,23 +982,66 @@ def _compose_gaming_split_frame(
     gameplay_cx: float,
     target_w: int,
     target_h: int,
+    *,
+    pip_rect: tuple[float, float, float, float] | None = None,
+    screen_mode: str = "fill_center",
+    letterbox_bounds: tuple[float, float] | None = None,
 ) -> np.ndarray:
-    """Render 9:16 stacked streamer/gaming layout: corner facecam top (~34%), 16:9 gameplay bottom (~66%)."""
+    """Render 9:16 stacked PiP layout: corner facecam top, 16:9 screen/gameplay bottom."""
     src_h, src_w = frame.shape[:2]
     div_h = max(2, min(5, target_h // 400))
-    top_h = int(round((target_h - div_h) * 0.34))
+    top_frac = 0.315 if screen_mode == "fit_screen" else 0.34
+    top_h = int(round((target_h - div_h) * top_frac))
     bot_h = target_h - div_h - top_h
 
-    # Top pane: zoomed corner facecam (fallback top-left overlay region if corner box undetected)
+    # Top pane: zoomed corner facecam (stay inside detected PiP rectangle when available)
     fcx, fcy, fw_n, fh_n = facecam_box if facecam_box is not None else (0.14, 0.22, 0.22, 0.28)
     cam_aspect = target_w / max(1, top_h)
-    box_w_px = max(int(src_w * max(0.18, min(0.45, fw_n * 2.1))), int(src_h * 0.24 * cam_aspect))
-    box_w_px = min(src_w, max(64, (box_w_px // 2) * 2))
-    box_h_px = min(src_h, max(48, (int(round(box_w_px / cam_aspect)) // 2) * 2))
-    fx0 = max(0, min(src_w - box_w_px, int(round(fcx * src_w)) - box_w_px // 2))
-    fy0 = max(0, min(src_h - box_h_px, int(round(fcy * src_h)) - box_h_px // 2))
+    if pip_rect is not None:
+        px0, py0, px1, py1 = pip_rect
+        rx0 = max(0, min(src_w - 4, int(round(px0 * src_w))))
+        ry0 = max(0, min(src_h - 4, int(round(py0 * src_h))))
+        rx1 = max(rx0 + 4, min(src_w, int(round(px1 * src_w))))
+        ry1 = max(ry0 + 4, min(src_h, int(round(py1 * src_h))))
+        rw = rx1 - rx0
+        rh = ry1 - ry0
+        if rw / max(1, rh) >= cam_aspect:
+            box_h_px = max(24, rh)
+            box_w_px = min(rw, max(32, int(round(box_h_px * cam_aspect))))
+        else:
+            box_w_px = max(32, rw)
+            box_h_px = min(rh, max(24, int(round(box_w_px / cam_aspect))))
+        fx0 = max(rx0, min(rx1 - box_w_px, int(round(fcx * src_w)) - box_w_px // 2))
+        fy0 = max(ry0, min(ry1 - box_h_px, int(round(fcy * src_h)) - box_h_px // 2))
+    else:
+        box_w_px = max(int(src_w * max(0.18, min(0.45, fw_n * 2.1))), int(src_h * 0.24 * cam_aspect))
+        box_w_px = min(src_w, max(64, (box_w_px // 2) * 2))
+        box_h_px = min(src_h, max(48, (int(round(box_w_px / cam_aspect)) // 2) * 2))
+        fx0 = max(0, min(src_w - box_w_px, int(round(fcx * src_w)) - box_w_px // 2))
+        fy0 = max(0, min(src_h - box_h_px, int(round(fcy * src_h)) - box_h_px // 2))
     top_crop = frame[fy0 : fy0 + box_h_px, fx0 : fx0 + box_w_px]
     top_pane = cv2.resize(top_crop, (target_w, top_h), interpolation=cv2.INTER_LINEAR)
+
+    canvas = np.zeros((target_h, target_w, 3), dtype=np.uint8)
+    canvas[:top_h] = top_pane
+    canvas[top_h : top_h + div_h] = (34, 36, 42)
+
+    if screen_mode == "fit_screen":
+        # Preserve 100% of screen/slide width in a clean dark editorial matte with hook & caption margins
+        y_top, y_bot = resolve_active_vertical_bounds(frame, letterbox_bounds)
+        clean_frame = frame[y_top:y_bot, :]
+        clean_h, clean_w = clean_frame.shape[:2]
+        bot_pane = np.full((bot_h, target_w, 3), (14, 15, 19), dtype=np.uint8)
+        slide_h = min(bot_h, max(2, int(round(target_w * clean_h / max(1, clean_w)))))
+        slide = cv2.resize(clean_frame, (target_w, slide_h), interpolation=cv2.INTER_AREA)
+        # Position slide at ~39.0% of total height (leaving ~7.2% header gap for opening hook & >7% bottom matte for captions)
+        desired_y = int(round(target_h * 0.390)) - (top_h + div_h)
+        py = max(0, min(max(0, bot_h - slide_h), desired_y))
+        bot_pane[py : py + slide_h, :target_w] = slide
+        cv2.line(bot_pane, (0, py), (target_w, py), (44, 48, 58), 1)
+        cv2.line(bot_pane, (0, min(bot_h - 1, py + slide_h)), (target_w, min(bot_h - 1, py + slide_h)), (44, 48, 58), 1)
+        canvas[top_h + div_h :] = bot_pane
+        return canvas
 
     # Bottom pane: preserve central/active gameplay field cleanly without extreme cropping
     g_aspect = target_w / max(1, bot_h)
@@ -1007,10 +1051,6 @@ def _compose_gaming_split_frame(
     gy0 = max(0, min(src_h - gh, (src_h - gh) // 2))
     bot_crop = frame[gy0 : gy0 + gh, gx0 : gx0 + gw]
     bot_pane = cv2.resize(bot_crop, (target_w, bot_h), interpolation=cv2.INTER_LINEAR)
-
-    canvas = np.zeros((target_h, target_w, 3), dtype=np.uint8)
-    canvas[:top_h] = top_pane
-    canvas[top_h : top_h + div_h] = (24, 24, 28)
     canvas[top_h + div_h :] = bot_pane
     return canvas
 
@@ -1470,6 +1510,11 @@ def analyze_framing_timeline(
             float(np.median([b[2] for b in corner_face_boxes])),
             float(np.median([b[3] for b in corner_face_boxes])),
         )
+    pip_info = (
+        detect_corner_pip_and_screen_mode(lb_frames, corner_face_boxes)
+        if facecam_box is not None
+        else {"is_pip": False, "pip_rect": None, "screen_mode": "fill_center"}
+    )
 
     return {
         "speaker_samples": speaker_samples,
@@ -1478,6 +1523,9 @@ def analyze_framing_timeline(
         "right_samples": right_samples,
         "dual_speaker_ratio": round(dual_frames / max(1, len(raw_targets)), 3),
         "facecam_box": facecam_box,
+        "pip_confirmed": bool(pip_info["is_pip"]),
+        "pip_rect": pip_info["pip_rect"],
+        "pip_screen_mode": str(pip_info["screen_mode"]),
         "letterbox_bounds": detect_letterbox_bounds(lb_frames),
         "dt": dt,
     }
@@ -2728,7 +2776,14 @@ class EditorService:
         use_gaming_split = (
             crop_mode == "gaming_facecam_top"
             or (crop_mode == "auto_layout" and framing.get("facecam_box") is not None and dec_w > dec_h)
+            or (
+                crop_mode in {"auto_active_speaker", "single_speaker"}
+                and bool(framing.get("pip_confirmed"))
+                and dec_w > dec_h
+            )
         )
+        pip_rect = framing.get("pip_rect")
+        pip_screen_mode = str(framing.get("pip_screen_mode") or "fill_center")
         use_split_screen = (not use_gaming_split) and (crop_mode == "split_screen")
         podcast_plan: dict[str, Any] | None = None
         podcast_shots: list[PodcastShot] = []
@@ -2816,8 +2871,11 @@ class EditorService:
         min_sub_top = scaled_sz.top_px + int(round(120 * scale_factor))
         max_safe_sub_y0 = max(min_sub_top, target_h - scaled_sz.bottom_px - sub_strip_h)
         if use_gaming_split:
-            # Keep captions clean over the gameplay lower split or near split seam without colliding HUD
-            sub_y0 = max(min_sub_top, min(max_safe_sub_y0, int(target_h * max(sub_y_pct, 0.72)) - sub_strip_h // 2))
+            if pip_screen_mode == "fit_screen":
+                sub_y0 = max(min_sub_top, min(max_safe_sub_y0, int(target_h * 0.745) - sub_strip_h // 2))
+            else:
+                # Keep captions clean over the gameplay lower split or near split seam without colliding HUD
+                sub_y0 = max(min_sub_top, min(max_safe_sub_y0, int(target_h * max(sub_y_pct, 0.72)) - sub_strip_h // 2))
         else:
             eff_sub_y_pct = sub_y_pct
             if not use_split_screen and not vis.get("has_explicit_sub_y") and sub_enabled and video_path.exists():
@@ -3130,6 +3188,12 @@ class EditorService:
         caption_cursor = 0
         last_bg_luma = 60.0
 
+        hook_y_pct = (
+            (0.328 if pip_screen_mode == "fit_screen" else 0.355)
+            if use_gaming_split
+            else (0.48 if (podcast_shots and vis["wide_framing_mode"] in {"auto", "dual_stack"}) else 0.125)
+        )
+
         def _get_hook_overlay(t_out: float) -> Overlay | None:
             if not hook_text or hook_style == "none" or hook_duration_sec <= 0.1 or t_out > hook_duration_sec:
                 return None
@@ -3158,7 +3222,7 @@ class EditorService:
                     secondary_font_family=vis["secondary_font_family"],
                     primary_color=sub_primary,
                     accent_color=sub_highlight,
-                    y_anchor_pct=0.35 if use_gaming_split else None,
+                    y_anchor_pct=hook_y_pct if hook_y_pct > 0.15 else None,
                 )
                 hook_cache[step_key] = _prepare_cached_overlay(rgba) if rgba is not None else None
             return hook_cache[step_key]
@@ -3257,7 +3321,7 @@ class EditorService:
                 timeline = GraphicsTimeline(
                     **self._graphics_type(vis),
                     captions_override=[], hook_text=hook_text if hook_style != "none" and sub_style != "studio_podcast" else "",
-                    hook_duration_sec=hook_duration_sec, subtitle_position_y_pct=(sub_y0+sub_strip_h/2)/target_h,
+                    hook_duration_sec=hook_duration_sec, hook_position_y_pct=hook_y_pct, subtitle_position_y_pct=(sub_y0+sub_strip_h/2)/target_h,
                 )
                 alpha_movie(layer, ffmpeg, timeline, chunks, target_w, target_h, out_fps, total_expected_out_frames)
                 browser_layer = layer
@@ -3374,7 +3438,16 @@ class EditorService:
                     canvas = manual_pair.compose(frame,target_w,target_h)
                 elif use_gaming_split:
                     gx = interpolate_crop_center(cx_samples, cx_dt, t_out, cut_out_times)
-                    canvas = _compose_gaming_split_frame(frame, gaming_facecam_box, gx, target_w, target_h)
+                    canvas = _compose_gaming_split_frame(
+                        frame,
+                        gaming_facecam_box,
+                        gx,
+                        target_w,
+                        target_h,
+                        pip_rect=pip_rect,
+                        screen_mode=pip_screen_mode,
+                        letterbox_bounds=letterbox_bounds,
+                    )
                 elif use_split_screen:
                     lx = interpolate_crop_center(left_samples, cx_dt, t_out, cut_out_times)
                     rx = interpolate_crop_center(right_samples, cx_dt, t_out, cut_out_times)
@@ -3897,12 +3970,57 @@ class EditorService:
         )
         preview_podcast_plan = None
         preview_shot = None
+        preview_pip_info: dict[str, Any] = {"is_pip": False, "pip_rect": None, "screen_mode": "fill_center"}
+        preview_facecam_box: tuple[float, float, float, float] | None = None
+        if dec_w > dec_h and crop_mode in {"gaming_facecam_top", "auto_layout", "auto_active_speaker", "single_speaker"}:
+            haar_xml_p = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+            haar_p = cv2.CascadeClassifier(str(haar_xml_p)) if haar_xml_p.exists() else None
+            if haar_p is not None and not haar_p.empty():
+                gray_p = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                p_boxes = haar_p.detectMultiScale(gray_p, 1.1, 4, minSize=(max(20, dec_w // 28), max(20, dec_w // 28)))
+                p_corners: list[tuple[float, float, float, float]] = []
+                for bx, by, bw, bh in p_boxes:
+                    fcx = (bx + bw * 0.5) / max(1, dec_w)
+                    fcy = (by + bh * 0.5) / max(1, dec_h)
+                    fw_n = bw / max(1, dec_w)
+                    fh_n = bh / max(1, dec_h)
+                    if (fw_n * fh_n) <= 0.09 and (fcx < 0.34 or fcx > 0.66) and (fcy < 0.38 or fcy > 0.62):
+                        p_corners.append((float(fcx), float(fcy), float(fw_n), float(fh_n)))
+                if p_corners:
+                    preview_facecam_box = p_corners[0]
+                    cap2 = cv2.VideoCapture(str(video_path))
+                    try:
+                        cap2.set(cv2.CAP_PROP_POS_MSEC, min(float(trim_end), source_time + 0.5) * 1000.0)
+                        ok2, frame2 = cap2.read()
+                    finally:
+                        cap2.release()
+                    frames_pip = [frame, frame2] if (ok2 and frame2 is not None) else [frame, frame]
+                    preview_pip_info = detect_corner_pip_and_screen_mode(frames_pip, p_corners)
+        preview_is_pip_split = (
+            crop_mode == "gaming_facecam_top"
+            or (crop_mode == "auto_layout" and preview_facecam_box is not None and dec_w > dec_h)
+            or (
+                crop_mode in {"auto_active_speaker", "single_speaker"}
+                and bool(preview_pip_info["is_pip"])
+                and dec_w > dec_h
+            )
+        )
+        preview_pip_mode = str(preview_pip_info["screen_mode"])
         manual_pair = vis["wide_portrait"]
         pair_active = manual_pair is not None and manual_pair.includes(source_time)
         if pair_active:
             canvas = manual_pair.compose(frame,target_w,target_h)
-        elif crop_mode == "gaming_facecam_top":
-            canvas = _compose_gaming_split_frame(frame, None, 0.5 + crop_x_bias * 0.25, target_w, target_h)
+        elif preview_is_pip_split:
+            canvas = _compose_gaming_split_frame(
+                frame,
+                preview_facecam_box,
+                0.5 + crop_x_bias * 0.25,
+                target_w,
+                target_h,
+                pip_rect=preview_pip_info.get("pip_rect"),
+                screen_mode=preview_pip_mode,
+                letterbox_bounds=preview_lb_bounds,
+            )
         elif crop_mode == "split_screen":
             canvas = _compose_dual_split_frame(
                 frame,
@@ -4023,6 +4141,11 @@ class EditorService:
             else max(110, int(round(320 * scale_factor)))
         )
 
+        preview_hook_y_pct = (
+            (0.328 if preview_pip_mode == "fit_screen" else 0.355)
+            if preview_is_pip_split
+            else (0.48 if (preview_podcast_plan is not None and vis["wide_framing_mode"] in {"auto", "dual_stack"}) else 0.125)
+        )
         browser_preview = False
         if not offer and vis["graphics_renderer"] == "browser":
             words = captions_override if captions_override is not None else remapped
@@ -4033,12 +4156,13 @@ class EditorService:
             min_y = scaled_sz.top_px + round(120*scale_factor)
             max_y = max(min_y, target_h-scaled_sz.bottom_px-sub_strip_h)
             y = vis["subtitle_position_y_pct"]
-            if crop_mode == "gaming_facecam_top":
-                y = max(y, .72)
+            if preview_is_pip_split:
+                y = max(y, 0.745 if preview_pip_mode == "fit_screen" else 0.72)
             y = (max(min_y, min(max_y, int(target_h*y)-sub_strip_h//2))+sub_strip_h/2)/target_h
             fps = preview_fps
             spec = dict(**self._graphics_type(vis), width=target_w, height=target_h, fps=fps, frames=[int(t_off*fps)],
                         hook_text=eff_hook_text if eff_hook_style != "none" and vis["subtitle_style"] != "studio_podcast" else "", hook_duration_sec=eff_hook_dur,
+                        hook_position_y_pct=preview_hook_y_pct,
                         subtitle_position_y_pct=y, groups=groups if not tpl or tpl.subtitle_enabled else [])
             try:
                 with TemporaryDirectory(prefix="clipflow-preview-") as scratch, TemporaryFile() as png:
@@ -4071,7 +4195,7 @@ class EditorService:
                 secondary_font_family=vis["secondary_font_family"],
                 primary_color=vis["subtitle_primary_color"],
                 accent_color=vis["subtitle_highlight_color"],
-                y_anchor_pct=0.35 if crop_mode == "gaming_facecam_top" else None,
+                y_anchor_pct=preview_hook_y_pct if preview_is_pip_split else None,
             )
             if rgba_hook is not None:
                 _blend(canvas, _prepare_cached_overlay(rgba_hook), 0)

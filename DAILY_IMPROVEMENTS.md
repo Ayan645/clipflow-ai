@@ -41,3 +41,30 @@ Tracks daily non-Ronaldo verification cycles across diverse podcasts, interviews
   - `cd frontend && npm run build`: **Passed** (`1.28s`, `296.72 kB` JS bundle); `node --check graphics/frames.cjs` **Passed**.
 - **Next Suggested Targets (Avoid Repeating):**
   - Test Hinglish/Hindi educational speech (`~/Downloads/m3/Content store (5).mp4`) and Hindi cinema trailer (`~/Downloads/amitabh/Final Trailer – Chapter Three – The Revenge Laal Kaptaan ...mp4`) to audit Devanagari/Hinglish Whisper transcription & PiP screen-recording framing.
+
+---
+
+## Day 3 — Hinglish Educational Lecture & PiP Screen-Recording Verification (`Content store (5).mp4`)
+
+- **Branch / Workflow:** `antigravity/human-editor-overhaul` (draft PR #2 updated)
+- **Non-Ronaldo Source Tested:** `Content store (5).mp4` (`1075.32s`, `1280×720` @ `20fps`, Hinglish/Hindi probability lecture with top-right webcam PiP inset over a dark chalkboard/slide presentation)
+- **Pipeline Checks Observed (before -> after on `clip_1_draft.mp4` / `clip_3_draft.mp4` & `block0_test.wav`):**
+  - `TranscriptionService` (`mlx-community/whisper-small-mlx`, detected `hi`) & `MomentDetectionService` (`local_heuristic`, `3` scene cuts) + `EditingDirector` (`modern_podcast`, `single_word`) + `EditorService` + `ClipsQCService` + `ffprobe` + `ffmpeg ebur128` + contact-sheet inspection.
+  - **Before:**
+    - `TranscriptionService._run_mlx_whisper` ran with default `condition_on_previous_text=True`, `hallucination_silence_threshold=None`, and 6 temperature fallbacks, stalling **`31m 34s` (`1894s`)** on block 0 (`116s`) and emitting repetition hallucinations (`"लिए लिए लिए..."`, `"आब आब आब..."`, `"यह गँँँँँ..."`) that poisoned 3 of 4 `MomentDetectionService` candidates (`M2`–`M4`).
+    - `EditorService` fell into `single_speaker` vertical crop at `cx=0.83` (the top-right webcam corner), slicing off ~68% of the chalkboard/slides (`"together"` clipped to `"her"`, `"20C1 / 30C1"` clipped in half), clipping the speaker's name tag, and rendering the opening hook at `top: 12.5%` directly across the speaker's eyes (`min_caption_region_contrast=3.34x`).
+  - **After (`clip_3_draft.mp4` / `clip_3_after_sheet.jpg`):**
+    - `block0_test.wav` (`116s`) ran in **`216.47s` (~8.8× faster)** and `_normalize_segments` excised repetition-loop hallucinations (`7` raw -> `3` clean Devanagari speech segments on `block0_fixed.json`).
+    - `540×960` @ `20fps`, `bt709`, `duration_sec=33.03s`, `layout_used="gaming_facecam_split"` (`pip_screen_mode="fit_screen"`), `av_endpoint_skew_sec=0.03`, `audio_rms=0.0711`, `audio_peak=0.5078`, `zero_duration_word_count=0`, `min_caption_region_contrast=20.7x`, `mean_frame_motion=10.01`, `ebur128 I=-20.0 LUFS` (`LRA=5.4 LU`, `Peak=-5.6 dBFS`), `ClipQCService status="pass"` (`0` errors, `0` warnings).
+    - Visual inspection of `clip_3_after_sheet.jpg`, `clip_3_f01.jpg`, and `clip_3_f12.jpg` confirmed the top `31.5%` webcam pane stays strictly inside the PiP boundary (unclipped name badge), the opening hook sits in the clean `31.8%–39.0%` gap above the slide, the full `16:9` chalkboard/Venn diagram/equations render edge-to-edge (`100%` width), and Devanagari single-word captions sit in the bottom dark matte (`74.5%`) clearing both slide and safe zone.
+  - **Root Causes Diagnosed & Fixed:**
+    1. **`backend/clipflow/services/transcription.py` (`_strip_repetition_hallucinations`, `_normalize_segments`, `_run_mlx_whisper`, `_run_faster_whisper`, `_transcribe_source`):** Passed `condition_on_previous_text=False`, `hallucination_silence_threshold=1.5`, and bounded `temperature=(0.0, 0.2, 0.4)` (signature-checked), bumped transcript cache key to `_v4_`, and added `_strip_repetition_hallucinations` to truncate/excise consecutive repeated-word loops (`>=4`), repeated character/syllable runs (`>=6`), and severe compression-ratio collapses while preserving valid speech prefixes.
+    2. **`backend/clipflow/core/portrait_reframe.py` (`detect_corner_pip_and_screen_mode`) & `backend/clipflow/services/editor.py` (`analyze_framing_timeline`, `_compose_gaming_split_frame`, `_render`, `render_preview_frame`):** Confirmed corner webcam PiP boundaries via straight axis-aligned edge detection (avoiding false positives on studio wide shots), classified static/low-motion screens as `fit_screen` to preserve 100% slide/whiteboard width inside a dark matte, and constrained the top webcam crop strictly inside the detected `pip_rect`.
+    3. **`backend/clipflow/core/graphics_timeline.py` (`GraphicsTimeline.hook_position_y_pct`), `graphics/frames.cjs`, & `backend/clipflow/services/editor.py`:** Added configurable `hook_position_y_pct` across both editorial and browser render paths so opening hooks in PiP-split (`0.328` / `0.355`) and dual-stack (`0.48`) layouts sit cleanly between panes rather than over speakers' eyes.
+- **Verification Added & Suite Results:**
+  - Added `test_transcription_strips_repetition_hallucinations_and_sets_anti_loop_options`, `test_detect_corner_pip_and_screen_mode_classifies_slide_vs_studio`, `test_compose_gaming_split_fit_screen_preserves_full_width_and_pip_bounds`, and `test_graphics_timeline_hook_position_y_pct_and_pip_render_hook_placement` in `backend/tests/test_overhaul_generalization.py`.
+  - `./.venv/bin/pytest backend/tests -q`: **`125 passed in 245.09s`** (`0` failed, `0` skipped).
+  - `cd frontend && npm run build`: **Passed** (`2.67s`, `296.72 kB` JS bundle); `node --check graphics/frames.cjs` **Passed**.
+- **Next Suggested Targets (Avoid Repeating):**
+  - Test Hindi cinema trailer (`~/Downloads/amitabh/Final Trailer – Chapter Three – The Revenge Laal Kaptaan  Saif Ali Khan  Manav Vij  Aanand L Rai - Eros Universe (1080p, h264, youtube).mp4`) or solo 60fps video essay (`~/Downloads/NeoDLP/The_CLINICAL_Cinematography_of_AMERICAN_PSYCHO_in_4K._1920x1080[01M1RJ9SW02A5EQT1BK1P5S31H].mp4`).
+  - Run a human audio-listening pass on `clip_3_draft.mp4` and audit mixed-script/Latin-transliterated Hinglish subtitles vs Devanagari output.

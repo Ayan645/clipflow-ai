@@ -115,6 +115,7 @@ class GraphicsTimeline(BaseModel):
     subtitle_highlight_color: str = Field(default="#ffe99c", pattern=r"^#[0-9a-fA-F]{6}$")
     hook_text: str = Field(default="", max_length=120)
     hook_duration_sec: float = Field(default=1.2, ge=0, le=8)
+    hook_position_y_pct: float = Field(default=0.125, ge=0.05, le=0.85)
     subtitle_position_y_pct: float = Field(default=0.70, ge=.2, le=.9)
     wide_framing_mode: Literal["auto", "dual_stack", "editorial_stage", "kinetic_rack"] = "auto"
     transition_style: Literal["cut", "mask_wipe"] = "cut"

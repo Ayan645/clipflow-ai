@@ -859,3 +859,190 @@ def test_probe_media_skips_attached_pic_cover_art(tmp_path):
     assert info.height == 360
     assert info.video_codec == "h264"
 
+
+def test_transcription_strips_repetition_hallucinations_and_sets_anti_loop_options(container, tmp_path, monkeypatch):
+    import sys
+    import types
+    import wave
+    from clipflow.services.transcription import _normalize_segments
+
+    raw = {
+        "segments": [
+            {
+                "start": 1.0,
+                "end": 12.0,
+                "text": "सेट करके अपको लिए लिए लिए लिए लिए लिए",
+                "compression_ratio": 2.9,
+                "words": [
+                    {"word": "सेट", "start": 1.0, "end": 1.5, "probability": 0.9},
+                    {"word": "करके", "start": 1.5, "end": 2.0, "probability": 0.9},
+                    {"word": "अपको", "start": 2.0, "end": 2.5, "probability": 0.9},
+                    {"word": "लिए", "start": 2.5, "end": 3.0, "probability": 0.8},
+                    {"word": "लिए", "start": 3.0, "end": 4.0, "probability": 0.5},
+                    {"word": "लिए", "start": 4.0, "end": 5.0, "probability": 0.5},
+                    {"word": "लिए", "start": 5.0, "end": 6.0, "probability": 0.5},
+                    {"word": "लिए", "start": 6.0, "end": 7.0, "probability": 0.5},
+                ],
+            },
+            {
+                "start": 13.0,
+                "end": 20.0,
+                "text": "यह गँँँँँँँँँँँँ",
+                "words": [
+                    {"word": "यह", "start": 13.0, "end": 13.5, "probability": 0.6},
+                    {"word": "गँँँँँँँँँँँँ", "start": 13.5, "end": 20.0, "probability": 0.2},
+                ],
+            },
+            {
+                "start": 21.0,
+                "end": 35.0,
+                "text": "यी ये बाब या बाब बाब बाब बाब बाब बाब",
+                "compression_ratio": 10.9,
+                "words": [
+                    {"word": w, "start": 21.0 + i, "end": 22.0 + i, "probability": 0.4}
+                    for i, w in enumerate(["यी", "ये", "बाब", "या", "बाब", "बाब", "बाब", "बाब", "बाब", "बाब"])
+                ],
+            },
+            {
+                "start": 40.0,
+                "end": 43.0,
+                "text": "Probability of event A",
+                "words": [
+                    {"word": "Probability", "start": 40.0, "end": 40.8, "probability": 0.95},
+                    {"word": "of", "start": 40.8, "end": 41.2, "probability": 0.95},
+                    {"word": "event", "start": 41.2, "end": 42.0, "probability": 0.95},
+                    {"word": "A", "start": 42.0, "end": 43.0, "probability": 0.95},
+                ],
+            },
+        ]
+    }
+    cleaned = _normalize_segments(raw)
+    assert len(cleaned) == 2
+    assert cleaned[0]["text"] == "सेट करके अपको लिए"
+    assert cleaned[0]["end_sec"] == pytest.approx(3.0, abs=0.01)
+    assert cleaned[1]["text"] == "Probability of event A"
+    assert [s["segment_index"] for s in cleaned] == [0, 1]
+
+    captured: dict[str, object] = {}
+
+    def fake_transcribe(
+        audio,
+        *,
+        path_or_hf_repo="",
+        word_timestamps=False,
+        verbose=None,
+        condition_on_previous_text=True,
+        hallucination_silence_threshold=None,
+        temperature=(0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
+        language=None,
+        initial_prompt=None,
+    ):
+        captured.update(
+            condition_on_previous_text=condition_on_previous_text,
+            hallucination_silence_threshold=hallucination_silence_threshold,
+            temperature=temperature,
+        )
+        return {"language": "hi", "segments": []}
+
+    fake_mod = types.ModuleType("mlx_whisper")
+    fake_mod.transcribe = fake_transcribe
+    monkeypatch.setitem(sys.modules, "mlx_whisper", fake_mod)
+
+    wav = tmp_path / "dummy.wav"
+    with wave.open(str(wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * 1600)
+    container.transcription._run_mlx_whisper(wav, "mlx-community/whisper-small-mlx")
+    assert captured["condition_on_previous_text"] is False
+    assert captured["hallucination_silence_threshold"] == 1.5
+    assert captured["temperature"] == (0.0, 0.2, 0.4)
+
+
+def test_detect_corner_pip_and_screen_mode_classifies_slide_vs_studio():
+    from clipflow.core.portrait_reframe import detect_corner_pip_and_screen_mode
+
+    # Static dark chalkboard slide with bright top-right webcam PiP rectangle (x>=0.667, y<=0.333)
+    pip_frames = []
+    for _ in range(4):
+        fr = np.full((180, 320, 3), 12, dtype=np.uint8)
+        fr[20:40, 20:140] = (40, 200, 230)  # slide title on left
+        fr[:60, 214:] = (225, 225, 225)     # bright webcam corner PiP
+        fr[15:45, 250:285] = (60, 90, 140)  # speaker face patch
+        pip_frames.append(fr)
+
+    pip_res = detect_corner_pip_and_screen_mode(pip_frames, [(0.83, 0.17, 0.10, 0.17)] * 4)
+    assert pip_res["is_pip"] is True
+    assert pip_res["screen_mode"] == "fit_screen"
+    px0, py0, px1, py1 = pip_res["pip_rect"]
+    assert 0.63 <= px0 <= 0.70 and px1 == 1.0
+    assert py0 == 0.0 and 0.30 <= py1 <= 0.37
+
+    # Smooth wide studio background without axis-aligned PiP border must NOT trigger PiP
+    studio_frames = [np.full((180, 320, 3), 75, dtype=np.uint8) for _ in range(4)]
+    studio_res = detect_corner_pip_and_screen_mode(studio_frames, [(0.25, 0.30, 0.10, 0.17)] * 4)
+    assert studio_res["is_pip"] is False
+
+
+def test_compose_gaming_split_fit_screen_preserves_full_width_and_pip_bounds():
+    from clipflow.services.editor import _compose_gaming_split_frame
+
+    frame = np.full((360, 640, 3), 10, dtype=np.uint8)
+    # Left slide marker (blue) and far-right slide marker below PiP (green)
+    frame[140:260, 10:70] = (230, 80, 20)
+    frame[140:260, 570:630] = (20, 220, 60)
+    # Top-right webcam PiP rectangle [0.667..1.0, 0.0..0.333]
+    frame[:120, 427:] = (180, 190, 200)
+
+    canvas = _compose_gaming_split_frame(
+        frame,
+        (0.83, 0.17, 0.10, 0.17),
+        0.5,
+        540,
+        960,
+        pip_rect=(427 / 640, 0.0, 1.0, 120 / 360),
+        screen_mode="fit_screen",
+    )
+    assert canvas.shape == (960, 540, 3)
+    # Top pane stays strictly inside the webcam PiP (no dark chalkboard pixels from left of PiP)
+    assert float(canvas[:290].mean()) > 150.0
+    # Full-width 16:9 slide preserves both far-left blue and far-right green markers
+    slide_band = canvas[374:678]
+    assert float(slide_band[120:215, 10:45, 0].mean()) > 180.0
+    assert float(slide_band[120:215, -45:-10, 1].mean()) > 180.0
+    # Bottom caption matte below slide is clean dark charcoal
+    assert float(canvas[710:820].max()) < 30.0
+
+
+def test_graphics_timeline_hook_position_y_pct_and_pip_render_hook_placement():
+    from clipflow.core.typography import render_hook_overlay
+
+    tl = GraphicsTimeline(
+        source_ranges=[(0.0, 4.0)],
+        plate_duration_sec=4.0,
+        captions_override=[{"word": "Hello", "start": 0.2, "end": 0.8}],
+        hook_text="Full Screen Slide Context",
+        hook_position_y_pct=0.328,
+    )
+    assert tl.hook_position_y_pct == pytest.approx(0.328)
+    with pytest.raises(ValidationError):
+        GraphicsTimeline(captions_override=[], hook_position_y_pct=0.95)
+
+    hook_rgba = render_hook_overlay(
+        540,
+        960,
+        "Full Screen Slide Context",
+        "animated_headline",
+        t_out=0.6,
+        hook_duration_sec=2.5,
+        scale_factor=0.5,
+        y_anchor_pct=0.328,
+    )
+    assert hook_rgba is not None
+    alpha = np.array(hook_rgba)[:, :, 3]
+    # Top webcam pane (y < 300) must remain completely clear of hook pixels
+    assert int(alpha[:300].max()) == 0
+    assert int(alpha[305:400].max()) > 120
+
+

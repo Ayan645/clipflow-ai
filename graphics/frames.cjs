@@ -243,6 +243,7 @@ async function main() {
         captions.style.lineHeight = String(s.line_spacing || 1.2);
         const hookEl = document.querySelector('#hook');
         hookEl.className = s.hook_style === 'title_card' ? 'hook-title_card' : '';
+        hookEl.style.top = ((s.hook_position_y_pct ?? 0.125) * 100) + '%';
         hookEl.style.fontFamily =
           s.subtitle_style === 'cinematic_editorial' || s.subtitle_style === 'luxury_editorial'
             ? 'ClipFont1, Georgia, serif'
@@ -254,6 +255,7 @@ async function main() {
         subtitle_style: subtitleStyle,
         caption_mode: String(spec.caption_mode || 'auto'),
         hook_style: hookStyle,
+        hook_position_y_pct: spec.hook_position_y_pct ?? 0.125,
         font_weight: spec.font_weight,
         subtitle_font_size: spec.subtitle_font_size,
         subtitle_primary_color: spec.subtitle_primary_color,

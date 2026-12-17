@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 from typing import Any, Callable
 import wave
+import zlib
 
 import numpy as np
 from sqlalchemy import delete
@@ -81,9 +82,79 @@ def quiet_cut(samples: np.ndarray, rate: int) -> int:
     return len(samples) - count * block + int(start + end) * block // 2
 
 
+_CHAR_RUN_RE = re.compile(r"(.)\1{5,}")
+_SYLLABLE_RUN_RE = re.compile(r"(.{2,4})\1{4,}")
+_TOKEN_PUNCT_RE = re.compile(r"[\s.,!?;:\"'।\-]+")
+
+
+def _strip_repetition_hallucinations(
+    text: str,
+    words: list[dict[str, Any]],
+    *,
+    compression_ratio: float | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Excise Whisper autoregressive repetition loops while keeping valid speech prefixes."""
+    clean_words = list(words)
+    if clean_words:
+        # 1. Stop before any single token collapsing into repeated characters/syllables (e.g. 'गँँँँँ...')
+        for idx, w in enumerate(clean_words):
+            tok = str(w.get("word", ""))
+            if _CHAR_RUN_RE.search(tok) or _SYLLABLE_RUN_RE.search(tok):
+                clean_words = clean_words[:idx]
+                break
+
+        # 2. Stop before >=4 consecutive identical normalized tokens (e.g. 'लिए लिए लिए लिए...')
+        run_norm = ""
+        run_start = 0
+        run_len = 0
+        for idx, w in enumerate(clean_words):
+            norm = _TOKEN_PUNCT_RE.sub("", str(w.get("word", ""))).lower()
+            if norm and norm == run_norm:
+                run_len += 1
+                if run_len >= 4:
+                    clean_words = clean_words[: (0 if run_start == 0 else run_start + 1)]
+                    break
+            else:
+                run_norm = norm
+                run_start = idx
+                run_len = 1 if norm else 0
+
+    joined = " ".join(str(w.get("word", "")).strip() for w in clean_words if str(w.get("word", "")).strip())
+    if not words:
+        joined = text.strip()
+    elif len(clean_words) < len(words) and (
+        len(clean_words) <= 2
+        or (
+            compression_ratio is not None
+            and float(compression_ratio) > 3.2
+            and len(clean_words) <= max(5, int(len(words) * 0.4))
+        )
+    ):
+        # Short lead-in before a repetition/char-run collapse is part of the hallucination.
+        return "", []
+
+    if not joined or _CHAR_RUN_RE.search(joined) or _SYLLABLE_RUN_RE.search(joined):
+        return "", []
+
+    norm_tokens = [_TOKEN_PUNCT_RE.sub("", w).lower() for w in joined.split()]
+    norm_tokens = [t for t in norm_tokens if t]
+    if len(norm_tokens) >= 8 and (len(set(norm_tokens)) / len(norm_tokens)) < 0.25:
+        return "", []
+
+    utf8 = joined.encode("utf-8")
+    if len(utf8) >= 24:
+        zlib_cr = len(utf8) / max(1, len(zlib.compress(utf8)))
+        if (compression_ratio is not None and float(compression_ratio) > 2.8 and zlib_cr > 2.6) or (
+            len(utf8) >= 32 and zlib_cr > 2.9
+        ):
+            return "", []
+
+    return joined, clean_words
+
+
 def _normalize_segments(raw_result: dict[str, Any]) -> list[dict[str, Any]]:
     normalized: list[dict[str, Any]] = []
-    for idx, seg in enumerate(raw_result.get("segments") or []):
+    for seg in raw_result.get("segments") or []:
         start = float(seg.get("start", 0.0))
         end = float(seg.get("end", start))
         text = str(seg.get("text", "")).strip()
@@ -116,13 +187,22 @@ def _normalize_segments(raw_result: dict[str, Any]) -> list[dict[str, Any]]:
                         "timing_source": "interpolated",
                     }
                 )
+        clean_text, clean_words = _strip_repetition_hallucinations(
+            text,
+            words,
+            compression_ratio=seg.get("compression_ratio"),
+        )
+        if not clean_text:
+            continue
+        if clean_words:
+            end = max(start, min(end, float(clean_words[-1]["end"])))
         normalized.append(
             {
-                "segment_index": idx,
+                "segment_index": len(normalized),
                 "start_sec": round(start, 3),
                 "end_sec": round(end, 3),
-                "text": text,
-                "words": words,
+                "text": clean_text,
+                "words": clean_words,
             }
         )
     return normalized
@@ -151,6 +231,16 @@ class TranscriptionService:
             "word_timestamps": True,
             "verbose": False,
         }
+        try:
+            sig_params = inspect.signature(mlx_whisper.transcribe).parameters
+        except (TypeError, ValueError):
+            sig_params = {}
+        if "condition_on_previous_text" in sig_params:
+            kwargs["condition_on_previous_text"] = False
+        if "hallucination_silence_threshold" in sig_params:
+            kwargs["hallucination_silence_threshold"] = 1.5
+        if "temperature" in sig_params:
+            kwargs["temperature"] = (0.0, 0.2, 0.4)
         if language:
             kwargs["language"] = language
         if initial_prompt:
@@ -192,6 +282,14 @@ class TranscriptionService:
         model = WhisperModel(model_name, device=device, compute_type=compute_type)
         try:
             kwargs: dict[str, Any] = {"word_timestamps": True}
+            try:
+                sig_params = inspect.signature(model.transcribe).parameters
+            except (TypeError, ValueError):
+                sig_params = {}
+            if "condition_on_previous_text" in sig_params:
+                kwargs["condition_on_previous_text"] = False
+            if "hallucination_silence_threshold" in sig_params:
+                kwargs["hallucination_silence_threshold"] = 1.5
             if language:
                 kwargs["language"] = language
             if initial_prompt:
@@ -400,7 +498,7 @@ class TranscriptionService:
         )
         lang_tag = _safe_model_tag(effective_hint or "auto")
         cache_path = (
-            self.settings.transcript_cache_dir / f"{sha256}_v3_{_safe_model_tag(model_used)}_{lang_tag}.json"
+            self.settings.transcript_cache_dir / f"{sha256}_v4_{_safe_model_tag(model_used)}_{lang_tag}.json"
         )
 
         cached_payload: dict[str, Any] | None = None
