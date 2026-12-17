@@ -12,6 +12,7 @@ from typing import Any, Callable
 import wave
 
 import numpy as np
+from filelock import Timeout
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
@@ -21,6 +22,7 @@ from clipflow.config import Settings
 from clipflow.core.secrets import SecretStore
 from clipflow.db.database import DatabaseManager
 from clipflow.db.models import ApiUsageLog, Campaign, Clip, EarningsEntry, MomentCandidate, SourceMedia, TranscriptSegment
+from clipflow.services.evidence import AnalysisProfile, EvidenceService
 from clipflow.services.ingestion import staged_file
 
 logger = logging.getLogger("clipflow.moments")
@@ -61,7 +63,21 @@ def detect_scenes_cached(
     cache_path: Path,
     threshold: float = 27.0,
 ) -> list[float]:
-    """Detect visual shot boundaries using PySceneDetect and cache cut timestamps."""
+    """Use shared scene evidence, keeping the legacy timestamp file for the renderer."""
+    service = EvidenceService(cache_path.parent.parent / "evidence")
+    try:
+        scenes = service.ensure(video_path, AnalysisProfile(scene_threshold=threshold)).layers["scenes"]
+        if scenes.status == "complete":
+            cuts = [round(event.start_sec, 3) for event in scenes.events if event.start_sec > 0.2]
+            _write_scene_cuts(cache_path, cuts)
+            return cuts
+    except (OSError, Timeout) as exc:
+        logger.info("Shared scene evidence unavailable: %s", exc)
+    return _legacy_scene_detection(video_path, cache_path, threshold)
+
+
+def _legacy_scene_detection(video_path: Path, cache_path: Path, threshold: float) -> list[float]:
+    """Fallback for media the shared proxy decoder cannot analyze."""
     if cache_path.exists():
         try:
             data = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -85,11 +101,21 @@ def detect_scenes_cached(
         if sec > 0.2:
             cuts.append(sec)
 
+    _write_scene_cuts(cache_path, cuts)
+    return cuts
+
+
+def _write_scene_cuts(cache_path: Path, cuts: list[float]) -> None:
+    payload = json.dumps(cuts)
+    try:
+        if cache_path.read_text(encoding="utf-8") == payload:
+            return
+    except (OSError, UnicodeError):
+        pass
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     with staged_file(cache_path.parent, ".json") as stage:
-        stage.write_text(json.dumps(cuts), encoding="utf-8")
+        stage.write_text(payload, encoding="utf-8")
         stage.replace(cache_path)
-    return cuts
 
 
 def compute_wav_energy_bins(wav_path: Path | None, bin_sec: float = 0.5) -> list[float]:

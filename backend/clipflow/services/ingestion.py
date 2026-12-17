@@ -46,6 +46,7 @@ class MediaProbeInfo:
     audio_language: str | None = None
     audio_stream_index: int | None = None
     audio_channels: int = 0
+    video_stream_index: int | None = None
 
 
 @contextmanager
@@ -170,6 +171,8 @@ def probe_media(path: Path, ffprobe_path: str | None = None) -> MediaProbeInfo:
         audio_language=(a_stream or {}).get("tags", {}).get("language"),
         audio_stream_index=(int(a_stream["index"]) if a_stream and "index" in a_stream else None),
         audio_channels=int((a_stream or {}).get("channels") or 0),
+        video_stream_index=(int(v_stream["index"]) if not (v_stream.get("disposition") or {}).get("attached_pic")
+                            and "index" in v_stream else None),
     )
 
 
