@@ -63,6 +63,9 @@ def lock_camera_composition(plan, cuts, duration):
     samples = plan.get("speaker_samples", ())
     for start,end in zip(starts, starts[1:]+[duration]):
         shot_samples = [row[2] for row in samples if start <= row[0] < end]
+        if plan.get("professional_dialogue"):
+            compositions.append(_stable_participants(shot_samples))
+            continue
         observed = [faces for faces in shot_samples if faces]
         if not observed or len(observed) < .60 * len(shot_samples):
             compositions.append([])
@@ -73,6 +76,64 @@ def lock_camera_composition(plan, cuts, duration):
         compositions.append(np.median(matching, axis=0).tolist())
     plan["camera_starts"] = starts
     plan["camera_faces"] = compositions
+
+
+def _stable_participants(samples):
+    """Keep groups and uncertain coverage wide instead of chasing a transient detection."""
+    observed = [_distinct_participants(faces) for faces in samples]
+    populated = [faces for faces in observed if faces]
+    if not populated or len(populated) < 0.65 * len(samples):
+        return []
+    groups = [faces for faces in populated if len(faces) >= 2]
+    if groups and len(groups) >= max(2, len(populated) * 0.24):
+        # The group only needs to pass the coverage test. The wide layout keeps all edges.
+        return max(groups, key=len)
+    solo = [faces[0] for faces in populated if len(faces) == 1]
+    if len(solo) < 0.65 * len(populated):
+        return []
+    centers = [face[0] for face in solo]
+    if np.percentile(centers, 90) - np.percentile(centers, 10) > 0.16:
+        return []
+    return [np.median(solo, axis=0).tolist()]
+
+
+def _distinct_participants(faces):
+    if not faces:
+        return []
+    dominant = max(faces, key=lambda face: face[2])
+    return sorted(
+        face for face in faces if face[2] >= 0.09 and (
+            face[2] >= dominant[2] * 0.52
+            or (face[2] >= dominant[2] * 0.42 and abs(face[1] - dominant[1]) <= 0.16)
+        )
+    )
+
+
+def _portrait_crop(frame, faces, width, height):
+    """Take a full-height crop when a stable solo face and its surroundings fit."""
+    if len(faces) != 1:
+        return None
+    h, w = frame.shape[:2]
+    cx, _, fh = faces[0][:3]
+    crop_w = min(w, round(h * width / height))
+    if not 0.11 <= fh <= 0.65 or fh * h * 0.88 > crop_w:
+        return None
+    # Leave a little looking room while retaining the source headroom and shoulder line.
+    anchor = min(0.56, max(0.44, 0.5 + (cx - 0.5) * 0.16))
+    x = max(0, min(w - crop_w, round(cx * w - crop_w * anchor)))
+    return frame[:, x:x + crop_w]
+
+
+def professional_caption_lane(plan, t_out):
+    """Return a stable caption band below the face or outside the fitted image."""
+    faces = _live_faces_at(plan, t_out)
+    if faces and len(faces) == 1:
+        _, center, size = faces[0][:3]
+        top, bottom = plan.get("letterbox_bounds") or (0, 1)
+        if (center + 0.58 * size - top) / (bottom - top) > 0.72:
+            return 0.21
+        return 0.77
+    return 0.70
 
 
 def _eval_camera_rack(plan, shot, t_out: float | None, default_zoom: float) -> tuple[float, float, float]:
@@ -154,7 +215,18 @@ def compose_podcast(
     has_two_clip = eff_live is None and len(clip_faces) == 2
 
     # Multi-cam awareness: never slice a 1-person shot 50/50 or fallback to closeup coords on an empty wide frame
-    if eff_live is not None and len(eff_live) == 1 and eff_live[0][2] >= 0.14:
+    if plan.get("professional_dialogue"):
+        picture = frame[:int(h * top)]
+        crop = _portrait_crop(picture, _distinct_participants(eff_live), width, main_h)
+        if crop is not None:
+            canvas[:main_h] = cv2.resize(crop, (width, main_h), interpolation=cv2.INTER_LINEAR)
+        else:
+            # Fit the whole camera into a clean matte. Never crop a second participant or HUD.
+            ph = min(main_h, max(1, round(len(picture) * width / w)))
+            y = max(0, round(main_h * 0.43 - ph / 2))
+            canvas[:main_h] = (22, 20, 19)
+            canvas[y:y + ph] = cv2.resize(picture, (width, ph), interpolation=cv2.INTER_AREA)
+    elif eff_live is not None and len(eff_live) == 1 and eff_live[0][2] >= 0.14:
         canvas[:main_h] = subject_panel(frame, eff_live[0], width, main_h, top, 0.275, zoom=sh_zoom, cy_anchor=0.395)
     elif shot.shot_type == "wide_twoshot" and eff_mode == "editorial_stage":
         # Deep warm charcoal canvas (#111214 = BGR 20,18,17): 19% top / 51% stage / 30% bottom

@@ -362,6 +362,25 @@ def repair_word_timings(
     return out
 
 
+def exclusive_word_timings(words: list[dict[str, Any]], end_sec: float) -> list[dict[str, Any]]:
+    """Keep half-open speech cues without extending captions into pauses."""
+    tokens = []
+    for entry in words:
+        start, end = max(0.0, float(entry["start"])), min(end_sec, float(entry["end"]))
+        parts = str(entry["word"]).split()
+        if end <= start or not parts:
+            continue
+        period = (end - start) / len(parts)
+        tokens.extend(
+            {"word": word, "start": start + i * period, "end": start + (i + 1) * period}
+            for i, word in enumerate(parts)
+        )
+    tokens.sort(key=lambda word: word["start"])
+    for word, following in zip(tokens, tokens[1:]):
+        word["end"] = min(word["end"], following["start"])
+    return [word for word in tokens if word["start"] < word["end"]]
+
+
 def group_semantic_phrases(
     words: list[dict[str, Any]],
     *,
@@ -577,7 +596,8 @@ def render_editorial_subtitle_strip(
         "minimalist",
         "vox_editorial",
     }
-    if len(chunk_words) == 1 and style in single_word_render_styles:
+    steady = subtitle_animation == "steady"
+    if len(chunk_words) == 1 and (style in single_word_render_styles or steady):
         tok = chunk_words[0]
         text = str(tok["word"]).strip()
         if not text:
@@ -591,7 +611,16 @@ def render_editorial_subtitle_strip(
         trk_u = letter_spacing * scale_factor
         underline_u = False
 
-        if style in {"cinematic_editorial", "emotional_storytelling"}:
+        if steady:
+            serif_emphasis = style in {"cinematic_editorial", "emotional_storytelling"} and is_emph and not has_dev
+            fam_u = secondary_font_family if serif_emphasis else font_family
+            italic_u = serif_emphasis
+            weight_u = 700 if serif_emphasis else max(750, font_weight)
+            col_u = (*hex_to_rgba(primary_color)[:3], round(240 + 15 * eased))
+            size = max(20, round(font_size * scale_factor))
+            # Use the shaped word so font kerning and non-Latin clusters are preserved.
+            trk_u = 0
+        elif style in {"cinematic_editorial", "emotional_storytelling"}:
             if style == "cinematic_editorial" and font_family in {"DM Sans", "Inter", "Manrope"} and font_family == "DM Sans":
                 fam_u = "DM Sans"
                 italic_u = False
@@ -660,7 +689,7 @@ def render_editorial_subtitle_strip(
         font = load_editorial_font(fam_u, size, weight=weight_u, italic=italic_u, devanagari=has_dev)
         width_px, _ = measure_tracked_text(draw, text, font, letter_spacing=trk_u, stroke_width=stroke_u, anchor="ms")
         if width_px > max_w:
-            min_fit = max(14, round(28 * scale_factor))
+            min_fit = 8 if steady else max(14, round(28 * scale_factor))
             fit_sz = max(min_fit, int(size * max_w / max(1, width_px)))
             font = load_editorial_font(fam_u, fit_sz, weight=weight_u, italic=italic_u, devanagari=has_dev)
             width_px, _ = measure_tracked_text(draw, text, font, letter_spacing=trk_u, stroke_width=stroke_u, anchor="ms")
@@ -676,7 +705,7 @@ def render_editorial_subtitle_strip(
 
         # Clean baseline clip-mask reveal: retain >= 88% glyph ink on entry frame
         max_travel = 14.0 if subtitle_animation == "kinetic_slice_blur" else 10.0
-        travel = round((1.0 - eased) * min(cap_height * 0.11, max_travel * scale_factor))
+        travel = 0 if steady else round((1.0 - eased) * min(cap_height * 0.11, max_travel * scale_factor))
         try:
             ink_box = font.getbbox(text, anchor=anchor)
             desc_bot = max(2, ink_box[3])

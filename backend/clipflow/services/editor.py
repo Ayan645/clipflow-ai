@@ -8,6 +8,7 @@ from functools import lru_cache
 import gc
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import shutil
@@ -44,6 +45,7 @@ from clipflow.core.podcast_canvas import (
     caption_lanes,
     compose_podcast,
     lock_camera_composition,
+    professional_caption_lane,
     shade_behind_glyphs,
 )
 from clipflow.core.portrait_reframe import (
@@ -59,6 +61,7 @@ from clipflow.core.sound_design import (
 )
 from clipflow.core.vox_graphics import VoxCalloutEvent, plan_vox_callouts, render_vox_callout_overlay
 from clipflow.core.typography import (
+    exclusive_word_timings,
     group_semantic_phrases,
     load_editorial_font,
     render_editorial_subtitle_strip,
@@ -76,6 +79,7 @@ from clipflow.db.models import (
     SourceMedia,
     TranscriptSegment,
 )
+from clipflow.services.evidence import EvidenceService
 from clipflow.services.ingestion import probe_media, staged_file, verify_source_file
 
 logger = logging.getLogger("clipflow.editor")
@@ -731,6 +735,7 @@ def compute_keep_segments(
     min_silence_ms: int = 750,
     silence_threshold_db: float = -38.0,
     pad_ms: int = 160,
+    strict_word_timing: bool = False,
 ) -> tuple[list[KeepSegment], list[dict[str, Any]]]:
     """Conservatively remove long dead-air gaps while preserving speech padding and A/V/caption sync."""
     trim_start = max(0.0, float(trim_start))
@@ -759,7 +764,9 @@ def compute_keep_segments(
             }
             for w in clip_words
         ]
-        if remapped:
+        if strict_word_timing:
+            remapped = exclusive_word_timings(remapped, seg.out_end)
+        elif remapped:
             remapped = repair_word_timings(remapped, min_duration_sec=0.12, max_end_sec=seg.out_end)
         return [seg], remapped
 
@@ -821,7 +828,7 @@ def compute_keep_segments(
     return keep_segments, remapped_words
 
 
-def _ensure_mediapipe_model(models_dir: Path, kind: str = "landmarker") -> Path | None:
+def _ensure_mediapipe_model(models_dir: Path, kind: str = "landmarker", *, allow_download: bool = True) -> Path | None:
     models_dir.mkdir(parents=True, exist_ok=True)
     if kind == "landmarker":
         target = models_dir / "face_landmarker.task"
@@ -832,6 +839,14 @@ def _ensure_mediapipe_model(models_dir: Path, kind: str = "landmarker") -> Path 
 
     if target.exists() and target.stat().st_size > 10000:
         return target
+
+    local_models = os.environ.get("CLIPFLOW_FACE_MODELS_DIR")
+    if local_models:
+        shared = Path(local_models).expanduser() / target.name
+        return shared if shared.is_file() and shared.stat().st_size > 10000 else None
+
+    if not allow_download:
+        return None
 
     try:
         with httpx.Client(timeout=20.0, follow_redirects=True) as client:
@@ -1061,6 +1076,7 @@ def analyze_framing_timeline(
     smoothing_alpha: float = 0.14,
     sample_fps: float = 3.0,
     analysis_width: int = 480,
+    allow_model_downloads: bool = True,
 ) -> dict[str, Any]:
     """
     Sample frames across keep_segments and return smoothed active-speaker centers AND
@@ -1104,7 +1120,7 @@ def analyze_framing_timeline(
         from mediapipe.tasks import python as mp_tasks
         from mediapipe.tasks.python import vision
 
-        lm_path = _ensure_mediapipe_model(models_dir, kind="landmarker")
+        lm_path = _ensure_mediapipe_model(models_dir, kind="landmarker", allow_download=allow_model_downloads)
         if lm_path is not None:
             opts = vision.FaceLandmarkerOptions(
                 base_options=mp_tasks.BaseOptions(model_asset_path=str(lm_path)),
@@ -1116,7 +1132,7 @@ def analyze_framing_timeline(
             )
             landmarker = vision.FaceLandmarker.create_from_options(opts)
         else:
-            det_path = _ensure_mediapipe_model(models_dir, kind="detector")
+            det_path = _ensure_mediapipe_model(models_dir, kind="detector", allow_download=allow_model_downloads)
             if det_path is not None:
                 opts = vision.FaceDetectorOptions(
                     base_options=mp_tasks.BaseOptions(model_asset_path=str(det_path)),
@@ -1496,6 +1512,7 @@ def analyze_active_speaker_centers(
     sample_fps: float = 3.0,
     analysis_width: int = 480,
     include_framing: bool = False,
+    allow_model_downloads: bool = True,
 ) -> tuple[list[float], float] | dict[str, Any]:
     res = analyze_framing_timeline(
         video_path,
@@ -1508,6 +1525,7 @@ def analyze_active_speaker_centers(
         smoothing_alpha=smoothing_alpha,
         sample_fps=sample_fps,
         analysis_width=analysis_width,
+        allow_model_downloads=allow_model_downloads,
     )
     if include_framing:
         return res
@@ -2240,6 +2258,8 @@ class EditorService:
             "has_explicit_sub_y": "subtitle_position_y_pct" in style_ov,
             "max_words_per_line": max_words,
             "effects": eff_cfg,
+            "professional_dialogue": bool(style_ov.get("professional_dialogue")) and not eff_cfg.preserve_original_edit,
+            "retain_source_pacing": bool(style_ov.get("professional_dialogue")) or eff_cfg.preserve_original_edit,
             "sound": sound_cfg,
             "allow_broll": broll_ok,
             "overlay_allowed": overlay_ok,
@@ -2320,13 +2340,14 @@ class EditorService:
             keeps, remapped = compute_keep_segments(
                 words, Path(src.audio_wav_path) if src.audio_wav_path else None,
                 clip.trim_start_sec, clip.trim_end_sec,
-                remove_silence=bool(clip.remove_silence) and not vis["effects"].preserve_original_edit,
+                remove_silence=bool(clip.remove_silence) and not vis["retain_source_pacing"],
+                strict_word_timing=vis["professional_dialogue"],
                 min_silence_ms=tpl.min_silence_ms if tpl else 750,
                 silence_threshold_db=tpl.silence_threshold_db if tpl else -38,
                 pad_ms=tpl.silence_pad_ms if tpl else 160)
             if clip.captions_override_json:
                 remapped = json.loads(clip.captions_override_json)
-            if remapped:
+            if remapped and not vis["professional_dialogue"]:
                 remapped = repair_word_timings(remapped, min_duration_sec=0.12, max_end_sec=keeps[-1].out_end)
             return GraphicsTimeline(
                 **self._graphics_type(vis),
@@ -2438,8 +2459,9 @@ class EditorService:
             max_words_line = vis["max_words_per_line"]
             tpl_punch_zoom = bool(vis["punch_in_zoom"])
             effects_cfg: EffectsConfig = vis["effects"]
-            if effects_cfg.preserve_original_edit:
+            if vis["retain_source_pacing"]:
                 remove_silence = False
+            loudnorm_enabled = loudnorm_enabled or (vis["professional_dialogue"] and bool(tpl.loudnorm_enabled if tpl else True))
             sound_cfg: SoundDesignConfig = vis["sound"]
             hook_text = vis["hook_text"]
             hook_style = vis["hook_style"]
@@ -2498,6 +2520,7 @@ class EditorService:
             trim_start,
             trim_end,
             remove_silence=remove_silence,
+            strict_word_timing=vis["professional_dialogue"],
             min_silence_ms=min_silence_ms,
             silence_threshold_db=silence_thresh_db,
             pad_ms=silence_pad_ms,
@@ -2511,6 +2534,10 @@ class EditorService:
                 scene_cuts = [float(x) for x in json.loads(scene_cache.read_text(encoding="utf-8"))]
             except Exception:
                 scene_cuts = []
+        if vis["professional_dialogue"]:
+            evidence = EvidenceService(self.settings.cache_dir / "evidence").get(video_path)
+            if evidence and evidence.layers["scenes"].status == "complete":
+                scene_cuts = [event.start_sec for event in evidence.layers["scenes"].events]
         cut_out_times = _map_src_cuts_to_out_times(scene_cuts, keep_segments)
         segment_cut_times = [round(ks.out_start, 4) for ks in keep_segments[1:]]
 
@@ -2529,6 +2556,7 @@ class EditorService:
             sample_fps=caps.cv_sample_fps,
             analysis_width=caps.cv_analysis_width,
             include_framing=True,
+            **({"allow_model_downloads": False} if vis["professional_dialogue"] else {}),
         )
         if isinstance(framing_res, dict):
             framing = framing_res
@@ -2607,6 +2635,8 @@ class EditorService:
                 dlg_fx.append("afftdn=nf=-25")
             if sound_cfg.dialogue_enhance:
                 dlg_fx.append("highpass=f=85,equalizer=f=3200:t=q:w=1.2:g=1.8")
+                if vis["professional_dialogue"]:
+                    dlg_fx.append("acompressor=threshold=-16dB:ratio=1.8:attack=15:release=150")
             dlg_filter = ",".join(dlg_fx) if dlg_fx else "anull"
             audio_filters.append(
                 f"{dlg_src}aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,{dlg_filter},asplit=2[dlg][key]"
@@ -2769,6 +2799,7 @@ class EditorService:
             )
             podcast_plan["source_cuts"] = sorted(set(cut_out_times + segment_cut_times))
             podcast_plan["letterbox_bounds"] = letterbox_bounds
+            podcast_plan["professional_dialogue"] = vis["professional_dialogue"]
             lock_camera_composition(podcast_plan, podcast_plan["source_cuts"], out_duration)
             podcast_shots = podcast_plan["shots"]
         gaming_facecam_box = framing.get("facecam_box")
@@ -2785,7 +2816,9 @@ class EditorService:
             beat_times=beat_times,
         )
 
-        if words_for_captions:
+        if words_for_captions and vis["professional_dialogue"]:
+            words_for_captions = exclusive_word_timings(words_for_captions, out_duration)
+        elif words_for_captions:
             words_for_captions = repair_word_timings(
                 words_for_captions,
                 min_duration_sec=0.12,
@@ -2862,7 +2895,7 @@ class EditorService:
             "kinetic_typography",
             "minimalist",
         }
-        if sub_style in clean_single_styles and podcast_plan and not vis.get("has_explicit_sub_y"):
+        if sub_style in clean_single_styles and podcast_plan and not vis.get("has_explicit_sub_y") and not vis["professional_dialogue"]:
             lanes = caption_lanes(
                 video_path,
                 podcast_plan,
@@ -3432,7 +3465,10 @@ class EditorService:
                         t_out=t_out,
                         wide_framing_mode=vis["wide_framing_mode"],
                     )
-                    if eff_shot is not active_shot and not vis.get("has_explicit_sub_y"):
+                    if vis["professional_dialogue"] and not vis.get("has_explicit_sub_y"):
+                        lane = professional_caption_lane(podcast_plan, t_out)
+                        sub_y0 = max(min_sub_top, min(max_safe_sub_y0, round(target_h * lane) - sub_strip_h // 2))
+                    elif eff_shot is not active_shot and not vis.get("has_explicit_sub_y"):
                         if vis["wide_framing_mode"] == "editorial_stage":
                             sub_y0 = max(min_sub_top, min(max_safe_sub_y0, round(target_h * 0.740) - sub_strip_h // 2))
                         elif vis["wide_framing_mode"] in {"auto", "dual_stack"}:
@@ -3901,7 +3937,8 @@ class EditorService:
             vis = self._resolve_clip_visual_config(tpl, clip, campaign, override_dict=merged_ov)
             keeps, remapped = compute_keep_segments(
                 words, Path(src.audio_wav_path) if src.audio_wav_path else None, trim_start, trim_end,
-                remove_silence=bool(clip.remove_silence) and not vis["effects"].preserve_original_edit,
+                remove_silence=bool(clip.remove_silence) and not vis["retain_source_pacing"],
+                strict_word_timing=vis["professional_dialogue"],
                 min_silence_ms=tpl.min_silence_ms if tpl else 750,
                 silence_threshold_db=tpl.silence_threshold_db if tpl else -38.0,
                 pad_ms=tpl.silence_pad_ms if tpl else 160,
@@ -4003,7 +4040,7 @@ class EditorService:
             )
             preview_samples = (
                 [
-                    (round(k * 0.5, 2), True, [(c[0], c[1], c[2], 0.05) for c in detected_centers[:2]])
+                    (round(k * 0.5, 2), True, [(c[0], c[1], c[2], 0.05) for c in detected_centers])
                     for k in range(int(max(1.0, dur) / 0.5) + 2)
                 ]
                 if detected_centers
@@ -4015,6 +4052,7 @@ class EditorService:
                 "shots": [preview_shot],
                 "wide_framing_mode": vis["wide_framing_mode"],
                 "letterbox_bounds": preview_lb_bounds,
+                "professional_dialogue": vis["professional_dialogue"],
                 **({"speaker_samples": preview_samples} if preview_samples else {}),
             }
             canvas = compose_podcast(
@@ -4189,7 +4227,9 @@ class EditorService:
                 }
         else:
             words = captions_override if captions_override is not None else remapped
-            if words:
+            if words and vis["professional_dialogue"]:
+                words = exclusive_word_timings(words, dur)
+            elif words:
                 words = repair_word_timings(words, min_duration_sec=0.12, max_end_sec=dur)
             chunks = _group_word_chunks(
                 words,
@@ -4230,14 +4270,17 @@ class EditorService:
                 and not vis.get("has_explicit_sub_y")
                 and (is_single_word or vis["subtitle_style"] in clean_single_styles)
             ):
-                p_lanes = caption_lanes(
-                    video_path,
-                    preview_podcast_plan,
-                    keeps,
-                    wide_framing_mode=vis["wide_framing_mode"],
-                )
-                if preview_shot in p_lanes:
-                    position = p_lanes[preview_shot]
+                if vis["professional_dialogue"]:
+                    position = professional_caption_lane(preview_podcast_plan, t_off)
+                else:
+                    p_lanes = caption_lanes(
+                        video_path,
+                        preview_podcast_plan,
+                        keeps,
+                        wide_framing_mode=vis["wide_framing_mode"],
+                    )
+                    if preview_shot in p_lanes:
+                        position = p_lanes[preview_shot]
             sub_y0 = max(min_sub_top, min(max_safe_sub_y0, round(target_h * position) - sub_strip_h // 2))
             bg_luma = sample_region_luminance(
                 canvas,
@@ -4314,7 +4357,8 @@ class EditorService:
                 wav_path,
                 clip.trim_start_sec,
                 clip.trim_end_sec,
-                remove_silence=bool(clip.remove_silence) and not vis["effects"].preserve_original_edit,
+                remove_silence=bool(clip.remove_silence) and not vis["retain_source_pacing"],
+                strict_word_timing=vis["professional_dialogue"],
                 min_silence_ms=tpl.min_silence_ms if tpl else 750,
                 silence_threshold_db=tpl.silence_threshold_db if tpl else -38.0,
                 pad_ms=tpl.silence_pad_ms if tpl else 160,

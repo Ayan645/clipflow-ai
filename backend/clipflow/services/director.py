@@ -89,6 +89,43 @@ class DirectorDecision:
     director_notes: list[str]
     campaign_overrides: list[str]
     wide_framing_mode: str = "auto"
+    professional_dialogue: bool = False
+
+    def clip_options(self) -> dict[str, Any]:
+        """Persist the same automatic decisions for queued and direct production renders."""
+        style = {
+            "subtitle_style": self.subtitle_style,
+            "caption_mode": "single_word" if self.professional_dialogue or self.subtitle_style in {
+                "studio_podcast", "modern_podcast", "cinematic_editorial", "emotional_storytelling",
+                "luxury_editorial", "documentary", "minimalist", "kinetic_typography",
+                "streamer_reaction", "gaming",
+            } else "auto",
+            "wide_framing_mode": self.wide_framing_mode,
+            "punch_in_zoom": self.punch_in_zoom,
+            "effects": self.effects.to_dict(),
+            "sound_design": self.sound.to_dict(),
+        }
+        if self.professional_dialogue:
+            style.update(
+                professional_dialogue=True,
+                wide_framing_mode="auto",
+                subtitle_primary_color="#FAF5EB",
+                subtitle_highlight_color="#FAF5EB",
+                subtitle_font_size=90,
+                font_family="Montserrat" if self.subtitle_style == "streamer_reaction" else "Inter",
+                secondary_font_family="Playfair Display",
+                font_weight=800,
+                subtitle_animation="steady",
+                vox_callouts_enabled=False,
+                analytical_ledger_enabled=False,
+            )
+        return {
+            "hook_text": self.hook_text,
+            "hook_style": self.hook_style,
+            "hook_duration_sec": self.hook_duration_sec,
+            "crop_mode": self.framing_mode,
+            "style_overrides": style,
+        }
 
 
 class EditingDirector:
@@ -367,7 +404,19 @@ class EditingDirector:
             overlay_allowed=overlay_allowed,
             punch_in_zoom=punch,
         )
-        if cat in {"podcast", "interview"}:
+        professional_dialogue = (
+            template is None and not eff_final.preserve_original_edit
+            and (style != "gaming") and (moment is not None or cat in {"podcast", "interview", "streamer_vod", "storytelling"})
+        )
+        if professional_dialogue:
+            if cat == "interview" and style == "studio_podcast" and 0 < wps < 2.5:
+                style = "cinematic_editorial"
+            framing = "auto_podcast_director"
+            punch = False
+            hook_style, hook_dur = "none", 0.0
+            eff_final = eff_final.zeroed()
+            notes.append("Preserve source camera cuts and dialogue pauses; use measured participant framing")
+        if professional_dialogue or cat in {"podcast", "interview"}:
             sound_default = SoundDesignConfig(sound_design_enabled=False, dialogue_enhance=True)
         else:
             sound_default = build_default_sound_for_style(style)
@@ -403,4 +452,5 @@ class EditingDirector:
             director_notes=notes,
             campaign_overrides=overrides,
             wide_framing_mode=wide_framing_mode,
+            professional_dialogue=professional_dialogue,
         )

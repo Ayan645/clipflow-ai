@@ -284,36 +284,7 @@ class AutopilotService:
                         )
                         if matched_tpl is not None:
                             eff_tpl_id = matched_tpl.id
-                    single_word_styles = {
-                        "studio_podcast",
-                        "modern_podcast",
-                        "cinematic_editorial",
-                        "emotional_storytelling",
-                        "luxury_editorial",
-                        "documentary",
-                        "minimalist",
-                        "kinetic_typography",
-                        "streamer_reaction",
-                        "gaming",
-                    }
-                    dir_kwargs = {
-                        "hook_text": decision.hook_text,
-                        "hook_style": decision.hook_style,
-                        "hook_duration_sec": decision.hook_duration_sec,
-                        "crop_mode": decision.framing_mode,
-                        "style_overrides": {
-                            "subtitle_style": decision.subtitle_style,
-                            "caption_mode": (
-                                "single_word"
-                                if decision.subtitle_style in single_word_styles
-                                else "auto"
-                            ),
-                            "wide_framing_mode": decision.wide_framing_mode,
-                            "punch_in_zoom": decision.punch_in_zoom,
-                            "effects": decision.effects.to_dict(),
-                            "sound_design": decision.sound.to_dict(),
-                        },
-                    }
+                    dir_kwargs = decision.clip_options()
                 with self.db.session(immediate=True) as session:
                     clip = self.editor.create_clip_from_moment(
                         source_id=source_id,
