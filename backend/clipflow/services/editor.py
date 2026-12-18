@@ -25,6 +25,7 @@ from sqlalchemy import select
 from clipflow.config import Settings
 from clipflow.core.browser_graphics import alpha_movie, browser_frames, render_environment
 from clipflow.core.graphics_qc import caption_position, sample_faces
+from clipflow.core.compositing import Compositor, composition_events
 from clipflow.core.graphics_timeline import EditorialEvent, GraphicsTimeline
 from clipflow.core.effects import EffectsConfig, EffectsProcessor, build_default_effects_for_style
 from clipflow.core.hardware import build_ffmpeg_encoder_args, detect_hardware
@@ -2285,6 +2286,9 @@ class EditorService:
             reframing = WidePortrait.model_validate(wide_portrait)
         return {
             "wide_portrait": reframing,
+            "composition_requests": style_ov.get("composition_events"),
+            "composition_allowed": overlay_ok and not eff_cfg.preserve_original_edit,
+            "speech_captions_enabled": style_ov.get("speech_captions_enabled") is not False,
             "graphics_renderer": style_ov.get("graphics_renderer", "editorial"),
             "strict_graphics_renderer": bool(style_ov.get("strict_graphics_renderer", False)),
             "subtitle_style": sub_style,
@@ -2413,9 +2417,11 @@ class EditorService:
                 **self._graphics_type(vis),
                 source_ranges=[(k.src_start, k.src_end) for k in keeps],
                 plate_duration_sec=keeps[-1].out_end,
-                editorial_events=_accent_timeline_events(accent, duration, context),
+                editorial_events=_accent_timeline_events(accent, duration, context) + composition_events(
+                    vis["composition_requests"], keeps, allowed=vis["composition_allowed"],
+                ),
                 captions_override=[{key: w[key] for key in ("word", "start", "end")} for w in remapped
-                                   if w["end"] > w["start"]] if not tpl or tpl.subtitle_enabled else [],
+                                   if w["end"] > w["start"]] if vis["speech_captions_enabled"] and (not tpl or tpl.subtitle_enabled) else [],
                 hook_text=vis["hook_text"] if vis["hook_style"] != "none" else "",
                 hook_duration_sec=vis["hook_duration_sec"],
                 subtitle_position_y_pct=vis["subtitle_position_y_pct"],
@@ -2522,6 +2528,8 @@ class EditorService:
             effects_cfg: EffectsConfig = vis["effects"]
             if vis["retain_source_pacing"]:
                 remove_silence = False
+            analyze_dialogue_accents = sub_enabled
+            sub_enabled = sub_enabled and vis["speech_captions_enabled"]
             loudnorm_enabled = loudnorm_enabled or (vis["professional_dialogue"] and bool(tpl.loudnorm_enabled if tpl else True))
             sound_cfg: SoundDesignConfig = vis["sound"]
             hook_text = vis["hook_text"]
@@ -2588,7 +2596,11 @@ class EditorService:
         )
         words_for_captions = captions_override if captions_override is not None else remapped_words
         out_duration = keep_segments[-1].out_end
-        dialogue_accent = _resolve_dialogue_accent(vis, words_for_captions, out_duration) if has_audio and sub_enabled else None
+        authored_events = composition_events(
+            vis["composition_requests"], keep_segments, allowed=vis["composition_allowed"],
+        )
+        compositor = Compositor(authored_events)
+        dialogue_accent = _resolve_dialogue_accent(vis, words_for_captions, out_duration) if has_audio and analyze_dialogue_accents else None
         sound_cfg = _accent_sound_config(sound_cfg, dialogue_accent)
 
         scene_cuts = _clip_scene_cuts(
@@ -2976,7 +2988,7 @@ class EditorService:
             protected_bottom = round((dec_h - usable) * target_w / max(1, dec_w))
 
         editorial_plan: GraphicsTimeline | None = None
-        if podcast_shots or is_single_word or words_for_captions:
+        if podcast_shots or is_single_word or words_for_captions or authored_events:
             eff_wide_mode = (
                 vis["wide_framing_mode"]
                 if vis["wide_framing_mode"] in {"auto", "dual_stack", "editorial_stage", "kinetic_rack"}
@@ -3042,6 +3054,7 @@ class EditorService:
                 camera_events=podcast_plan.get("camera_events") if podcast_plan else None,
             )
             events.extend(_accent_timeline_events(dialogue_accent, out_duration, reveal_context if podcast_plan else None))
+            events.extend(authored_events)
             for graphic in vox_events:
                 g_start = round(max(0.0, float(graphic.start_sec)), 3)
                 g_end = round(min(out_duration, float(graphic.end_sec)), 3)
@@ -3732,6 +3745,7 @@ class EditorService:
                                 _blend(canvas, v_ov, 0)
                             break
 
+                compositor.apply(canvas, t_out + .5 / out_fps)
                 if top_overlay is not None:
                     _blend(canvas, top_overlay)
                 if attr_overlay is not None:
@@ -4062,6 +4076,9 @@ class EditorService:
             vis, captions_override if captions_override is not None else remapped, dur
         ) if src.has_audio and (not tpl or tpl.subtitle_enabled) and not preview_text else None
         preview_frame_time = t_off + .5 / min(24.0, max(15.0, src_fps))
+        compositor = Compositor(composition_events(
+            vis["composition_requests"], keeps, allowed=vis["composition_allowed"],
+        ))
         preview_context_active = False
         if preview_accent is not None and dec_w >= dec_h and crop_mode == "auto_podcast_director":
             cuts = _clip_scene_cuts(
@@ -4205,6 +4222,7 @@ class EditorService:
             else max(110, int(round(320 * scale_factor)))
         )
 
+        compositor.apply(canvas, preview_frame_time)
         browser_preview = False
         preview_warning: str | None = None
         if offer and vis["graphics_renderer"] == "browser":
@@ -4226,7 +4244,8 @@ class EditorService:
             fps = preview_fps
             spec = dict(**self._graphics_type(vis), width=target_w, height=target_h, fps=fps, frames=[int(t_off*fps)],
                         hook_text=eff_hook_text if eff_hook_style != "none" and vis["subtitle_style"] != "studio_podcast" else "", hook_duration_sec=eff_hook_dur,
-                        subtitle_position_y_pct=y, groups=groups if not tpl or tpl.subtitle_enabled else [])
+                        subtitle_position_y_pct=y,
+                        groups=groups if vis["speech_captions_enabled"] and (not tpl or tpl.subtitle_enabled) else [])
             try:
                 with TemporaryDirectory(prefix="clipflow-preview-") as scratch, TemporaryFile() as png:
                     browser_frames(spec, png, scratch)
@@ -4345,7 +4364,7 @@ class EditorService:
             "kinetic_typography",
             "minimalist",
         }
-        if not browser_preview and chosen_chunk and (tpl is None or tpl.subtitle_enabled):
+        if not browser_preview and chosen_chunk and vis["speech_captions_enabled"] and (tpl is None or tpl.subtitle_enabled):
             min_sub_top = scaled_sz.top_px + int(round(120 * scale_factor))
             max_safe_sub_y0 = max(min_sub_top, target_h - scaled_sz.bottom_px - sub_strip_h)
             position = CAPTION_LANE if offer_active or pair_active else vis["subtitle_position_y_pct"]
