@@ -1,0 +1,36 @@
+{
+  "name": "@ayan645/clipflow-captions",
+  "version": "0.1.0",
+  "description": "Export single-word SRT and WebVTT subtitles from timed words, preserving silent gaps.",
+  "type": "module",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    }
+  },
+  "files": [
+    "index.js",
+    "index.d.ts"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ayan645/clipflow-ai.git",
+    "directory": "packages/captions"
+  },
+  "bugs": {
+    "url": "https://github.com/Ayan645/clipflow-ai/issues"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
+  "license": "UNLICENSED"
+}

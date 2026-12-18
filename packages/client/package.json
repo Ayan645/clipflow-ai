@@ -1,0 +1,36 @@
+{
+  "name": "@ayan645/clipflow-client",
+  "version": "0.1.0",
+  "description": "Read clips, candidate moments and render jobs from a local ClipFlow AI workstation.",
+  "type": "module",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    }
+  },
+  "files": [
+    "index.js",
+    "index.d.ts"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ayan645/clipflow-ai.git",
+    "directory": "packages/client"
+  },
+  "bugs": {
+    "url": "https://github.com/Ayan645/clipflow-ai/issues"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
+  "license": "UNLICENSED"
+}

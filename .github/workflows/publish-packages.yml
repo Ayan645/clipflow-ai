@@ -1,0 +1,57 @@
+name: Publish ClipFlow packages
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['packages/*/package.json']
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: clipflow-packages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'Ayan645/clipflow-ai' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[publish packages]'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://npm.pkg.github.com
+          scope: '@ayan645'
+          package-manager-cache: false
+      - name: Test and inspect both archives
+        run: |
+          set -euo pipefail
+          node --test packages/client/test.js packages/captions/test.js
+          for name in client captions; do
+            (cd "packages/$name" && npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP")
+            file=$(ls "$RUNNER_TEMP"/ayan645-clipflow-"$name"-*.tgz)
+            diff -u <(printf '%s\n' package/{README.md,index.d.ts,index.js,package.json} | sort) <(tar -tzf "$file" | sort)
+          done
+      - name: Publish new versions to GitHub Packages
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for name in client captions; do
+            version=$(node -p "require('./packages/$name/package.json').version")
+            spec="@ayan645/clipflow-$name@$version"
+            file="$RUNNER_TEMP/ayan645-clipflow-$name-$version.tgz"
+            if npm view "$spec" version --registry=https://npm.pkg.github.com >/dev/null 2>&1; then
+              echo "Already published $spec"
+            else
+              npm publish "$file" --ignore-scripts --registry=https://npm.pkg.github.com
+            fi
+            test "$(npm view "$spec" dist.shasum --registry=https://npm.pkg.github.com)" = "$(sha1sum "$file" | cut -d' ' -f1)"
+            echo "Verified $spec" >> "$GITHUB_STEP_SUMMARY"
+          done

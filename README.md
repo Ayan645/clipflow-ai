@@ -1,8 +1,21 @@
 # ClipFlow AI
 
-**ClipFlow AI** is a production-ready, local-first workstation for creating, reviewing, distributing, and tracking compliant paid short-form video clipping content.
+Turn a long recording into a short vertical video you can review before publishing. ClipFlow finds candidate moments, reframes the picture, adds timed captions and packages approved edits with their posting metadata.
 
-It is engineered specifically to run fast and lean on an **8 GB Apple MacBook Air M1** (using Apple VideoToolbox hardware H.264 encoding and MLX Whisper on Apple Silicon), while supporting **Windows / Linux NVIDIA** acceleration (`h264_nvenc` + `faster-whisper` CUDA) and CPU fallbacks.
+**Beta** · Python 3.11–3.13 · FastAPI · React + TypeScript · SQLite · FFmpeg
+
+[Install](#installation) · [Run locally](#running-locally) · [Developer packages](packages/README.md) · [Editing roadmap](docs/ROADMAP.md) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md)
+
+## First edit
+
+1. Start the app and import a recording you have permission to edit. Record the rights holder and any campaign restrictions.
+2. Transcribe the recording and run moment detection. Check the suggested opening and ending against the source.
+3. Create a draft, review the portrait crop and captions, then render again after changes.
+4. Watch the rendered file with sound. Validate the campaign requirements, approve the reviewed cut and export the bundle.
+
+You can try the local workflow without publishing credentials. The first transcription may download model weights. Cloud analysis and publishing use external services when configured.
+
+The editing roadmap tracks improvements under development. It separates the behavior available on `main` from experiments that still need playback review.
 
 ---
 
@@ -76,6 +89,12 @@ It is engineered specifically to run fast and lean on an **8 GB Apple MacBook Ai
 
 ## Installation
 
+Clone the repository first. Run one of the platform setups below from the directory containing the clone.
+
+```bash
+git clone https://github.com/Ayan645/clipflow-ai.git
+```
+
 ### macOS (Apple Silicon M1)
 
 ```bash
@@ -87,12 +106,12 @@ pip install -e ".[apple,dev]"
 
 # Build the React frontend once (or run Vite dev server separately)
 cd frontend
-npm install
+npm ci
 npm run build
 cd ..
 ```
 
-### Windows / Linux (Optional NVIDIA CUDA)
+### Windows (PowerShell)
 
 ```powershell
 cd clipflow-ai
@@ -102,9 +121,23 @@ pip install --upgrade pip
 pip install -e ".[nvidia,dev]"
 
 cd frontend
-npm install
+npm ci
 npm run build
 cd ..
+```
+
+### Linux (Bash)
+
+Use the `nvidia` extra to install `faster-whisper` for CUDA or CPU transcription.
+
+```bash
+cd clipflow-ai
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -e ".[nvidia,dev]"
+npm ci --prefix frontend
+npm run build --prefix frontend
 ```
 
 Ensure `ffmpeg` and `ffprobe` are on your system `PATH` (for Windows NVIDIA builds, ensure FFmpeg includes `h264_nvenc`).
@@ -113,15 +146,23 @@ Ensure `ffmpeg` and `ffprobe` are on your system `PATH` (for Windows NVIDIA buil
 
 ## Running Locally
 
-### Option 1: Single-process Local Production Mode (Lowest RAM on 8 GB M1)
+### Serve the built UI and API together
+
+From the repository root on macOS or Linux, run the startup script. This is the lighter option for an 8 GB Mac.
 
 ```bash
 ./scripts/start.sh
 ```
 
+On Windows, use the activated environment and the built frontend.
+
+```powershell
+python -m uvicorn clipflow.main:app --host 127.0.0.1 --port 8742
+```
+
 Then open **http://127.0.0.1:8742** in your browser. FastAPI serves both the REST API and the compiled React SPA.
 
-### Option 2: Development Mode (Hot-Reload Backend + Vite Frontend)
+### Run the API and Vite with hot reload on macOS or Linux
 
 ```bash
 ./scripts/dev.sh
@@ -146,11 +187,10 @@ Never put API keys in plaintext `.env` files. Open **System & Vault** in the Cli
 ## Running Tests
 
 ```bash
-cd clipflow-ai
-.venv/bin/pytest -v
+python -m pytest backend/tests -q
 ```
 
-All tests run against isolated temporary SQLite databases, temporary media directories, and synthetic FFmpeg-generated test footage (verifying actual FFmpeg/VideoToolbox H.264 1080×1920 rendering and `ffprobe` output).
+Run from the repository root with the virtual environment active. See [Contributing](CONTRIBUTING.md) for isolated test data, targeted checks and playback review.
 
 ---
 
