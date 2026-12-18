@@ -67,7 +67,7 @@ The editing roadmap tracks improvements under development. It separates the beha
 
 ## Documentation & Audit Reports
 
-- [CODEX_PROGRESS.md](CODEX_PROGRESS.md) — Codex handover recovery, production integration summary, test & benchmark status
+- [PROGRESS.md](PROGRESS.md) — Development progress, production integration summary, test & benchmark status
 - [PHASE2_PROGRESS.md](PHASE2_PROGRESS.md) — Phase 2A–2G checklist
 - [PHASE2_AUDIT.md](PHASE2_AUDIT.md) — Baseline review & 10 confirmed technical fixes
 - [AUDIT_REPORT.md](AUDIT_REPORT.md) — Pre-Phase-2 and follow-up engineering audit
@@ -240,4 +240,4 @@ Use a clean CFR MP4/MOV with the original cut and no burned-in captions as the s
 
 `GET /api/clips/{id}/graphics-timeline` exports the source ranges and output-clock words used to prepare a clip. Save the response as the input to the edit tool. Each edit writes a new file and retains its parents for undo. Commands include `Set opening hook to …`, `Remove opening hook`, `Move captions to 57%`, and `Keep 1 to 4 seconds` on the current output clock. Use `--studio-patch current-style.json` to generate a body for the clip PATCH endpoint. The second input is the clip's current style overrides as a JSON object. After a source trim, the existing editor regenerates caption timings from the saved transcript. Re-export the timeline before fine-tuning individual words. Use the normal review and render endpoints for the revised clip.
 
-[Implementation status, evidence and remaining work](CODEX_PROGRESS.md) · [Licence and implementation notes](third_party/editing-references/README.md)
+[Implementation status, evidence and remaining work](PROGRESS.md) · [Licence and implementation notes](third_party/editing-references/README.md)

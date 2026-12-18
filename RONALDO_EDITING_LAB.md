@@ -1,6 +1,6 @@
 # ClipFlow AI — Continuous Real-World Editing Lab (`RONALDO_EDITING_LAB.md`)
 
-**Branch:** `antigravity/ronaldo-editing-lab` (branched from `antigravity/production-integration` @ `4b92c78`)  
+**Branch:** `ronaldo-editing-lab` (branched from `production-integration` @ `4b92c78`)  
 **Benchmark Source:** 91-minute long-form sit-down interview (`1280x720`, `25fps`, `av1 / yuv420p / bt709`, `opus 48kHz 2ch`, `5467.994s`, `228 MB`)  
 **Hardware:** Apple MacBook Air M1 (8 GB Unified Memory)  
 **Isolated Lab Workspace:** `data/ronaldo-lab/` (`803 MB` total, `.gitignore`'d — no source footage or rendered video pushed to GitHub)  

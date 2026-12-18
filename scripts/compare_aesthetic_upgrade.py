@@ -23,9 +23,7 @@ from clipflow.db.models import SourceMedia, TranscriptSegment
 
 
 SAMPLES_DIR = REPO_ROOT / "samples"
-ARTIFACT_FRAMES_DIR = Path(
-    "/Users/ayeshamasroorsheikh/.gemini/antigravity/brain/417d5c3f-8ea1-4a6c-888e-cfbb6d56854b/aesthetic_samples"
-)
+ARTIFACT_FRAMES_DIR = REPO_ROOT / "data" / "aesthetic_samples"
 
 
 def _generate_cinematic_studio_source(out_path: Path, duration_sec: float = 4.2, fps: float = 24.0) -> None:

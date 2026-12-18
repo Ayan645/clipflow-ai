@@ -95,9 +95,9 @@ Executed end-to-end against a clean isolated live server (`http://127.0.0.1:8742
 | Final Phase 2A–2G test suite (`pytest -v`) | `58 passed in 66.99 s` | Zero skips; includes `test_phase2g_compliance_and_recovery.py` |
 | Final frontend production build (`npm run build`) | `1.33 s` | `245.33 kB` (`dist/assets/index-ClgoMxnf.js`) |
 
-## 9. Codex Handover, Production Integration & E2E Benchmarks (`antigravity/production-integration`)
+## 9. Production Integration & E2E Benchmarks (`production-integration`)
 
-Measured on Apple M1 (`arm64`, `8.0 GB` unified RAM, `h264_videotoolbox`) across recovered Codex checkpoints, procedural sound mixing, Chrome browser motion graphics, QC inspection, and full E2E verification:
+Measured on Apple M1 (`arm64`, `8.0 GB` unified RAM, `h264_videotoolbox`) across editing engine checkpoints, procedural sound mixing, Chrome browser motion graphics, QC inspection, and full E2E verification:
 
 | Pipeline / Metric | Measured Outcome | Notes |
 |---|---|---|
@@ -105,7 +105,7 @@ Measured on Apple M1 (`arm64`, `8.0 GB` unified RAM, `h264_videotoolbox`) across
 | `editorial` vs `browser` 5.0 s vertical draft (`540x960`, `h264_videotoolbox`) | Both `5.0 s`, `120 frames`, `0` graphics warnings | Upgraded `graphics/frames.cjs` removes legacy dark box (`#131821ed`), renders 10 presets distinctly |
 | Procedural SFX synthesis (`sound_design.py`, `48 kHz` stereo WAV) + multi-bus mix | Clean WAV caching + `-14 LUFS` `loudnorm` / sidechain ducking | Verified with `music_policy="original_only"` campaign guardrail blocking |
 | Automated QC & NL/Timeline Stack (`test_sound_and_qc.py` + `test_nl_and_timeline.py`) | `4 passed` across waveform, QC (`pass`/`fail`), NL preview/apply, undo/redo | `$0` local NL interpreter; zero fake QC confidence scores |
-| Full backend regression suite (`.venv/bin/pytest -v`, ALL phases + Codex + Integration) | `79 passed in 262.76 s (4m 22s)` | Zero skipped or failing tests across 14 test files |
+| Full backend regression suite (`.venv/bin/pytest -v`, all phases + integration) | `79 passed in 262.76 s (4m 22s)` | Zero skipped or failing tests across 14 test files |
 | Frontend production bundle (`npx tsc --noEmit && npm run build`) | `1.53 s` | `dist/assets/index-C9PafQVr.js` (`293.02 kB` / gzip `81.65 kB`) |
 | Isolated Playwright Chrome UI E2E (`127.0.0.1:8759`) | `ok: true`, `0` console/page errors | Verified Simple Mode default, Timeline waveform/hook/captions, NL Assistant preview->apply->undo, QC, Style Video Gallery, Advanced Mode, honest account readiness, separated earnings |
 

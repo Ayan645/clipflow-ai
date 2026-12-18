@@ -1,6 +1,6 @@
 # ClipFlow AI — Reference-Driven Professional Video Editing Research
 
-**Branch:** `antigravity/production-integration`  
+**Branch:** `production-integration`  
 **Hardware Target:** Apple MacBook Air M1 (8 GB unified memory, `h264_videotoolbox`, `mlx_whisper`)  
 **Primary Objective:** Replace generic AI clipping aesthetics with decisions grounded in observable reference footage, NLE editing craft, and honest technical self-audit.
 

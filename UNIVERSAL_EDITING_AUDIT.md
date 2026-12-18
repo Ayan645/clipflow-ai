@@ -1,6 +1,6 @@
 # Independent editing-engine audit
 
-Baseline `4335774` on `antigravity/human-editor-overhaul`. Production and the earlier Codex branch are separate.
+Baseline `4335774` on `lab/motion-overhaul`. Production and the earlier creative-editor branch are separate.
 
 | Priority | Finding | Verified in code |
 | --- | --- | --- |

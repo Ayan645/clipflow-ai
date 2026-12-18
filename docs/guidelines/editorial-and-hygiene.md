@@ -7,7 +7,7 @@ description: Development workflow, worktree safety, adaptive editorial intellige
 ## 1. Development Workflow & Worktree Safety
 - Always continue from existing local project files; inspect local state and changes (`git status`, `git worktree list`) before starting work.
 - Preserve existing Python/Node environments, SQLite databases, cached ML models, source footage, and previous renders; never clone, reset, or recreate the project.
-- Never independently modify files another agent or active worktree (such as `~/.codex/worktrees/*`) is actively developing without first inspecting and coordinating.
+- Never independently modify files another contributor or active worktree is actively developing without first inspecting and coordinating.
 - Keep `data/`, `.db` files, third-party footage, logs, renders, and credentials strictly local and untracked; never push private media or secrets to GitHub.
 - Develop and verify locally first, then push approved changes to GitHub cleanly.
 - Never hardcode speaker identities, interview timestamps, dialogue quotes, or camera coordinates inside `backend/clipflow/`.
