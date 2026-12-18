@@ -15,6 +15,7 @@ from sqlalchemy import select
 
 from clipflow.config import Settings
 from clipflow.core.hardware import detect_hardware
+from clipflow.core.timeline_view import render_cut_boundary_sheet
 from clipflow.core.typography import group_semantic_phrases
 from clipflow.services.editor import get_platform_safe_zone
 from clipflow.db.database import DatabaseManager
@@ -367,6 +368,20 @@ class ClipsQCService:
         finally:
             cap.release()
 
+        seq_eval = self.inspect_rendered_sequence(
+            out_path,
+            cut_times=[],
+            source_words=active_words,
+            beat_times=None,
+            is_cinema=(sub_enabled is False),
+        )
+        for item in seq_eval["issues"]:
+            if not any(existing["code"] == item["code"] and existing.get("time_sec") == item.get("time_sec") for existing in issues):
+                issues.append(item)
+        metrics["editorial_evaluation"] = seq_eval["metrics"]
+        if seq_eval["remediation_suggestions"]:
+            metrics["remediation_suggestions"] = seq_eval["remediation_suggestions"]
+
         has_error = any(i["severity"] == "error" for i in issues)
         has_warn = any(i["severity"] == "warning" for i in issues)
         status = "fail" if has_error else ("warnings" if has_warn else "pass")
@@ -385,4 +400,183 @@ class ClipsQCService:
             "summary": summary,
             "issues": issues,
             "metrics": metrics,
+        }
+
+    def inspect_rendered_sequence(
+        self,
+        video_path: Path,
+        *,
+        cut_times: list[float] | None = None,
+        source_words: list[dict[str, Any]] | None = None,
+        beat_times: list[float] | None = None,
+        is_cinema: bool = False,
+        diagnostic_png: Path | None = None,
+    ) -> dict[str, Any]:
+        """Self-evaluate rendered output around opening, cut boundaries, pacing, music sync, and ending."""
+        video_path = Path(video_path)
+        caps = detect_hardware(self.settings.hardware_profile)
+        issues: list[dict[str, Any]] = []
+        suggestions: list[dict[str, Any]] = []
+        metrics: dict[str, Any] = {}
+
+        def _rec(sev: str, code: str, msg: str, t_sec: float | None = None, action: dict[str, Any] | None = None) -> None:
+            issues.append({
+                "severity": sev,
+                "code": code,
+                "message": msg,
+                "time_sec": round(t_sec, 3) if t_sec is not None else None,
+            })
+            if action:
+                suggestions.append({**action, "code": code, "time_sec": round(t_sec, 3) if t_sec is not None else None})
+
+        cap = cv2.VideoCapture(str(video_path))
+        if not cap.isOpened():
+            _rec("error", "unreadable_render", f"Could not open rendered video: {video_path.name}")
+            return {"status": "fail", "issues": issues, "metrics": metrics, "remediation_suggestions": suggestions}
+
+        try:
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
+            n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            dur = n_frames / max(1.0, fps)
+            metrics["rendered_duration_sec"] = round(dur, 3)
+            cuts = sorted({round(float(t), 3) for t in (cut_times or []) if 0.05 < float(t) < dur - 0.05})
+
+            def _read_small(ts: float) -> np.ndarray | None:
+                cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, min(dur - 0.02, ts)) * 1000.0)
+                ok, frm = cap.read()
+                if not ok or frm is None:
+                    return None
+                return cv2.resize(frm, (240, max(2, int(round(frm.shape[0] * 240 / max(1, frm.shape[1]))))))
+
+            # 1. Opening hook & visual impact (0..2.0s)
+            open_frames = [f for f in (_read_small(t) for t in (0.12, 0.55, 1.05, 1.55, 1.95) if t < dur) if f is not None]
+            if len(open_frames) >= 2:
+                open_stds = [float(np.std(f)) for f in open_frames]
+                open_motion = float(np.mean([float(np.mean(cv2.absdiff(a, b))) for a, b in zip(open_frames, open_frames[1:])]))
+                metrics["opening_luma_std"] = round(min(open_stds), 2)
+                metrics["opening_motion"] = round(open_motion, 2)
+                if max(open_stds) < 6.0:
+                    _rec("warning", "flat_opening", "Opening 2s holds a nearly blank/uniform image.", 0.5, {"action": "trim_opening_lead"})
+
+            # 2. Rendered cut-boundary continuity (flash / duplicate jump / micro-shot / mid-word slice)
+            dup_cuts: list[float] = []
+            flash_cuts: list[float] = []
+            for ct in cuts:
+                f_pre = _read_small(ct - 0.06)
+                f_post = _read_small(ct + 0.06)
+                for lbl_t, f_edge in ((ct - 0.04, f_pre), (ct + 0.04, f_post)):
+                    if f_edge is not None and ct < dur - 2.0 and (float(np.mean(f_edge)) < 9.0 or float(np.std(f_edge)) < 4.5):
+                        flash_cuts.append(ct)
+                        _rec("warning", "cut_black_flash", f"Near-blank/black flash frame adjacent to cut at {ct:.2f}s.", ct, {"action": "adjust_cut_offset", "offset_sec": 0.08})
+                        break
+                if f_pre is not None and f_post is not None:
+                    diff = float(np.mean(cv2.absdiff(f_pre, f_post)))
+                    if diff < 2.2:
+                        dup_cuts.append(ct)
+                        _rec("warning", "duplicate_jump_cut", f"Frames across cut at {ct:.2f}s are nearly identical (diff={diff:.2f}); check jump cut motivation.", ct, {"action": "merge_or_shift_cut"})
+
+                for w in (source_words or []):
+                    ws = float(w.get("start", 0.0))
+                    we = float(w.get("end", 0.0))
+                    if we - ws >= 0.14 and (ws + 0.05) < ct < (we - 0.05):
+                        _rec("warning", "midword_cut_boundary", f"Cut at {ct:.2f}s slices word '{w.get('word', '')}' ({ws:.2f}s-{we:.2f}s).", ct, {"action": "snap_cut_to_silence"})
+                        break
+
+            metrics["cut_count"] = len(cuts)
+            metrics["duplicate_cut_count"] = len(dup_cuts)
+            metrics["flash_cut_count"] = len(flash_cuts)
+
+            # 3. Shot pacing variety & micro-shot detection
+            if cuts:
+                bounds = [0.0, *cuts, dur]
+                shot_durs = [round(b - a, 3) for a, b in zip(bounds, bounds[1:])]
+                metrics["min_shot_sec"] = min(shot_durs)
+                metrics["median_shot_sec"] = round(float(np.median(shot_durs)), 3)
+                metrics["shot_duration_std_sec"] = round(float(np.std(shot_durs)), 3)
+                if min(shot_durs) < 0.24:
+                    _rec("warning", "micro_shot", f"Shortest shot ({min(shot_durs):.2f}s) is sub-frame/flash length.", None, {"action": "enforce_min_shot_duration"})
+                if len(shot_durs) >= 5 and float(np.std(shot_durs)) < 0.22:
+                    _rec("warning", "monotonous_pacing", f"Shot durations are overly uniform (std={np.std(shot_durs):.2f}s); vary emotional holds vs quick cuts.", None, {"action": "vary_pacing_arc"})
+
+            # 4. Music & picture synchronization
+            if beat_times and cuts:
+                offsets_ms = [min(abs(ct - bt) for bt in beat_times) * 1000.0 for ct in cuts]
+                within_160 = sum(1 for ms in offsets_ms if ms <= 160.0)
+                metrics["mean_beat_offset_ms"] = round(float(np.mean(offsets_ms)), 1)
+                metrics["cuts_within_160ms_pct"] = round(100.0 * within_160 / len(cuts), 1)
+                if len(cuts) >= 4 and (within_160 / len(cuts)) < 0.35:
+                    _rec("warning", "off_beat_cuts", f"Only {metrics['cuts_within_160ms_pct']}% of cuts fall within 160ms of musical accents.", None, {"action": "snap_cuts_to_onsets"})
+
+            # 5. Meaningful ending stability check
+            if dur >= 2.5:
+                end_a = _read_small(dur - 0.65)
+                end_b = _read_small(dur - 0.25)
+                if end_a is not None and end_b is not None:
+                    metrics["ending_hold_motion"] = round(float(np.mean(cv2.absdiff(end_a, end_b))), 2)
+        finally:
+            cap.release()
+
+        # 6. Audio section RMS balance & cut-boundary transient pop detection
+        aud = subprocess.run(
+            [
+                caps.ffmpeg_path, "-nostdin", "-v", "error", "-i", str(video_path),
+                "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1",
+            ],
+            capture_output=True,
+            timeout=20,
+        )
+        if aud.returncode == 0 and aud.stdout:
+            pcm = np.frombuffer(aud.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+            sr = 8000
+            if len(pcm) > sr:
+                def _sec_db(t0: float, t1: float) -> float:
+                    i0, i1 = max(0, int(t0 * sr)), min(len(pcm), int(t1 * sr))
+                    if i1 <= i0:
+                        return -90.0
+                    val = float(np.sqrt(np.mean(pcm[i0:i1] ** 2)))
+                    return round(20.0 * math.log10(max(1e-5, val)), 2)
+
+                dur_a = len(pcm) / sr
+                open_db = _sec_db(0.0, min(2.0, dur_a))
+                body_db = _sec_db(min(2.0, dur_a * 0.2), max(2.2, dur_a - 2.5))
+                end_db = _sec_db(max(0.0, dur_a - 2.4), dur_a)
+                metrics.update({"opening_rms_db": open_db, "body_rms_db": body_db, "ending_rms_db": end_db})
+                if not is_cinema and body_db > -45.0 and open_db < body_db - 18.0:
+                    _rec("warning", "weak_opening_audio", f"Opening 2s audio ({open_db:.1f} dB) sits >18 dB below main body ({body_db:.1f} dB).", 0.5, {"action": "trim_opening_silence"})
+                if body_db > -45.0 and end_db < body_db - 16.0:
+                    _rec("warning", "ending_audio_drop", f"Ending 2.4s audio ({end_db:.1f} dB) drops >16 dB under main body ({body_db:.1f} dB).", max(0.0, dur_a - 2.0), {"action": "balance_ending_audio"})
+
+                # Check instantaneous 20ms RMS step across each cut boundary (detect missing fades / pops)
+                half_w = int(0.025 * sr)
+                audio_steps: list[float] = []
+                for ct in cuts:
+                    ci = int(ct * sr)
+                    if ci - half_w >= 0 and ci + half_w < len(pcm):
+                        pre_rms = float(np.sqrt(np.mean(pcm[ci - half_w:ci] ** 2)))
+                        post_rms = float(np.sqrt(np.mean(pcm[ci:ci + half_w] ** 2)))
+                        jump = abs(float(pcm[ci]) - float(pcm[ci - 1]))
+                        step_db = abs(20.0 * math.log10(max(1e-4, post_rms) / max(1e-4, pre_rms)))
+                        if (pre_rms > 0.015 or post_rms > 0.015) and (step_db > 22.0 or jump > 0.42):
+                            audio_steps.append(ct)
+                            _rec("warning", "cut_audio_step", f"Abrupt audio step at cut {ct:.2f}s (step={step_db:.1f} dB, sample_jump={jump:.2f}).", ct, {"action": "add_30ms_boundary_fade"})
+                metrics["audio_step_cut_count"] = len(audio_steps)
+
+        if diagnostic_png is not None:
+            sheet = render_cut_boundary_sheet(
+                caps.ffmpeg_path,
+                video_path,
+                float(metrics.get("rendered_duration_sec") or 0.0),
+                Path(diagnostic_png),
+                cut_times=cuts,
+                words=source_words,
+            )
+            if sheet is not None:
+                metrics["timeline_view_path"] = str(sheet)
+
+        status = "fail" if any(i["severity"] == "error" for i in issues) else ("warnings" if issues else "pass")
+        return {
+            "status": status,
+            "issues": issues,
+            "metrics": metrics,
+            "remediation_suggestions": suggestions,
         }

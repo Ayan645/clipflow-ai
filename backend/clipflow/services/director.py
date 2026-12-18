@@ -28,6 +28,7 @@ HIGH_AUTOMATION_CATEGORIES = {
     "gaming",
     "youtube_longform",
     "storytelling",
+    "cinema",
 }
 
 
@@ -42,6 +43,8 @@ def infer_content_category(
     if val in HIGH_AUTOMATION_CATEGORIES:
         return val
     blob = f"{title} {brand_name} {rules}".lower()
+    if re.search(r"\b(?:scenepack|feature film|film montage|trailer|cinema|hollywood)\b", blob):
+        return "cinema"
     if any(k in blob for k in ("gaming", "valorant", "bgmi", "fortnite", "minecraft", "gta", "esports", "gameplay", "clutch")):
         return "gaming"
     if any(k in blob for k in ("twitch", "kick", "stream", "vod", "livestream", "streamer", "reaction")):
@@ -94,13 +97,17 @@ class DirectorDecision:
 
     def clip_options(self) -> dict[str, Any]:
         """Persist the same automatic decisions for queued and direct production renders."""
+        captions_off = self.subtitle_style == "none" or self.framing_mode == "source_aspect"
         style = {
-            "subtitle_style": self.subtitle_style,
-            "caption_mode": "single_word" if self.professional_dialogue or self.subtitle_style in {
-                "studio_podcast", "modern_podcast", "cinematic_editorial", "emotional_storytelling",
-                "luxury_editorial", "documentary", "minimalist", "kinetic_typography",
-                "streamer_reaction", "gaming",
-            } else "auto",
+            "subtitle_style": "minimalist" if captions_off else self.subtitle_style,
+            "caption_mode": "none" if captions_off else (
+                "single_word" if self.professional_dialogue or self.subtitle_style in {
+                    "studio_podcast", "modern_podcast", "cinematic_editorial", "emotional_storytelling",
+                    "luxury_editorial", "documentary", "minimalist", "kinetic_typography",
+                    "streamer_reaction", "gaming",
+                } else "auto"
+            ),
+            "speech_captions_enabled": not captions_off,
             "wide_framing_mode": self.wide_framing_mode,
             "punch_in_zoom": self.punch_in_zoom,
             "effects": self.effects.to_dict(),
@@ -287,7 +294,15 @@ class EditingDirector:
                 crest_ratio = max(sl) / max(0.05, med)
 
         # Select signature aesthetic matching content intent
-        if is_promo:
+        if cat == "cinema":
+            style = "none"
+            framing = "source_aspect"
+            punch = False
+            hook_style = "none"
+            hook_dur = 0.0
+            effects = EffectsConfig()
+            notes.append("Cinema/trailer preservation: native framing, zero forced podcast captions or layout")
+        elif is_promo:
             style = "minimalist"
             framing = "single_speaker"
             punch = False
@@ -408,7 +423,8 @@ class EditingDirector:
         )
         professional_dialogue = (
             template is None and not eff_final.preserve_original_edit
-            and (style != "gaming") and (moment is not None or cat in {"podcast", "interview", "streamer_vod", "storytelling"})
+            and style not in {"gaming", "none"} and cat != "cinema"
+            and (moment is not None or cat in {"podcast", "interview", "streamer_vod", "storytelling"})
         )
         if professional_dialogue:
             if cat == "interview" and style == "studio_podcast" and 0 < wps < 2.5:
@@ -464,3 +480,58 @@ class EditingDirector:
             professional_dialogue=professional_dialogue,
             dialogue_accents=dialogue_accents and sound_final.sound_design_enabled,
         )
+
+    def plan_cut_refinements(
+        self,
+        qc_report: dict[str, Any],
+        *,
+        trim_start: float,
+        trim_end: float,
+        words: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Translate rendered cut-boundary QC diagnostics into deterministic planner refinements."""
+        new_start = float(trim_start)
+        new_end = float(trim_end)
+        notes: list[str] = []
+        style_patches: dict[str, Any] = {}
+        issues = qc_report.get("issues") or []
+        src_words = words or []
+
+        for issue in issues:
+            code = str(issue.get("code") or "")
+            t_sec = issue.get("time_sec")
+            if code == "abrupt_trim_start" and src_words:
+                for w in src_words:
+                    ws, we = float(w.get("start", 0.0)), float(w.get("end", 0.0))
+                    if (ws + 0.05) < new_start < (we - 0.05):
+                        new_start = max(0.0, round(ws - 0.06, 3))
+                        notes.append(f"Shifted trim_start to clean pre-word breath ({new_start:.2f}s).")
+                        break
+            elif code == "abrupt_trim_end" and src_words:
+                for w in src_words:
+                    ws, we = float(w.get("start", 0.0)), float(w.get("end", 0.0))
+                    if (ws + 0.05) < new_end < (we - 0.05):
+                        new_end = round(we + 0.12, 3)
+                        notes.append(f"Extended trim_end past trailing word '{w.get('word', '')}' ({new_end:.2f}s).")
+                        break
+            elif code == "weak_opening_audio" and src_words:
+                first_w = next((w for w in src_words if float(w.get("start", 0.0)) >= new_start + 0.5), None)
+                if first_w and float(first_w["start"]) - new_start > 1.2:
+                    new_start = round(float(first_w["start"]) - 0.18, 3)
+                    notes.append(f"Tightened silent opening lead to {new_start:.2f}s.")
+            elif code == "low_caption_contrast":
+                style_patches["caption_auto_contrast"] = True
+                notes.append("Enabled automatic caption contrast enhancement.")
+            elif code == "face_caption_overlap":
+                style_patches["subtitle_position_y_pct"] = 0.81
+                notes.append("Lowered caption lane to 81% to clear detected face.")
+            elif code == "cut_audio_step" and t_sec is not None:
+                style_patches["boundary_audio_fade_sec"] = 0.035
+                notes.append(f"Requested 35ms boundary crossfade near {float(t_sec):.2f}s.")
+
+        return {
+            "trim_start_sec": new_start,
+            "trim_end_sec": new_end,
+            "style_patches": style_patches,
+            "applied_notes": notes,
+        }
