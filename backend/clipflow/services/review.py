@@ -103,7 +103,81 @@ class ReviewService:
             data["source_words"] = source_words
             return data
 
-    def update_clip(self, clip_id: int, updates: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _extract_history_and_clean_style(raw_json: str | None) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
+        try:
+            parsed = json.loads(raw_json or "{}")
+            if not isinstance(parsed, dict):
+                parsed = {}
+        except Exception:
+            parsed = {}
+        raw_hist = parsed.pop("_history", None)
+        hist = {
+            "undo": list(raw_hist.get("undo", [])) if isinstance(raw_hist, dict) else [],
+            "redo": list(raw_hist.get("redo", [])) if isinstance(raw_hist, dict) else [],
+        }
+        return hist, parsed
+
+    @classmethod
+    def _capture_clip_snapshot(cls, clip: Clip) -> dict[str, Any]:
+        _, clean_style = cls._extract_history_and_clean_style(getattr(clip, "style_overrides_json", None))
+        return {
+            "trim_start_sec": clip.trim_start_sec,
+            "trim_end_sec": clip.trim_end_sec,
+            "crop_mode": clip.crop_mode,
+            "crop_x_bias": clip.crop_x_bias,
+            "remove_silence": clip.remove_silence,
+            "disclosure_text_override": clip.disclosure_text_override,
+            "captions_override_json": clip.captions_override_json,
+            "template_id": clip.template_id,
+            "campaign_id": clip.campaign_id,
+            "platform_target": getattr(clip, "platform_target", "universal_vertical"),
+            "render_quality": getattr(clip, "render_quality", "final"),
+            "hook_text": getattr(clip, "hook_text", None),
+            "hook_style": getattr(clip, "hook_style", "animated_headline"),
+            "hook_duration_sec": getattr(clip, "hook_duration_sec", 2.5),
+            "style_overrides": clean_style,
+        }
+
+    @staticmethod
+    def _encode_style_with_history(clean_style: dict[str, Any], hist: dict[str, list[dict[str, Any]]]) -> str | None:
+        payload = dict(clean_style)
+        if hist.get("undo") or hist.get("redo"):
+            payload["_history"] = {
+                "undo": hist.get("undo", [])[-25:],
+                "redo": hist.get("redo", [])[-25:],
+            }
+        return json.dumps(payload, sort_keys=True) if payload else None
+
+    @classmethod
+    def _apply_clip_snapshot(cls, clip: Clip, snap: dict[str, Any], hist: dict[str, list[dict[str, Any]]]) -> None:
+        clip.trim_start_sec = float(snap["trim_start_sec"])
+        clip.trim_end_sec = float(snap["trim_end_sec"])
+        clip.crop_mode = str(snap["crop_mode"])
+        clip.crop_x_bias = float(snap["crop_x_bias"])
+        clip.remove_silence = bool(snap["remove_silence"])
+        clip.disclosure_text_override = snap.get("disclosure_text_override")
+        clip.captions_override_json = snap.get("captions_override_json")
+        clip.template_id = snap.get("template_id")
+        clip.campaign_id = snap.get("campaign_id")
+        clip.platform_target = str(snap.get("platform_target") or "universal_vertical")
+        clip.render_quality = str(snap.get("render_quality") or "final")
+        clip.hook_text = snap.get("hook_text")
+        clip.hook_style = str(snap.get("hook_style") or "animated_headline")
+        clip.hook_duration_sec = float(snap.get("hook_duration_sec") or 2.5)
+        clip.style_overrides_json = cls._encode_style_with_history(dict(snap.get("style_overrides") or {}), hist)
+        clip.render_status = "draft"
+        clip.output_video_path = None
+        clip.thumbnail_path = None
+        clip.rendered_width = clip.rendered_height = None
+        clip.encoder_used = None
+        clip.rendered_duration_sec = None
+        clip.review_status = "pending_review"
+        clip.compliance_status = "unchecked"
+        clip.approved_by = None
+        clip.approved_at = None
+
+    def update_clip(self, clip_id: int, updates: dict[str, Any], *, record_history: bool = True) -> dict[str, Any]:
         structural_fields = {
             "trim_start_sec",
             "trim_end_sec",
@@ -114,6 +188,15 @@ class ReviewService:
             "captions_override",
             "template_id",
             "campaign_id",
+            "platform_target",
+            "render_quality",
+            "broll_path",
+            "broll_start_sec",
+            "broll_end_sec",
+            "hook_text",
+            "hook_style",
+            "hook_duration_sec",
+            "style_overrides",
         }
         changed_structural = False
         changed_metadata = False
@@ -126,6 +209,8 @@ class ReviewService:
             EditorService.guard_distribution_edit(session, clip_id)
             if clip.render_status == "rendering":
                 raise ValueError("Wait for the active render before editing this clip.")
+            hist, clean_style_before = self._extract_history_and_clean_style(getattr(clip, "style_overrides_json", None))
+            pre_snapshot = self._capture_clip_snapshot(clip)
             timeline_changed = any(
                 key in updates and updates[key] is not None and updates[key] != getattr(clip, key)
                 for key in ("trim_start_sec", "trim_end_sec", "remove_silence", "template_id")
@@ -133,7 +218,23 @@ class ReviewService:
             if timeline_changed:
                 clip.captions_override_json = None
             for key, val in updates.items():
-                if val is None and key not in ("disclosure_text_override", "campaign_id", "template_id"):
+                if val is None and key not in (
+                    "disclosure_text_override",
+                    "campaign_id",
+                    "template_id",
+                    "broll_path",
+                    "broll_start_sec",
+                    "broll_end_sec",
+                    "hook_text",
+                    "style_overrides",
+                ):
+                    continue
+                if key == "style_overrides":
+                    clean_val = {k: v for k, v in (val or {}).items() if k != "_history"} if val else {}
+                    if clean_val != clean_style_before:
+                        clip.style_overrides_json = self._encode_style_with_history(clean_val, hist)
+                        clean_style_before = clean_val
+                        changed_structural = True
                     continue
                 if key == "hashtags":
                     tags = [str(h).strip() for h in val if str(h).strip()]
@@ -145,6 +246,12 @@ class ReviewService:
                     if val != json.loads(clip.captions_override_json or "[]"):
                         clip.captions_override_json = json.dumps(val, ensure_ascii=False)
                         changed_structural = True
+                elif key == "compliance_attestations":
+                    att = {str(k): bool(v) for k, v in dict(val or {}).items()}
+                    old_att = json.loads(getattr(clip, "compliance_attestations_json", "{}") or "{}")
+                    if att != old_att:
+                        clip.compliance_attestations_json = json.dumps(att)
+                        changed_metadata = True
                 elif hasattr(clip, key):
                     if getattr(clip, key) != val and key in structural_fields:
                         changed_structural = True
@@ -158,6 +265,11 @@ class ReviewService:
             if clip.trim_start_sec < 0 or clip.trim_end_sec > src.duration_sec + 0.001:
                 raise ValueError("Trim must lie inside the source duration.")
             if changed_structural:
+                if record_history:
+                    hist["undo"].append(pre_snapshot)
+                    hist["undo"] = hist["undo"][-25:]
+                    hist["redo"] = []
+                    clip.style_overrides_json = self._encode_style_with_history(clean_style_before, hist)
                 clip.render_status = "draft"
                 clip.output_video_path = None
                 clip.thumbnail_path = None
@@ -174,8 +286,51 @@ class ReviewService:
             session.refresh(clip)
             return EditorService.serialize_clip(clip)
 
-    def validate_compliance(self, clip_id: int, user_country: str = "US", *, transaction=None) -> dict[str, Any]:
+    def undo_clip_edit(self, clip_id: int) -> dict[str, Any]:
+        with self.db.session(immediate=True) as session:
+            clip = session.get(Clip, clip_id)
+            if not clip:
+                raise KeyError(f"Clip {clip_id} not found.")
+            EditorService.guard_distribution_edit(session, clip_id)
+            hist, _ = self._extract_history_and_clean_style(getattr(clip, "style_overrides_json", None))
+            if not hist["undo"]:
+                raise ValueError("Nothing left to undo on this clip.")
+            current_snap = self._capture_clip_snapshot(clip)
+            prev_snap = hist["undo"].pop()
+            hist["redo"].append(current_snap)
+            self._apply_clip_snapshot(clip, prev_snap, hist)
+            session.flush()
+            session.refresh(clip)
+            return EditorService.serialize_clip(clip)
+
+    def redo_clip_edit(self, clip_id: int) -> dict[str, Any]:
+        with self.db.session(immediate=True) as session:
+            clip = session.get(Clip, clip_id)
+            if not clip:
+                raise KeyError(f"Clip {clip_id} not found.")
+            EditorService.guard_distribution_edit(session, clip_id)
+            hist, _ = self._extract_history_and_clean_style(getattr(clip, "style_overrides_json", None))
+            if not hist["redo"]:
+                raise ValueError("Nothing left to redo on this clip.")
+            current_snap = self._capture_clip_snapshot(clip)
+            next_snap = hist["redo"].pop()
+            hist["undo"].append(current_snap)
+            self._apply_clip_snapshot(clip, next_snap, hist)
+            session.flush()
+            session.refresh(clip)
+            return EditorService.serialize_clip(clip)
+
+    def validate_compliance(
+        self,
+        clip_id: int,
+        user_country: str | None = None,
+        *,
+        creator_country: str = "IN",
+        audience_country: str = "GLOBAL",
+        transaction=None,
+    ) -> dict[str, Any]:
         checks: list[dict[str, str]] = []
+        eff_creator = (user_country or creator_country or "IN").upper().strip()
         with (nullcontext(transaction) if transaction is not None else self.db.session(immediate=True)) as session:
             clip = session.get(Clip, clip_id)
             if not clip:
@@ -205,6 +360,16 @@ class ReviewService:
                         "message": f"Source permission verified ({src.ownership_type}).",
                     })
 
+                if getattr(src, "transcription_reliability", "unknown") == "unreliable" and not clip.captions_override_json:
+                    checks.append({
+                        "rule_id": "transcript_reliability",
+                        "severity": "warning",
+                        "message": (
+                            "Source transcript reliability is low; automatic captions and hooks were withheld. "
+                            "Verify audio language or supply edited captions before publishing."
+                        ),
+                    })
+
             # 2. Rendered output check
             video_exists = bool(clip.output_video_path and Path(clip.output_video_path).exists())
             if clip.render_status != "rendered" or not video_exists:
@@ -220,19 +385,24 @@ class ReviewService:
                     "message": f"Rendered video present ({clip.rendered_width}x{clip.rendered_height}, {clip.rendered_duration_sec}s).",
                 })
 
-            # 3. Vertical 9:16 resolution check
+            # 3. Vertical 9:16 resolution & final quality check (block draft previews from approval)
             if video_exists:
-                if clip.rendered_width == 1080 and clip.rendered_height == 1920:
+                is_draft = getattr(clip, "render_quality", "final") == "draft"
+                if clip.rendered_width == 1080 and clip.rendered_height == 1920 and not is_draft:
                     checks.append({
                         "rule_id": "vertical_format",
                         "severity": "pass",
-                        "message": "Verified 1080x1920 (9:16) vertical output.",
+                        "message": "Verified final 1080x1920 (9:16) vertical output.",
                     })
                 else:
                     checks.append({
                         "rule_id": "vertical_format",
                         "severity": "error",
-                        "message": f"Output resolution is {clip.rendered_width}x{clip.rendered_height}, expected 1080x1920.",
+                        "message": (
+                            f"Output is a draft preview ({clip.rendered_width}x{clip.rendered_height}); run a final 1080x1920 render before approval."
+                            if is_draft
+                            else f"Output resolution is {clip.rendered_width}x{clip.rendered_height}, expected 1080x1920."
+                        ),
                     })
 
             eff_dur = float(clip.rendered_duration_sec or (clip.trim_end_sec - clip.trim_start_sec))
@@ -249,7 +419,12 @@ class ReviewService:
                     pass
 
             if campaign is not None:
-                c_eval = evaluate_campaign_metrics(campaign, user_country=user_country)
+                c_eval = evaluate_campaign_metrics(
+                    campaign,
+                    user_country=user_country,
+                    creator_country=eff_creator,
+                    audience_country=audience_country,
+                )
                 if not c_eval["eligible_for_user"]:
                     checks.append({
                         "rule_id": "campaign_active_eligible",
@@ -260,7 +435,10 @@ class ReviewService:
                     checks.append({
                         "rule_id": "campaign_active_eligible",
                         "severity": "pass",
-                        "message": f"Campaign '{campaign.title}' is active and eligible in {user_country}.",
+                        "message": (
+                            f"Campaign '{campaign.title}' is active and eligible "
+                            f"(creator={eff_creator}, audience={audience_country})."
+                        ),
                     })
 
                 if eff_dur < campaign.min_clip_duration_sec or eff_dur > campaign.max_clip_duration_sec:
@@ -333,6 +511,110 @@ class ReviewService:
                         "severity": "pass",
                         "message": "No forbidden campaign words detected.",
                     })
+
+                attestations = json.loads(getattr(clip, "compliance_attestations_json", "{}") or "{}")
+                unverified_fields = [
+                    str(f).strip()
+                    for f in json.loads(getattr(campaign, "unverified_fields_json", "[]") or "[]")
+                    if str(f).strip()
+                ]
+                pending_unverified = [
+                    f for f in unverified_fields if not (attestations.get(f) or attestations.get(f"verified_{f}"))
+                ]
+                if pending_unverified:
+                    checks.append({
+                        "rule_id": "unverified_campaign_terms",
+                        "severity": "error",
+                        "message": (
+                            "Campaign contains unverified requirements ("
+                            + ", ".join(pending_unverified)
+                            + "); verify campaign page and attest explicitly before approval."
+                        ),
+                    })
+
+                aspect_req = (campaign.aspect_ratio or "").strip().lower()
+                if aspect_req in {"", "unknown", "tbd", "unverified"}:
+                    checks.append({
+                        "rule_id": "aspect_ratio",
+                        "severity": "error",
+                        "message": "Campaign aspect ratio requirement is unknown or unverified.",
+                    })
+
+                music_policy = (campaign.music_policy or "").strip().lower()
+                style_ov_chk = json.loads(getattr(clip, "style_overrides_json", "") or "{}") if getattr(clip, "style_overrides_json", None) else {}
+                snd_chk = style_ov_chk.get("sound_design") or style_ov_chk.get("sound") or {}
+                if music_policy == "original_only" and snd_chk.get("background_music_path"):
+                    checks.append({
+                        "rule_id": "music_prohibited_by_campaign",
+                        "severity": "error",
+                        "message": "Added background music configured, but campaign requires original audio only.",
+                    })
+                if music_policy in {"", "unknown", "tbd", "unverified"}:
+                    checks.append({
+                        "rule_id": "music_policy",
+                        "severity": "error",
+                        "message": "Campaign music policy is unknown or unverified; verify before approval.",
+                    })
+                elif attestations.get("music_policy"):
+                    checks.append({
+                        "rule_id": "music_policy",
+                        "severity": "pass",
+                        "message": f"Creator attested music policy compliance ({campaign.music_policy}).",
+                    })
+                else:
+                    checks.append({
+                        "rule_id": "music_policy",
+                        "severity": "warning",
+                        "message": f"Music policy '{campaign.music_policy}' is unverified automatically; confirm audio compliance.",
+                    })
+
+                if not campaign.watermark_allowed:
+                    if attestations.get("no_watermarks"):
+                        checks.append({
+                            "rule_id": "watermark_policy",
+                            "severity": "pass",
+                            "message": "Creator attested clip has no prohibited third-party watermarks.",
+                        })
+                    else:
+                        checks.append({
+                            "rule_id": "watermark_policy",
+                            "severity": "warning",
+                            "message": "Campaign prohibits watermarks — manually confirm no platform/source watermarks remain.",
+                        })
+
+                for field_name, label in (
+                    ("footage_rules", "Footage rules"),
+                    ("editing_rules", "Editing rules"),
+                    ("eligibility_requirements", "Eligibility requirements"),
+                ):
+                    text_val = (getattr(campaign, field_name, "") or "").strip()
+                    if text_val:
+                        # Automatic guardrail check: disallow configured B-roll when footage rules forbid outside footage
+                        if (
+                            field_name == "footage_rules"
+                            and getattr(clip, "broll_path", None)
+                            and any(p in text_val.lower() for p in ("no outside footage", "no external footage", "no b-roll", "no broll", "no stock"))
+                        ):
+                            checks.append({
+                                "rule_id": "broll_prohibited_by_campaign",
+                                "severity": "error",
+                                "message": "B-roll asset attached, but campaign footage rules forbid external/stock footage.",
+                            })
+                        if attestations.get(field_name):
+                            checks.append({
+                                "rule_id": field_name,
+                                "severity": "pass",
+                                "message": f"{label} attested by creator: {text_val[:120]}",
+                            })
+                        else:
+                            checks.append({
+                                "rule_id": field_name,
+                                "severity": "error",
+                                "message": (
+                                    f"{label} require manual verification and cannot auto-pass: "
+                                    f"'{text_val[:140]}'. Attest '{field_name}' to confirm compliance."
+                                ),
+                            })
             else:
                 if eff_dur < 5.0 or eff_dur > 180.0:
                     checks.append({
@@ -348,6 +630,7 @@ class ReviewService:
                     })
 
             has_errors = any(c["severity"] == "error" for c in checks)
+            warning_rules = [c["rule_id"] for c in checks if c["severity"] == "warning"]
             clip.compliance_status = "failed" if has_errors else "passed"
             clip.compliance_results_json = json.dumps(checks)
             session.flush()
@@ -356,6 +639,7 @@ class ReviewService:
             "clip_id": clip_id,
             "compliance_status": "failed" if has_errors else "passed",
             "passed": not has_errors,
+            "unverified_warnings": warning_rules,
             "checks": checks,
         }
 
@@ -365,10 +649,29 @@ class ReviewService:
         *,
         approved_by: str = "creator",
         review_notes: str = "",
-        user_country: str = "US",
+        user_country: str | None = None,
+        creator_country: str = "IN",
+        audience_country: str = "GLOBAL",
+        attestations: dict[str, bool] | None = None,
     ) -> dict[str, Any]:
+        eff_creator = (user_country or creator_country or "IN").upper().strip()
         with self.db.session(immediate=True) as session:
-            validation = self.validate_compliance(clip_id, user_country=user_country, transaction=session)
+            clip = session.get(Clip, clip_id)
+            if not clip:
+                raise KeyError(f"Clip {clip_id} not found.")
+            if attestations:
+                existing_att = json.loads(getattr(clip, "compliance_attestations_json", "{}") or "{}")
+                for k, v in attestations.items():
+                    existing_att[str(k)] = bool(v)
+                clip.compliance_attestations_json = json.dumps(existing_att)
+                session.flush()
+            validation = self.validate_compliance(
+                clip_id,
+                user_country=user_country,
+                creator_country=eff_creator,
+                audience_country=audience_country,
+                transaction=session,
+            )
             if not validation["passed"]:
                 errors = [c["message"] for c in validation["checks"] if c["severity"] == "error"]
                 raise ValueError(f"Clip failed compliance validation and cannot be approved: {'; '.join(errors)}")
@@ -379,7 +682,12 @@ class ReviewService:
             campaign = session.get(Campaign, clip.campaign_id) if clip.campaign_id else None
             expected_payout = 0.0
             if campaign is not None:
-                c_eval = evaluate_campaign_metrics(campaign, user_country=user_country)
+                c_eval = evaluate_campaign_metrics(
+                    campaign,
+                    user_country=user_country,
+                    creator_country=eff_creator,
+                    audience_country=audience_country,
+                )
                 expected_payout = float(c_eval["expected_net_per_clip_usd"])
 
             clip.review_status = "approved"
@@ -391,7 +699,12 @@ class ReviewService:
             session.refresh(clip)
             return EditorService.serialize_clip(clip)
 
-    def reject_clip(self, clip_id: int, review_notes: str = "") -> dict[str, Any]:
+    def reject_clip(
+        self,
+        clip_id: int,
+        review_notes: str = "",
+        rejection_reason: str = "",
+    ) -> dict[str, Any]:
         with self.db.session(immediate=True) as session:
             clip = session.get(Clip, clip_id)
             if not clip:
@@ -401,6 +714,10 @@ class ReviewService:
             clip.approved_by = None
             clip.approved_at = None
             clip.review_notes = review_notes
+            if rejection_reason:
+                clip.rejection_reason = rejection_reason
+            elif review_notes:
+                clip.rejection_reason = review_notes
             session.flush()
             session.refresh(clip)
             return EditorService.serialize_clip(clip)

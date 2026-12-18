@@ -1,0 +1,9 @@
+{
+  "name": "clipflow-local-graphics",
+  "private": true,
+  "description": "Optional isolated caption rasterizer",
+  "dependencies": {
+    "playwright-core": "1.65.2",
+    "three": "^0.187.0"
+  }
+}

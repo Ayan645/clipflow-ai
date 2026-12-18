@@ -12,12 +12,14 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 from typing import Any
 from urllib.parse import urlparse
 
 import httpx
 from sqlalchemy import select
 
+from clipflow.core.browser_graphics import render_environment
 from clipflow.config import Settings
 from clipflow.db.database import DatabaseManager
 from clipflow.db.models import SourceMedia, TranscriptSegment
@@ -36,6 +38,15 @@ class MediaProbeInfo:
     video_codec: str
     audio_codec: str
     has_audio: bool
+    color_space: str = ""
+    color_transfer: str = ""
+    color_primaries: str = ""
+    pix_fmt: str = ""
+    is_hdr: bool = False
+    audio_language: str | None = None
+    audio_stream_index: int | None = None
+    audio_channels: int = 0
+    video_stream_index: int | None = None
 
 
 @contextmanager
@@ -105,15 +116,25 @@ def probe_media(path: Path, ffprobe_path: str | None = None) -> MediaProbeInfo:
         str(path),
     ]
     try:
-        out = subprocess.check_output(cmd, text=True, timeout=20)
+        with tempfile.TemporaryDirectory() as scratch:
+            out = subprocess.check_output(cmd, text=True, timeout=20, env=render_environment(scratch))
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         raise ValueError("Unable to read this video. Check its container and file integrity.") from exc
     data = json.loads(out)
     streams = data.get("streams", [])
     fmt = data.get("format", {})
 
-    v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
-    a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    video_streams = [s for s in streams if s.get("codec_type") == "video"]
+    v_stream = next(
+        (s for s in video_streams if not (s.get("disposition") or {}).get("attached_pic")),
+        video_streams[0] if video_streams else None,
+    )
+    # Match FFmpeg automatic audio selection, which prefers the most channels
+    # and breaks ties by stream order. This also matches existing WAV caches.
+    a_stream = max(
+        (s for s in streams if s.get("codec_type") == "audio"),
+        key=lambda stream: int(stream.get("channels") or 0), default=None,
+    )
 
     duration = float(fmt.get("duration") or (v_stream or {}).get("duration") or (a_stream or {}).get("duration") or 0.0)
     width = int((v_stream or {}).get("width") or 0)
@@ -127,6 +148,13 @@ def probe_media(path: Path, ffprobe_path: str | None = None) -> MediaProbeInfo:
     fps = _parse_fps((v_stream or {}).get("avg_frame_rate") or (v_stream or {}).get("r_frame_rate"))
     v_codec = str((v_stream or {}).get("codec_name") or "")
     a_codec = str((a_stream or {}).get("codec_name") or "")
+    color_space = str((v_stream or {}).get("color_space") or "").lower()
+    color_transfer = str((v_stream or {}).get("color_transfer") or "").lower()
+    color_primaries = str((v_stream or {}).get("color_primaries") or "").lower()
+    pix_fmt = str((v_stream or {}).get("pix_fmt") or "").lower()
+    is_hdr = color_transfer in {"smpte2084", "arib-std-b67"}
+    if color_transfer in {"", "unknown", "unspecified"}:
+        is_hdr = color_primaries == "bt2020"
     return MediaProbeInfo(
         duration_sec=duration,
         width=width,
@@ -135,6 +163,16 @@ def probe_media(path: Path, ffprobe_path: str | None = None) -> MediaProbeInfo:
         video_codec=v_codec,
         audio_codec=a_codec,
         has_audio=a_stream is not None,
+        color_space=color_space,
+        color_transfer=color_transfer,
+        color_primaries=color_primaries,
+        pix_fmt=pix_fmt,
+        is_hdr=is_hdr,
+        audio_language=(a_stream or {}).get("tags", {}).get("language"),
+        audio_stream_index=(int(a_stream["index"]) if a_stream and "index" in a_stream else None),
+        audio_channels=int((a_stream or {}).get("channels") or 0),
+        video_stream_index=(int(v_stream["index"]) if not (v_stream.get("disposition") or {}).get("attached_pic")
+                            and "index" in v_stream else None),
     )
 
 
@@ -152,6 +190,8 @@ def extract_audio_wav(source_path: Path, dest_wav_path: Path, ffmpeg_path: str |
         cmd = [
             ffmpeg,
             "-y",
+            "-protocol_whitelist", "file,pipe",
+            "-format_whitelist", "mov,matroska,webm,avi",
             "-i", str(source_path),
             "-vn", "-af", "aresample=async=1:first_pts=0",
             "-ac", "1",
@@ -159,7 +199,8 @@ def extract_audio_wav(source_path: Path, dest_wav_path: Path, ffmpeg_path: str |
             "-c:a", "pcm_s16le",
             str(tmp_wav),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        with tempfile.TemporaryDirectory() as scratch:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=render_environment(scratch))
         if proc.returncode != 0:
             if tmp_wav.exists():
                 tmp_wav.unlink(missing_ok=True)
@@ -178,6 +219,10 @@ def serialize_source(source: SourceMedia, segments_count: int = 0) -> dict[str, 
         allowed_campaigns = json.loads(source.allowed_campaign_ids_json or "[]")
     except Exception:
         allowed_campaigns = []
+    try:
+        diagnostics = json.loads(getattr(source, "transcription_diagnostics_json", "{}") or "{}")
+    except Exception:
+        diagnostics = {}
     return {
         "id": source.id,
         "title": source.title,
@@ -194,6 +239,13 @@ def serialize_source(source: SourceMedia, segments_count: int = 0) -> dict[str, 
         "video_codec": source.video_codec,
         "audio_codec": source.audio_codec,
         "has_audio": source.has_audio,
+        "color_space": source.color_space,
+        "color_transfer": source.color_transfer,
+        "color_primaries": source.color_primaries,
+        "pix_fmt": source.pix_fmt,
+        "is_hdr": source.is_hdr,
+        "language_hint": source.language_hint,
+        "container_language_hint": getattr(source, "container_language_hint", None),
         "ownership_type": source.ownership_type,
         "rights_holder": source.rights_holder,
         "license_reference": source.license_reference,
@@ -206,6 +258,8 @@ def serialize_source(source: SourceMedia, segments_count: int = 0) -> dict[str, 
         "transcription_status": source.transcription_status,
         "whisper_model_used": source.whisper_model_used,
         "language": source.language,
+        "transcription_reliability": getattr(source, "transcription_reliability", "unknown"),
+        "transcription_diagnostics": diagnostics,
         "segments_count": segments_count,
         "created_at": source.created_at.isoformat(),
         "updated_at": source.updated_at.isoformat(),
@@ -250,10 +304,18 @@ class IngestionService:
                 .where(TranscriptSegment.source_id == source_id)
                 .order_by(TranscriptSegment.segment_index.asc())
             ).all()
+            try:
+                diagnostics = json.loads(getattr(src, "transcription_diagnostics_json", "{}") or "{}")
+            except Exception:
+                diagnostics = {}
             return {
                 "source_id": source_id,
                 "transcription_status": src.transcription_status,
                 "language": src.language,
+                "language_hint": src.language_hint,
+                "container_language_hint": getattr(src, "container_language_hint", None),
+                "transcription_reliability": getattr(src, "transcription_reliability", "unknown"),
+                "transcription_diagnostics": diagnostics,
                 "whisper_model_used": src.whisper_model_used,
                 "segments": [
                     {
@@ -305,6 +367,7 @@ class IngestionService:
         copy_to_managed: bool = False,
         source_type: str = "local_file",
         source_url: str | None = None,
+        language_hint: str | None = None,
     ) -> dict[str, Any]:
         path = Path(file_path).expanduser().resolve()
         if not path.exists() or not path.is_file():
@@ -355,6 +418,13 @@ class IngestionService:
                 video_codec=probe.video_codec,
                 audio_codec=probe.audio_codec,
                 has_audio=probe.has_audio,
+                color_space=probe.color_space,
+                color_transfer=probe.color_transfer,
+                color_primaries=probe.color_primaries,
+                pix_fmt=probe.pix_fmt,
+                is_hdr=probe.is_hdr,
+                language_hint=language_hint,
+                container_language_hint=probe.audio_language,
                 ownership_type=ownership_type,
                 rights_holder=rights_holder,
                 license_reference=license_reference,
@@ -362,6 +432,7 @@ class IngestionService:
                 allowed_campaign_ids_json=json.dumps(allowed_campaign_ids or []),
                 permission_notes=permission_notes,
                 transcription_status="completed" if not probe.has_audio else "pending",
+                transcription_reliability="no_speech" if not probe.has_audio else "unknown",
             )
             session.add(src)
             session.flush()
@@ -382,6 +453,7 @@ class IngestionService:
         permission_verified: bool = False,
         allowed_campaign_ids: list[int] | None = None,
         permission_notes: str = "",
+        language_hint: str | None = None,
     ) -> dict[str, Any]:
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -419,6 +491,7 @@ class IngestionService:
                 permission_verified=permission_verified, allowed_campaign_ids=allowed_campaign_ids,
                 permission_notes=permission_notes, copy_to_managed=True,
                 source_type="campaign_download", source_url=url,
+                language_hint=language_hint,
             )
 
     def ensure_audio_cached(self, source_id: int) -> Path | None:

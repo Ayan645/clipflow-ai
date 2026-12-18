@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 
 from clipflow.api import (
     analytics,
+    autopilot,
     campaigns,
     clips,
     distribution,
@@ -78,6 +79,7 @@ def create_app(
 
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
     app.include_router(campaigns.router)
+    app.include_router(autopilot.router)
     app.include_router(sources.router)
     app.include_router(moments.router)
     app.include_router(templates.router)

@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "hook_text": "The opening move",
+  "hook_duration_sec": 1.1,
+  "subtitle_position_y_pct": 0.7,
+  "captions_override": [
+    {
+      "word": "Make",
+      "start": 0.18,
+      "end": 0.47
+    },
+    {
+      "word": "every",
+      "start": 0.47,
+      "end": 0.76
+    },
+    {
+      "word": "frame",
+      "start": 0.76,
+      "end": 1.12
+    },
+    {
+      "word": "count.",
+      "start": 1.12,
+      "end": 1.53
+    },
+    {
+      "word": "Start",
+      "start": 1.75,
+      "end": 2.01
+    },
+    {
+      "word": "with",
+      "start": 2.01,
+      "end": 2.25
+    },
+    {
+      "word": "motion.",
+      "start": 2.25,
+      "end": 2.85
+    }
+  ],
+  "plate_duration_sec": 3.0,
+  "source_ranges": [
+    [
+      0.0,
+      3.0
+    ]
+  ]
+}

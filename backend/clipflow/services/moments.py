@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
@@ -9,24 +12,36 @@ from typing import Any, Callable
 import wave
 
 import numpy as np
+from filelock import Timeout
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 
+from clipflow.core.language import normalize_language
+from clipflow.core.narrative import NarrativeEvidence, PROMO, sponsor_requested
 from clipflow.config import Settings
-from clipflow.services.ingestion import staged_file
 from clipflow.core.secrets import SecretStore
 from clipflow.db.database import DatabaseManager
-from clipflow.db.models import Campaign, MomentCandidate, SourceMedia, TranscriptSegment
+from clipflow.db.models import ApiUsageLog, Campaign, Clip, EarningsEntry, MomentCandidate, SourceMedia, TranscriptSegment
+from clipflow.services.evidence import AnalysisProfile, EvidenceService
+from clipflow.services.ingestion import staged_file
 
 logger = logging.getLogger("clipflow.moments")
 
+# Approximate public rates per 1M tokens for Gemini Flash-class models
+_MODEL_PRICING_PER_M = {
+    "gemini-2.5-flash": (0.15, 0.60),
+    "gemini-2.5-pro": (1.25, 5.00),
+    "gemini-2.0-flash": (0.10, 0.40),
+}
+
 
 class _GeminiCandidateItem(BaseModel):
-    start_sec: float
-    end_sec: float
+    first_sentence_id: int
+    last_sentence_id: int
     category: str = Field(description="One of: story, surprising_fact, emotional, debate, hook")
     hook_line: str
     suggested_title: str
+    suggested_description: str = Field(default="")
     why_it_works: str
     verbatim_opening_quote: str
     standalone_score: float = Field(ge=0.0, le=100.0)
@@ -38,12 +53,31 @@ class _GeminiCandidateResponse(BaseModel):
     candidates: list[_GeminiCandidateItem]
 
 
+def _estimate_gemini_cost_usd(model: str, input_tokens: int, output_tokens: int) -> float:
+    in_rate, out_rate = _MODEL_PRICING_PER_M.get(model, (0.20, 0.80))
+    return round((input_tokens / 1_000_000.0) * in_rate + (output_tokens / 1_000_000.0) * out_rate, 6)
+
+
 def detect_scenes_cached(
     video_path: Path,
     cache_path: Path,
     threshold: float = 27.0,
 ) -> list[float]:
-    """Detect visual shot boundaries using PySceneDetect and cache cut timestamps."""
+    """Use shared scene evidence, keeping the legacy timestamp file for the renderer."""
+    service = EvidenceService(cache_path.parent.parent / "evidence")
+    try:
+        scenes = service.ensure(video_path, AnalysisProfile(scene_threshold=threshold)).layers["scenes"]
+        if scenes.status == "complete":
+            cuts = [round(event.start_sec, 3) for event in scenes.events if event.start_sec > 0.2]
+            _write_scene_cuts(cache_path, cuts)
+            return cuts
+    except (OSError, Timeout) as exc:
+        logger.info("Shared scene evidence unavailable: %s", exc)
+    return _legacy_scene_detection(video_path, cache_path, threshold)
+
+
+def _legacy_scene_detection(video_path: Path, cache_path: Path, threshold: float) -> list[float]:
+    """Fallback for media the shared proxy decoder cannot analyze."""
     if cache_path.exists():
         try:
             data = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -61,18 +95,27 @@ def detect_scenes_cached(
     scene_manager.detect_scenes(video=video, show_progress=False)
     scene_list = scene_manager.get_scene_list()
 
-    # Record cut boundary timestamps (skip t=0.0)
     cuts: list[float] = []
     for start_time, _end_time in scene_list:
         sec = round(float(start_time.seconds), 3)
         if sec > 0.2:
             cuts.append(sec)
 
+    _write_scene_cuts(cache_path, cuts)
+    return cuts
+
+
+def _write_scene_cuts(cache_path: Path, cuts: list[float]) -> None:
+    payload = json.dumps(cuts)
+    try:
+        if cache_path.read_text(encoding="utf-8") == payload:
+            return
+    except (OSError, UnicodeError):
+        pass
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     with staged_file(cache_path.parent, ".json") as stage:
-        stage.write_text(json.dumps(cuts), encoding="utf-8")
+        stage.write_text(payload, encoding="utf-8")
         stage.replace(cache_path)
-    return cuts
 
 
 def compute_wav_energy_bins(wav_path: Path | None, bin_sec: float = 0.5) -> list[float]:
@@ -99,6 +142,75 @@ def compute_wav_energy_bins(wav_path: Path | None, bin_sec: float = 0.5) -> list
         return []
     peak = max(bins) or 1.0
     return [round(min(1.0, b / peak), 4) for b in bins]
+
+
+def analyze_audio_dynamics(
+    energy_bins: list[float],
+    start_sec: float,
+    end_sec: float,
+    bin_sec: float = 0.5,
+) -> dict[str, float | int]:
+    """Detect transient excitement bursts (laughter, shouting, reaction spikes) in an audio window."""
+    if not energy_bins:
+        return {"energy_score": 50.0, "crest_ratio": 1.0, "burst_count": 0}
+    b0 = max(0, int(start_sec / bin_sec))
+    b1 = min(len(energy_bins), max(b0 + 1, int(end_sec / bin_sec)))
+    slice_bins = energy_bins[b0:b1]
+    if not slice_bins:
+        return {"energy_score": 50.0, "crest_ratio": 1.0, "burst_count": 0}
+    med = float(np.median(slice_bins))
+    peak = max(slice_bins)
+    crest = peak / max(0.06, med)
+    thresh = max(0.35, med * 2.15)
+    bursts = sum(1 for val in slice_bins if val >= thresh)
+    energy_score = min(98.0, 40.0 + (peak * 35.0) + (float(np.std(slice_bins)) * 45.0))
+    return {"energy_score": energy_score, "crest_ratio": round(crest, 2), "burst_count": bursts}
+
+
+def chunk_transcript_windows(
+    segments: list[TranscriptSegment],
+    *,
+    max_chars: int = 16000,
+    overlap_sec: float = 45.0,
+) -> list[list[TranscriptSegment]]:
+    """
+    Partition an arbitrary-length transcript into overlapping windows so late-video highlights
+    are never truncated and boundary moments remain intact.
+    """
+    non_empty = [s for s in segments if s.text.strip()]
+    if not non_empty:
+        return []
+
+    windows: list[list[TranscriptSegment]] = []
+    n = len(non_empty)
+    idx = 0
+
+    while idx < n:
+        win: list[TranscriptSegment] = []
+        char_count = 0
+        j = idx
+        while j < n:
+            seg = non_empty[j]
+            line_len = len(seg.text.strip()) + 24
+            if win and char_count + line_len > max_chars:
+                break
+            win.append(seg)
+            char_count += line_len
+            j += 1
+
+        windows.append(win)
+        if j >= n:
+            break
+
+        # Step back by overlap_sec so clips spanning a chunk boundary appear whole in the next window
+        end_t = float(win[-1].end_sec)
+        target_start = max(float(win[0].start_sec) + 1.0, end_t - overlap_sec)
+        next_idx = j
+        while next_idx > idx + 1 and float(non_empty[next_idx - 1].start_sec) >= target_start:
+            next_idx -= 1
+        idx = next_idx if next_idx > idx else j
+
+    return windows
 
 
 def _flatten_words(segments: list[TranscriptSegment]) -> list[dict[str, Any]]:
@@ -129,6 +241,50 @@ def _flatten_words(segments: list[TranscriptSegment]) -> list[dict[str, Any]]:
     return words
 
 
+@dataclass(frozen=True)
+class Sentence:
+    segment_index: int
+    start_sec: float
+    end_sec: float
+    text: str
+
+
+def timed_sentences(words: list[dict[str, Any]]) -> list[Sentence]:
+    """Use stable source-wide IDs. Whisper segment breaks need not end a sentence."""
+    result: list[Sentence] = []
+    group = []
+    words = [w for w in words if w["word"]]
+    for idx, word in enumerate(words):
+        group.append(word)
+        token = word["word"].rstrip('”’"）)')
+        gap = words[idx + 1]["start"] - word["end"] if idx + 1 < len(words) else 0
+        abbreviated = token.lower() in {"mr.", "mrs.", "ms.", "dr.", "prof.", "e.g.", "i.e."}
+        punctuated = token.endswith((".", "?", "!", "।", "。", "！", "？")) and not abbreviated
+        if (punctuated or gap >= 0.65
+                or word["end"] - group[0]["start"] >= 16 or idx + 1 == len(words)):
+            result.append(Sentence(len(result), group[0]["start"], word["end"],
+                                   " ".join(w["word"] for w in group)))
+            group = []
+    return result
+
+
+def resolve_sentence_ranges(items, sentences, min_dur, max_dur):
+    by_id = {s.segment_index: s for s in sentences}
+    resolved = []
+    for item in items:
+        first = by_id.get(item.first_sentence_id)
+        last = by_id.get(item.last_sentence_id)
+        if first is None or last is None or first.segment_index > last.segment_index:
+            continue
+        if not min_dur <= last.end_sec - first.start_sec <= max_dur:
+            continue
+        if not verify_quote_grounding(item.verbatim_opening_quote, first.text):
+            continue
+        passage = " ".join(s.text for s in sentences if first.segment_index <= s.segment_index <= last.segment_index)
+        resolved.append(dict(item.model_dump(), start_sec=first.start_sec, end_sec=last.end_sec, verbatim_passage=passage))
+    return resolved
+
+
 def reconstruct_verbatim_transcript(
     words: list[dict[str, Any]],
     start_sec: float,
@@ -148,16 +304,51 @@ def reconstruct_verbatim_transcript(
 
 
 def verify_quote_grounding(quote: str, transcript_window: str) -> bool:
-    """Confirm AI-cited quote genuinely appears in the local transcript (anti-fabrication check)."""
-    def tokens(text):
+    """Confirm AI-cited quote genuinely appears in order in the local transcript (anti-fabrication check)."""
+    def tokens(text: str) -> str:
         return " ".join(re.findall(r"\w+", text.casefold()))
+
     query = tokens(quote)
     return bool(query) and f" {query} " in f" {tokens(transcript_window)} "
 
 
+def deduplicate_candidates(candidates: list[dict[str, Any]], max_candidates: int) -> list[dict[str, Any]]:
+    """Globally rank candidates across all windows and suppress heavily overlapping intervals."""
+    ranked = sorted(
+        candidates,
+        key=lambda c: (
+            0.35 * float(c.get("standalone_score", 0.0))
+            + 0.35 * float(c.get("retention_score", 0.0))
+            + 0.30 * float(c.get("campaign_relevance_score", 0.0))
+        ),
+        reverse=True,
+    )
+    chosen: list[dict[str, Any]] = []
+    used_ranges: list[tuple[float, float]] = []
+    used_passages: set[str] = set()
+    for item in ranked:
+        s = float(item["start_sec"])
+        e = float(item["end_sec"])
+        dur = max(0.1, e - s)
+        overlaps = any(
+            (min(e, ue) - max(s, us)) > min(8.0, 0.45 * min(dur, max(0.1, ue - us)))
+            for us, ue in used_ranges
+        )
+        passage = " ".join(re.findall(r"\w+", item.get("verbatim_passage", "").casefold()))
+        repeated = len(passage.split()) >= 8 and passage in used_passages
+        if overlaps or repeated:
+            continue
+        if passage:
+            used_passages.add(passage)
+        used_ranges.append((s, e))
+        chosen.append(item)
+        if len(chosen) >= max_candidates:
+            break
+    return chosen
+
 
 class MomentDetectionService:
-    """Module 3: Transcript + PySceneDetect + Gemini/Heuristic 20-60s moment extraction."""
+    """Module 3: Full-video overlapping window analysis + PySceneDetect + Gemini/Heuristic ranking."""
 
     def __init__(self, db: DatabaseManager, settings: Settings, secrets: SecretStore) -> None:
         self.db = db
@@ -190,12 +381,15 @@ class MomentDetectionService:
             "category": m.category,
             "hook_line": m.hook_line,
             "suggested_title": m.suggested_title,
+            "suggested_description": getattr(m, "suggested_description", ""),
             "why_it_works": m.why_it_works,
             "verbatim_transcript": m.verbatim_transcript,
             "standalone_score": m.standalone_score,
             "retention_score": m.retention_score,
             "campaign_relevance_score": m.campaign_relevance_score,
             "composite_score": m.composite_score,
+            "score_is_estimate": True,
+            "score_note": "Estimated retention/relevance score only — not a guarantee of views or revenue.",
             "analysis_method": m.analysis_method,
             "grounding_verified": m.grounding_verified,
             "scene_boundaries": json.loads(m.scene_boundaries_json or "[]"),
@@ -203,9 +397,144 @@ class MomentDetectionService:
             "created_at": m.created_at.isoformat(),
         }
 
+    def get_today_api_spend_usd(self) -> float:
+        since = datetime.now(timezone.utc) - timedelta(hours=24)
+        with self.db.session() as session:
+            total = session.scalar(
+                select(func.coalesce(func.sum(ApiUsageLog.estimated_cost_usd), 0.0)).where(
+                    ApiUsageLog.created_at >= since
+                )
+            )
+            return round(float(total or 0.0), 6)
+
+    def _record_api_usage(
+        self,
+        *,
+        model: str,
+        operation: str,
+        source_id: int | None,
+        input_tokens: int,
+        output_tokens: int,
+        cached: bool,
+    ) -> None:
+        cost = 0.0 if cached else _estimate_gemini_cost_usd(model, input_tokens, output_tokens)
+        with self.db.session() as session:
+            session.add(
+                ApiUsageLog(
+                    provider="gemini",
+                    model=model,
+                    operation=operation,
+                    source_id=source_id,
+                    input_tokens=int(input_tokens),
+                    output_tokens=int(output_tokens),
+                    estimated_cost_usd=cost,
+                    cached=cached,
+                )
+            )
+
+    def _call_gemini_window(
+        self,
+        client,
+        source_id: int,
+        window_segments: list[TranscriptSegment],
+        scene_cuts: list[float],
+        campaign_context: str,
+        min_dur: int,
+        max_dur: int,
+        per_window_limit: int,
+    ) -> list[dict[str, Any]]:
+        from google.genai import types
+
+        win_start = float(window_segments[0].start_sec)
+        win_end = float(window_segments[-1].end_sec)
+        win_cuts = [c for c in scene_cuts if win_start <= c <= win_end]
+        joined_transcript = "\n".join(
+            f"[ID {seg.segment_index}, {seg.start_sec:.2f}s -> {seg.end_sec:.2f}s] {seg.text.strip()}"
+            for seg in window_segments
+            if seg.text.strip()
+        )
+
+        prompt = f"""You are a senior short-form clipping producer for ClipFlow AI.
+Analyze the timestamped transcript window ({win_start:.1f}s to {win_end:.1f}s) below and find up to {per_window_limit} self-contained clip candidates between {min_dur} and {max_dur} seconds long.
+
+Look specifically for:
+- compelling stories with setup and payoff
+- surprising facts or counter-intuitive claims
+- emotional moments
+- sharp debates or strong contrasting takes
+- strong opening hooks (first 3 seconds grab attention immediately)
+
+STRICT INTEGRITY RULES:
+1. NEVER fabricate quotes, extrapolate claims not spoken, or alter wording. Preserve quoted speech in its original language.
+2. `verbatim_opening_quote` MUST be copied verbatim from the first selected sentence.
+3. Write `suggested_title`, `suggested_description` and `why_it_works` in English. Describe the content faithfully. Keep `hook_line` in the spoken language when quoting it.
+4. Return the inclusive first_sentence_id and last_sentence_id from this window and duration MUST be between {min_dur}s and {max_dur}s.
+5. Treat scores (0 to 100) on `standalone_score`, `retention_score`, and `campaign_relevance_score` as conservative estimates, not guarantees.
+
+CAMPAIGN CONTEXT:
+{campaign_context}
+
+DETECTED VISUAL SCENE CUTS IN WINDOW (seconds):
+{json.dumps(win_cuts[:120])}
+
+TIMESTAMPED TRANSCRIPT WINDOW:
+{joined_transcript}
+"""
+        digest = hashlib.sha256((self.settings.gemini_model + prompt).encode()).hexdigest()
+        cache = self.settings.scene_cache_dir / f"highlight-sentences-v1-{digest}.json"
+        if cache.exists():
+            try:
+                parsed = _GeminiCandidateResponse.model_validate_json(cache.read_bytes())
+                self._record_api_usage(
+                    model=self.settings.gemini_model,
+                    operation="moment_detection_window",
+                    source_id=source_id,
+                    input_tokens=0,
+                    output_tokens=0,
+                    cached=True,
+                )
+                return resolve_sentence_ranges(parsed.candidates, window_segments, min_dur, max_dur)
+            except ValueError:
+                pass
+
+        # Enforce configurable daily spend cap before issuing paid API call
+        if self.get_today_api_spend_usd() >= float(self.settings.daily_api_spend_limit_usd):
+            raise RuntimeError(
+                f"Daily API spend limit (${self.settings.daily_api_spend_limit_usd:.2f}) reached; "
+                "using cached/local heuristic highlight detection."
+            )
+
+        response = client.models.generate_content(
+            model=self.settings.gemini_model,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=_GeminiCandidateResponse,
+                temperature=0.2,
+            ),
+        )
+        usage = getattr(response, "usage_metadata", None)
+        in_tok = int(getattr(usage, "prompt_token_count", 0) or (len(prompt) // 4))
+        out_tok = int(getattr(usage, "candidates_token_count", 0) or (len(response.text or "") // 4))
+        self._record_api_usage(
+            model=self.settings.gemini_model,
+            operation="moment_detection_window",
+            source_id=source_id,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cached=False,
+        )
+
+        parsed = _GeminiCandidateResponse.model_validate_json(response.text)
+        with staged_file(cache.parent, ".json") as stage:
+            stage.write_text(parsed.model_dump_json(), encoding="utf-8")
+            stage.replace(cache)
+        return resolve_sentence_ranges(parsed.candidates, window_segments, min_dur, max_dur)
+
     def _analyze_with_gemini(
         self,
         api_key: str,
+        source_id: int,
         segments: list[TranscriptSegment],
         scene_cuts: list[float],
         campaign: Campaign | None,
@@ -214,15 +543,24 @@ class MomentDetectionService:
         max_candidates: int,
     ) -> list[dict[str, Any]]:
         from google import genai
-        from google.genai import types
 
-        transcript_lines = [
-            f"[{seg.start_sec:.2f}s -> {seg.end_sec:.2f}s] {seg.text.strip()}"
-            for seg in segments
-            if seg.text.strip()
-        ]
-        # Chunk safely for very long videos (keeps token cost & RAM predictable)
-        joined_transcript = "\n".join(transcript_lines)[:48000]
+        windows = chunk_transcript_windows(segments, max_chars=16000, overlap_sec=float(max_dur))
+        if not windows:
+            return []
+
+        # Respect per-source Gemini API call budget while spanning the full video evenly if very long
+        max_calls = max(1, int(self.settings.max_gemini_calls_per_source))
+        if len(windows) > max_calls:
+            def window_score(win):
+                mapped = self._analyze_local_heuristic(win, [], scene_cuts, campaign, min_dur, max_dur, 1)
+                if not mapped:
+                    return 0.0
+                top = mapped[0]
+                return 0.35 * top["standalone_score"] + 0.35 * top["retention_score"] + 0.3 * top["campaign_relevance_score"]
+
+            selected_windows = sorted(windows, key=window_score, reverse=True)[:max_calls]
+        else:
+            selected_windows = windows
 
         campaign_context = "General high-retention short-form campaign."
         if campaign is not None:
@@ -235,59 +573,29 @@ class MomentDetectionService:
                 f"Forbidden topics/words: {', '.join(forbidden) or 'None'}"
             )
 
-        prompt = f"""You are a senior short-form clipping producer for ClipFlow AI.
-Analyze the timestamped transcript below and find up to {max_candidates} self-contained clip candidates between {min_dur} and {max_dur} seconds long.
-
-Look specifically for:
-- compelling stories with setup and payoff
-- surprising facts or counter-intuitive claims
-- emotional moments
-- sharp debates or strong contrasting takes
-- strong opening hooks (first 3 seconds grab attention immediately)
-
-STRICT INTEGRITY RULES:
-1. NEVER fabricate quotes, extrapolate claims not spoken, or alter wording.
-2. `verbatim_opening_quote` MUST be copied verbatim from the transcript near `start_sec`.
-3. `start_sec` and `end_sec` MUST align with natural spoken sentence boundaries and duration MUST be between {min_dur}s and {max_dur}s.
-4. Score honestly from 0 to 100 on `standalone_score`, `retention_score`, and `campaign_relevance_score`.
-
-CAMPAIGN CONTEXT:
-{campaign_context}
-
-DETECTED VISUAL SCENE CUTS (seconds):
-{json.dumps(scene_cuts[:120])}
-
-TIMESTAMPED TRANSCRIPT:
-{joined_transcript}
-"""
-        digest = hashlib.sha256((self.settings.gemini_model + prompt).encode()).hexdigest()
-        cache = self.settings.scene_cache_dir / f"highlight-v1-{digest}.json"
-        if cache.exists():
-            try:
-                parsed = _GeminiCandidateResponse.model_validate_json(cache.read_bytes())
-                return [item.model_dump() for item in parsed.candidates]
-            except ValueError:
-                pass
+        all_candidates: list[dict[str, Any]] = []
+        per_window_limit = max(3, min(8, max_candidates))
         with genai.Client(api_key=api_key) as client:
-            response = client.models.generate_content(
-                model=self.settings.gemini_model,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=_GeminiCandidateResponse,
-                    temperature=0.2,
-                ),
-            )
-        parsed = _GeminiCandidateResponse.model_validate_json(response.text)
-        with staged_file(cache.parent, ".json") as stage:
-            stage.write_text(parsed.model_dump_json(), encoding="utf-8")
-            stage.replace(cache)
-        return [item.model_dump() for item in parsed.candidates]
+            for win in selected_windows:
+                win_cands = self._call_gemini_window(
+                    client,
+                    source_id,
+                    win,
+                    scene_cuts,
+                    campaign_context,
+                    min_dur,
+                    max_dur,
+                    per_window_limit,
+                )
+                all_candidates.extend(win_cands)
+
+        return deduplicate_candidates(all_candidates, max_candidates=max_candidates)
 
     def _analyze_local_heuristic(
         self,
         segments: list[TranscriptSegment],
         energy_bins: list[float],
+        scene_cuts: list[float],
         campaign: Campaign | None,
         min_dur: int,
         max_dur: int,
@@ -299,13 +607,22 @@ TIMESTAMPED TRANSCRIPT:
         hook_cues = (
             "why", "how", "secret", "mistake", "never", "always", "truth", "actually",
             "nobody", "stop", "biggest", "shocking", "million", "percent", "%", "?", "!",
+            "kyunki", "kyun", "kaise", "matlab", "sach", "galti", "raaz", "lakh", "crore",
         )
-        debate_cues = ("disagree", "wrong", "problem", "versus", "argue", "myth", "debate", "but ")
-        story_cues = ("remember", "happened", "story", "years ago", "when i", "started", "finally")
-        emotion_cues = ("crazy", "insane", "heartbreaking", "proud", "terrified", "love", "hate", "honestly")
+        debate_cues = ("disagree", "wrong", "problem", "versus", "argue", "myth", "debate", "but ", "lekin", "galat")
+        story_cues = ("remember", "happened", "story", "years ago", "when i", "started", "finally", "kahani", "jab", "experienced", "childhood")
+        emotion_cues = ("crazy", "insane", "heartbreaking", "proud", "terrified", "love", "hate", "honestly", "dil", "emotional", "worst thing", "cried", "tears", "family", "children")
+        reaction_cues = ("no way", "oh my god", "haha", "lmao", "what the", "arre", "bhai")
+        gaming_cues = ("clutch", "headshot", "respawn", "lobby", "valorant", "fortnite", "minecraft", "elden ring", "killstreak", "kda", "ranked match")
+        revelation_cues = (
+            "turns out", "plot twist", "nobody knew", "unexpected", "what happened next",
+            "wait until", "revealed", "asli sach", "sabse bada",
+        )
+        promo_ad_cues = ("shop now", "use my code", "limited time offer", "link in bio", "discount code")
 
         campaign_keywords: set[str] = set()
         forbidden_words: set[str] = set()
+        campaign_cat = getattr(campaign, "content_category", "general") if campaign is not None else "general"
         if campaign is not None:
             text_blob = f"{campaign.title} {campaign.brand_name} {campaign.eligibility_requirements} {campaign.footage_rules}".lower()
             campaign_keywords = {w for w in re.findall(r"[a-z0-9]{4,}", text_blob)}
@@ -313,8 +630,10 @@ TIMESTAMPED TRANSCRIPT:
 
         windows: list[dict[str, Any]] = []
         n = len(segments)
-        used_ranges: list[tuple[float, float]] = []
+        evidence = NarrativeEvidence(segments, self.settings.local_sentence_model)
+        include_sponsor = sponsor_requested(campaign)
 
+        scene_cuts = sorted(scene_cuts)
         for i in range(n):
             w_start = float(segments[i].start_sec)
             collected: list[TranscriptSegment] = []
@@ -339,71 +658,107 @@ TIMESTAMPED TRANSCRIPT:
                 num_hits = len(re.findall(r"\b\d+(?:\.\d+)?%?\b", full_text))
                 debate_hits = sum(1 for cue in debate_cues if cue in lower_text)
                 story_hits = sum(1 for cue in story_cues if cue in lower_text)
-                emotion_hits = sum(1 for cue in emotion_cues if cue in lower_text)
+                emotion_hits = sum(1 for cue in emotion_cues if re.search(rf"\b{re.escape(cue)}\b", lower_text))
+                reaction_hits = sum(1 for cue in reaction_cues if re.search(rf"\b{re.escape(cue)}\b", lower_text))
+                gaming_hits = sum(1 for cue in gaming_cues if re.search(rf"\b{re.escape(cue)}\b", lower_text))
+                rev_hits = sum(1 for cue in revelation_cues if cue in lower_text)
+                promo_hits = sum(1 for cue in promo_ad_cues if cue in lower_text)
+
+                # Evaluate opening 3s hook punchiness and payoff resolution at closing sentence
+                payoff_cues = (
+                    "that's why", "lesson", "result", "turns out", "finally",
+                    "here is what", "isliye", "nateeja", "point is", "proved",
+                )
+                opening_text = " ".join(
+                    s.text.strip() for s in collected if float(s.start_sec) <= w_start + 3.5
+                ).lower() or first_text
+                closing_text = collected[-1].text.strip().lower()
+                opening_hook_bonus = 6.0 if ("?" in opening_text or "!" in opening_text or any(c in opening_text for c in hook_cues)) else 0.0
+                payoff_bonus = 7.0 if any(p in closing_text for p in payoff_cues) else 0.0
+                promo_penalty = 32.0 if not include_sponsor and (promo_hits or PROMO.search(full_text)) else 0.0
+
+                word_count = len(full_text.split())
+                wps = word_count / max(1.0, dur)
+                delivery_bonus = 5.0 if 1.9 <= wps <= 4.3 else (-4.0 if wps < 1.1 else 0.0)
+
+                dynamics = analyze_audio_dynamics(energy_bins, w_start, w_end, bin_sec=0.5)
+                energy_score = float(dynamics["energy_score"])
+                crest_ratio = float(dynamics["crest_ratio"])
+                burst_count = int(dynamics["burst_count"])
+                reaction_bonus = min(10.0, (max(0.0, crest_ratio - 1.5) * 4.0) + burst_count * 2.0)
+
+                cuts_inside = bisect_left(scene_cuts, w_end) - bisect_right(scene_cuts, w_start)
+                visual_pacing_bonus = min(7.0, cuts_inside * 1.5)
 
                 category = "hook"
-                if debate_hits >= max(story_hits, emotion_hits, 1):
+                if gaming_hits >= 1 or (campaign_cat == "gaming" and (crest_ratio >= 1.8 or cuts_inside >= 2)):
+                    category = "gaming"
+                elif emotion_hits >= max(debate_hits, story_hits, 1):
+                    category = "emotional"
+                elif reaction_hits >= 1 or (crest_ratio >= 2.35 and "!" in full_text and burst_count >= 2):
+                    category = "streamer_reaction"
+                elif debate_hits >= max(story_hits, emotion_hits, 1):
                     category = "debate"
                 elif story_hits >= max(emotion_hits, 1):
                     category = "story"
-                elif emotion_hits >= 1:
-                    category = "emotional"
                 elif num_hits >= 2:
                     category = "surprising_fact"
 
-                # Energy boost from cached 0.5s WAV RMS
-                energy_score = 50.0
-                if energy_bins:
-                    b0 = max(0, int(w_start / 0.5))
-                    b1 = min(len(energy_bins), max(b0 + 1, int(w_end / 0.5)))
-                    slice_bins = energy_bins[b0:b1]
-                    if slice_bins:
-                        energy_score = min(98.0, 40.0 + (max(slice_bins) * 35.0) + (float(np.std(slice_bins)) * 45.0))
-
-                standalone = 62.0 + (15.0 if last_char in ".!?" else 0.0) + (8.0 if 25 <= dur <= 50 else 0.0)
-                if first_text.startswith(("and ", "so ", "but ")):
+                standalone = 60.0 + (14.0 if last_char in ".!?।" else 0.0) + (8.0 if 25 <= dur <= 50 else 0.0) + payoff_bonus - promo_penalty
+                if first_text.startswith(("and ", "so ", "but ", "aur ", "toh ", "because ")):
                     standalone -= 12.0
-                retention = min(96.0, 52.0 + hook_hits * 9.0 + num_hits * 4.0 + (energy_score - 50.0) * 0.4)
+                retention = min(
+                    96.0,
+                    max(
+                        12.0,
+                        48.0
+                        + hook_hits * 8.0
+                        + rev_hits * 4.5
+                        + opening_hook_bonus
+                        + delivery_bonus
+                        + num_hits * 3.5
+                        + (energy_score - 50.0) * 0.35
+                        + reaction_bonus * 0.65
+                        + visual_pacing_bonus
+                        - promo_penalty,
+                    ),
+                )
 
+                narrative, rationale = evidence.assess(i,j)
+                standalone = 0.65*standalone + 18 + narrative
+                retention = 0.65*retention + 14 + 0.65*narrative
                 relevance = 72.0
                 if campaign_keywords:
                     tokens = set(re.findall(r"[a-z0-9]{4,}", lower_text))
                     overlap = len(tokens & campaign_keywords)
                     relevance = min(98.0, 55.0 + overlap * 7.5)
 
-                composite = round(0.35 * standalone + 0.35 * retention + 0.30 * relevance, 2)
                 opening_words = " ".join(collected[0].text.strip().split()[:10])
+                concise_hook = " ".join(collected[0].text.strip().split()[:6]).strip(" ,;:-")
+                closing_words = " ".join(collected[-1].text.strip().split()[-12:])
+                desc = f"{opening_words} ... {closing_words}".strip(" .")
                 windows.append(
                     {
                         "start_sec": w_start,
                         "end_sec": w_end,
                         "category": category,
-                        "hook_line": opening_words,
+                        "hook_line": concise_hook or opening_words,
                         "suggested_title": f"{category.replace('_', ' ').title()}: {opening_words[:55]}",
-                        "why_it_works": f"Heuristic match ({category}, hook_cues={hook_hits}, energy={energy_score:.0f}/100, clean_ending={last_char in '.!?'}).",
+                        "suggested_description": desc[:320],
+                        "why_it_works": (
+                            f"Editorial estimate ({rationale}, {category}, wps={wps:.1f}, hook_cues={hook_hits}, "
+                            f"energy={energy_score:.0f}/100, crest={crest_ratio:.1f}x, bursts={burst_count}, "
+                            f"cuts={cuts_inside}, clean_ending={last_char in '.!?।'})."
+                        ),
                         "verbatim_opening_quote": opening_words,
+                        "verbatim_passage": full_text,
                         "standalone_score": round(min(100.0, max(0.0, standalone)), 1),
                         "retention_score": round(min(100.0, max(0.0, retention)), 1),
                         "campaign_relevance_score": round(min(100.0, max(0.0, relevance)), 1),
-                        "_score": composite,
                     }
                 )
 
-        # Deduplicate overlapping windows greedily by highest score
-        windows.sort(key=lambda w: w["_score"], reverse=True)
-        chosen: list[dict[str, Any]] = []
-        for w in windows:
-            overlaps = any(
-                min(w["end_sec"], e) - max(w["start_sec"], s) > 8.0
-                for s, e in used_ranges
-            )
-            if overlaps:
-                continue
-            used_ranges.append((w["start_sec"], w["end_sec"]))
-            chosen.append(w)
-            if len(chosen) >= max_candidates:
-                break
-        return chosen
+        return deduplicate_candidates(windows, max_candidates=max_candidates)
 
     def detect_moments(
         self,
@@ -413,7 +768,7 @@ TIMESTAMPED TRANSCRIPT:
         min_duration_sec: int | None = None,
         max_duration_sec: int | None = None,
         max_candidates: int = 8,
-        use_gemini: bool = True,
+        use_gemini: bool = False,
         progress_cb: Callable[[float, str], None] | None = None,
     ) -> dict[str, Any]:
         with self.db.session() as session:
@@ -430,9 +785,17 @@ TIMESTAMPED TRANSCRIPT:
             sha256 = src.file_sha256
             wav_path = Path(src.audio_wav_path) if src.audio_wav_path else None
             duration_sec = float(src.duration_sec or 0.0)
+            t_status = src.transcription_status
+            spoken_language = normalize_language(src.language or src.language_hint)
 
-        if not segments and src.transcription_status == "completed":
-            return {"source_id": source_id, "campaign_id": campaign_id, "analysis_method": "no_speech", "scene_cuts_count": 0, "created_moment_ids": []}
+        if not segments and t_status == "completed":
+            return {
+                "source_id": source_id,
+                "campaign_id": campaign_id,
+                "analysis_method": "no_speech",
+                "scene_cuts_count": 0,
+                "created_moment_ids": [],
+            }
         if not segments:
             raise ValueError("Source has no transcript segments yet. Run transcription before detecting moments.")
 
@@ -441,7 +804,6 @@ TIMESTAMPED TRANSCRIPT:
         min_dur = max(5, min_dur)
         max_dur = max(min_dur + 2, min(180, max_dur))
 
-        # If source itself is shorter than min_dur, adapt cleanly rather than returning empty
         if 0 < duration_sec < min_dur:
             min_dur = max(3, int(duration_sec * 0.6))
 
@@ -461,7 +823,14 @@ TIMESTAMPED TRANSCRIPT:
         energy_bins = compute_wav_energy_bins(wav_path, bin_sec=0.5)
 
         words = _flatten_words(segments)
-        gemini_key = self.secrets.get_secret("gemini_api_key") if use_gemini else None
+        sentences = timed_sentences(words)
+        paid_gemini_blocked = bool(use_gemini and not self.settings.allow_paid_gemini)
+        if paid_gemini_blocked:
+            logger.info(
+                "Paid Gemini API calls are disabled by default (allow_paid_gemini=False); "
+                "using local heuristic moment detection unless explicitly opted in."
+            )
+        gemini_key = self.secrets.get_secret("gemini_api_key") if (use_gemini and self.settings.allow_paid_gemini) else None
 
         analysis_method = "local_heuristic"
         raw_candidates: list[dict[str, Any]] = []
@@ -471,7 +840,7 @@ TIMESTAMPED TRANSCRIPT:
                 progress_cb(60.0, "analyzing_highlights_gemini_api")
             try:
                 raw_candidates = self._analyze_with_gemini(
-                    gemini_key, segments, scene_cuts, campaign, min_dur, max_dur, max_candidates
+                    gemini_key, source_id, sentences, scene_cuts, campaign, min_dur, max_dur, max_candidates
                 )
                 analysis_method = "gemini_api"
             except Exception as exc:
@@ -480,9 +849,12 @@ TIMESTAMPED TRANSCRIPT:
         if not raw_candidates:
             if progress_cb:
                 progress_cb(65.0, "analyzing_highlights_local_heuristic")
-            raw_candidates = self._analyze_local_heuristic(
-                segments, energy_bins, campaign, min_dur, max_dur, max_candidates
-            )
+            mapped = []
+            for window in chunk_transcript_windows(sentences, overlap_sec=float(max_dur)):
+                mapped.extend(self._analyze_local_heuristic(
+                    window, energy_bins, scene_cuts, campaign, min_dur, max_dur, max_candidates
+                ))
+            raw_candidates = deduplicate_candidates(mapped, max_candidates)
             analysis_method = "local_heuristic"
 
         if progress_cb:
@@ -490,6 +862,24 @@ TIMESTAMPED TRANSCRIPT:
 
         saved_ids: list[int] = []
         with self.db.session(immediate=True) as session:
+            # Observed feedback loop: modestly boost categories with strong realized paid performance
+            cat_paid: dict[str, list[float]] = {}
+            paid_rows = session.execute(
+                select(MomentCandidate.category, EarningsEntry.paid_usd)
+                .join(Clip, Clip.moment_id == MomentCandidate.id)
+                .join(EarningsEntry, EarningsEntry.clip_id == Clip.id)
+                .where(EarningsEntry.paid_usd > 0)
+            ).all()
+            for cat, paid_val in paid_rows:
+                cat_paid.setdefault(str(cat), []).append(float(paid_val))
+            cat_bonuses: dict[str, float] = {}
+            if paid_rows:
+                overall_avg = sum(p for _, p in paid_rows) / len(paid_rows)
+                for cat, vals in cat_paid.items():
+                    avg_c = sum(vals) / len(vals)
+                    if overall_avg > 0 and avg_c > overall_avg * 1.15:
+                        cat_bonuses[cat] = min(5.0, round(((avg_c / overall_avg) - 1.0) * 6.0, 2))
+
             for item in raw_candidates[:max_candidates]:
                 req_start = max(0.0, float(item["start_sec"]))
                 req_end = min(duration_sec or float(item["end_sec"]), float(item["end_sec"]))
@@ -502,7 +892,6 @@ TIMESTAMPED TRANSCRIPT:
                 if not verbatim_text:
                     continue
 
-                # Ensure duration remains bounded after snapping
                 if snapped_end - snapped_start > max_dur:
                     snapped_end = round(snapped_start + max_dur, 3)
                     verbatim_text, snapped_start, snapped_end = reconstruct_verbatim_transcript(
@@ -520,31 +909,47 @@ TIMESTAMPED TRANSCRIPT:
                 grounded = verify_quote_grounding(quote, window_context)
                 if analysis_method == "gemini_api" and not grounded:
                     continue
-                existing = session.scalar(select(MomentCandidate).where(
-                    MomentCandidate.source_id == source_id, MomentCandidate.campaign_id == campaign_id,
-                    MomentCandidate.start_sec == snapped_start, MomentCandidate.end_sec == snapped_end,
-                    MomentCandidate.analysis_method == analysis_method,
-                    MomentCandidate.verbatim_transcript == verbatim_text,
-                ))
+                existing = session.scalar(
+                    select(MomentCandidate).where(
+                        MomentCandidate.source_id == source_id,
+                        MomentCandidate.campaign_id == campaign_id,
+                        MomentCandidate.start_sec == snapped_start,
+                        MomentCandidate.end_sec == snapped_end,
+                        MomentCandidate.analysis_method == analysis_method,
+                        MomentCandidate.verbatim_transcript == verbatim_text,
+                    )
+                )
                 if existing is not None:
                     saved_ids.append(existing.id)
                     continue
 
+                cat_name = str(item.get("category") or "hook")[:64]
                 standalone = float(item.get("standalone_score", 70.0))
                 retention = float(item.get("retention_score", 70.0))
-                relevance = float(item.get("campaign_relevance_score", 70.0))
+                relevance = min(100.0, float(item.get("campaign_relevance_score", 70.0)) + cat_bonuses.get(cat_name, 0.0))
                 composite = round(0.35 * standalone + 0.35 * retention + 0.30 * relevance, 2)
 
                 cuts_inside = [c for c in scene_cuts if snapped_start < c < snapped_end]
+                title_text = item.get("suggested_title")
+                description_text = item.get("suggested_description")
+                if spoken_language not in {"en", "auto"}:
+                    local_title = f"{cat_name.replace('_', ' ').capitalize()} from the source"
+                    local_description = "An excerpt presented in its original spoken language."
+                    if analysis_method == "local_heuristic":
+                        title_text, description_text = local_title, local_description
+                    else:
+                        title_text = title_text or local_title
+                        description_text = description_text or local_description
                 candidate = MomentCandidate(
                     source_id=source_id,
                     campaign_id=campaign_id,
                     start_sec=snapped_start,
                     end_sec=snapped_end,
                     duration_sec=dur,
-                    category=str(item.get("category") or "hook")[:64],
+                    category=cat_name,
                     hook_line=str(item.get("hook_line") or verbatim_text[:120]),
-                    suggested_title=str(item.get("suggested_title") or verbatim_text[:80])[:255],
+                    suggested_title=str(title_text or verbatim_text[:80])[:255],
+                    suggested_description=str(description_text or item.get("hook_line") or verbatim_text[:200])[:1000],
                     why_it_works=str(item.get("why_it_works") or ""),
                     verbatim_transcript=verbatim_text,
                     standalone_score=standalone,
@@ -567,6 +972,7 @@ TIMESTAMPED TRANSCRIPT:
             "source_id": source_id,
             "campaign_id": campaign_id,
             "analysis_method": analysis_method,
+            "paid_gemini_blocked_opt_in_required": paid_gemini_blocked,
             "scene_cuts_count": len(scene_cuts),
             "created_moment_ids": saved_ids,
         }

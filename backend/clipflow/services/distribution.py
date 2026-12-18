@@ -79,6 +79,7 @@ class DistributionService:
             "status": sub.status,
             "external_submission_id": sub.external_submission_id,
             "submission_notes": sub.submission_notes,
+            "rejection_reason": getattr(sub, "rejection_reason", None),
             "submitted_at": sub.submitted_at.isoformat() if sub.submitted_at else None,
             "created_at": sub.created_at.isoformat(),
             "updated_at": sub.updated_at.isoformat(),
@@ -100,6 +101,44 @@ class DistributionService:
                 stmt = stmt.where(CampaignSubmission.status == status)
             return [self.serialize_submission(s) for s in session.scalars(stmt).all()]
 
+    def _assert_clip_publish_ready(
+        self,
+        session,
+        clip_id: int,
+        expected_campaign_id: int | None = None,
+    ) -> Clip:
+        clip = session.get(Clip, clip_id)
+        if not clip:
+            raise KeyError(f"Clip {clip_id} not found.")
+        if clip.review_status != "approved":
+            raise ValueError(
+                f"Clip #{clip_id} must be explicitly approved in Human Review before scheduling, submitting, or distributing."
+            )
+        render_quality = getattr(clip, "render_quality", "final")
+        if clip.render_status != "rendered" or render_quality == "draft":
+            raise ValueError(
+                f"Clip #{clip_id} must have a fresh final (1080x1920) render; draft or invalidated clips cannot be submitted."
+            )
+        if not clip.output_video_path or not Path(clip.output_video_path).exists():
+            raise ValueError("Clip does not have a rendered MP4 file on disk.")
+        if expected_campaign_id is not None and clip.campaign_id != expected_campaign_id:
+            raise ValueError(
+                f"Clip #{clip_id} belongs to campaign #{clip.campaign_id}, not campaign #{expected_campaign_id}."
+            )
+        validation = self.review_service.validate_compliance(
+            clip.id,
+            self.settings.effective_creator_country(),
+            creator_country=self.settings.effective_creator_country(),
+            audience_country=self.settings.audience_country,
+            transaction=session,
+        )
+        if not validation["passed"]:
+            errors = [c["message"] for c in validation["checks"] if c["severity"] == "error"]
+            raise ValueError(
+                f"Clip #{clip_id} failed compliance checks and cannot be submitted or distributed: {'; '.join(errors)}"
+            )
+        return clip
+
     def create_distribution_job(
         self,
         *,
@@ -110,19 +149,11 @@ class DistributionService:
         privacy_status: str = "public",
         public_video_url: str | None = None,
     ) -> dict[str, Any]:
-        with self.db.session() as session:
-            clip = session.get(Clip, clip_id)
-            if not clip:
-                raise KeyError(f"Clip {clip_id} not found.")
-            if clip.review_status != "approved":
-                raise ValueError(
-                    f"Clip #{clip_id} must be explicitly approved in Human Review before scheduling or distributing."
-                )
+        with self.db.session(immediate=True) as session:
+            clip = self._assert_clip_publish_ready(session, clip_id)
             campaign = session.get(Campaign, clip.campaign_id) if clip.campaign_id else None
             if campaign and platform != "manual_export" and campaign.platform not in {"multi", platform}:
                 raise ValueError(f"This campaign requires {campaign.platform}. Choose the matching platform.")
-            if not clip.output_video_path or not Path(clip.output_video_path).exists():
-                raise ValueError("Clip does not have a rendered MP4 file.")
 
             if platform == "instagram_reels" and mode == "official_api":
                 if not public_video_url or not public_video_url.startswith("https://"):
@@ -368,7 +399,11 @@ class DistributionService:
             if not clip or clip.review_status != "approved":
                 raise ValueError("Clip must remain approved before publishing.")
             validation = self.review_service.validate_compliance(
-                clip.id, self.settings.user_country, transaction=session
+                clip.id,
+                self.settings.effective_creator_country(),
+                creator_country=self.settings.effective_creator_country(),
+                audience_country=self.settings.audience_country,
+                transaction=session,
             )
             if not validation["passed"] or job.campaign_id != clip.campaign_id:
                 raise ValueError("Campaign or source permissions changed. Review the clip again.")
@@ -450,10 +485,15 @@ class DistributionService:
         clean_url = published_url.strip()
         if not clean_url.startswith(("http://", "https://")):
             raise ValueError("Published URL must be a valid http:// or https:// URL.")
-        with self.db.session() as session:
+        with self.db.session(immediate=True) as session:
             job = session.get(DistributionJob, dist_job_id)
             if not job:
                 raise KeyError(f"DistributionJob {dist_job_id} not found.")
+            if job.status in {"blocked", "cancelled"}:
+                raise ValueError(
+                    f"Cannot mark a '{job.status}' distribution job as published. Re-review and schedule a fresh job."
+                )
+            self._assert_clip_publish_ready(session, job.clip_id, expected_campaign_id=job.campaign_id)
             job.published_url = clean_url
             job.status = "published"
             job.published_at = job.published_at or _utcnow()
@@ -506,20 +546,28 @@ class DistributionService:
         status: str | None = None,
         external_submission_id: str | None = None,
         submission_notes: str | None = None,
+        rejection_reason: str | None = None,
         checklist: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        with self.db.session() as session:
+        clean_url = published_url.strip() if published_url is not None else None
+        if clean_url:
+            if not clean_url.startswith(("http://", "https://")):
+                raise ValueError("Published URL must be a valid http:// or https:// URL.")
+        with self.db.session(immediate=True) as session:
             if submission_id is not None:
                 sub = session.get(CampaignSubmission, submission_id)
                 if not sub:
                     raise KeyError(f"Submission {submission_id} not found.")
+                if status not in {"rejected", "withdrawn"}:
+                    self._assert_clip_publish_ready(session, sub.clip_id, expected_campaign_id=sub.campaign_id)
             else:
                 if clip_id is None or campaign_id is None:
                     raise ValueError("clip_id and campaign_id are required to create a submission.")
-                sub = self._ensure_submission_item(session, clip_id, campaign_id, None, published_url or "")
+                self._assert_clip_publish_ready(session, clip_id, expected_campaign_id=campaign_id)
+                sub = self._ensure_submission_item(session, clip_id, campaign_id, None, clean_url or "")
 
-            if published_url is not None:
-                sub.published_url = published_url.strip()
+            if clean_url is not None:
+                sub.published_url = clean_url
             if status is not None:
                 sub.status = status
                 if status == "submitted_awaiting_review" and sub.submitted_at is None:
@@ -528,6 +576,8 @@ class DistributionService:
                 sub.external_submission_id = external_submission_id.strip()
             if submission_notes is not None:
                 sub.submission_notes = submission_notes
+            if rejection_reason is not None:
+                sub.rejection_reason = rejection_reason
             if checklist is not None:
                 sub.checklist_json = json.dumps(checklist)
             session.flush()

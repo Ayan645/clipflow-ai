@@ -7,6 +7,7 @@ interface OverviewPageProps {
   jobs: BackgroundJob[];
   analytics: any;
   system: SystemStatus | null;
+  dailyBrief?: any;
   onNavigate: (tab: NavTab) => void;
 }
 
@@ -16,6 +17,7 @@ export function OverviewPage({
   jobs,
   analytics,
   system,
+  dailyBrief,
   onNavigate,
 }: OverviewPageProps) {
   const topCampaigns = campaigns.filter((c) => c.eligible_for_user).slice(0, 5);
@@ -23,6 +25,7 @@ export function OverviewPage({
   const totals = analytics?.totals || {};
   const approvedClips = clips.filter((c) => c.review_status === "approved").length;
   const pendingClips = clips.filter((c) => c.review_status === "pending_review").length;
+  const rec = dailyBrief?.recommended_next;
 
   return (
     <div>
@@ -34,14 +37,53 @@ export function OverviewPage({
           </p>
         </div>
         <div className="row-flex">
-          <button className="btn btn-primary" onClick={() => onNavigate("campaigns")}>
-            Discover / Add Campaign
+          <button className="btn btn-primary" onClick={() => onNavigate("opportunities")}>
+            1. Find Paid Campaign
           </button>
           <button className="btn" onClick={() => onNavigate("ingestion")}>
-            Ingest Footage
+            2. Import Video &amp; Generate
           </button>
         </div>
       </div>
+
+      {rec && (
+        <div
+          className="card"
+          style={{
+            marginBottom: 14,
+            borderColor: "#0284c7",
+            background: "linear-gradient(135deg, rgba(14,165,233,0.12), rgba(15,23,42,0.85))",
+          }}
+        >
+          <div className="row-flex" style={{ justifyContent: "space-between", alignItems: "center" }}>
+            <div>
+              <div style={{ fontSize: 11, fontWeight: 700, color: "#38bdf8", textTransform: "uppercase" }}>
+                Daily Recommended Next Step (Step {rec.step_number} of 6)
+              </div>
+              <div style={{ fontSize: 16, fontWeight: 700, marginTop: 2 }}>{rec.action_label}</div>
+              <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>{rec.reason}</div>
+            </div>
+            <button
+              className="btn btn-primary"
+              onClick={() =>
+                onNavigate(
+                  rec.target_tab === "campaigns"
+                    ? "opportunities"
+                    : rec.target_tab === "autopilot"
+                    ? "ingestion"
+                    : rec.target_tab === "review"
+                    ? "studio"
+                    : rec.target_tab === "distribute"
+                    ? "distribution"
+                    : "ingestion"
+                )
+              }
+            >
+              Go Now →
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="grid-4">
         <div className="card">

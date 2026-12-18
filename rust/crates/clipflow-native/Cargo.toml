@@ -1,0 +1,13 @@
+[package]
+name = "clipflow-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "clipflow_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+clipflow-core = { path = "../clipflow-core" }
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py310"] }

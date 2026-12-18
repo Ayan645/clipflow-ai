@@ -5,6 +5,7 @@ import shutil
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 
 from clipflow.api.deps import get_ctx
 from clipflow.api.schemas import (
@@ -15,7 +16,10 @@ from clipflow.api.schemas import (
     UrlSourceIngestRequest,
 )
 from clipflow.container import AppContainer
-from clipflow.services.ingestion import ALLOWED_VIDEO_EXTENSIONS, staged_file
+from clipflow.db.models import SourceMedia
+from clipflow.services.creative import CreativePlanRequest, CreativeRenderRequest, build_creative_plan, render_creative
+from clipflow.services.ingestion import ALLOWED_VIDEO_EXTENSIONS, staged_file, verify_source_file
+from clipflow.services.trailer import TrailerRequest, plan_trailer, render_trailer
 
 router = APIRouter(prefix="/api/sources", tags=["sources"])
 
@@ -33,12 +37,72 @@ def get_source(source_id: int, ctx: AppContainer = Depends(get_ctx)):
     return item
 
 
+@router.get("/{source_id}/video")
+def stream_source_video(source_id: int, ctx: AppContainer = Depends(get_ctx)):
+    with ctx.db.session() as session:
+        src = session.get(SourceMedia, source_id)
+        if not src:
+            raise HTTPException(status_code=404, detail="Source not found")
+        try:
+            path = verify_source_file(src)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return FileResponse(path=str(path), media_type="video/mp4")
+
+
 @router.get("/{source_id}/transcript")
 def get_transcript(source_id: int, ctx: AppContainer = Depends(get_ctx)):
     try:
         return ctx.ingestion.get_transcript(source_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+
+
+def _run_creative(source_id: int, ctx: AppContainer, request, operation):
+    with ctx.db.session() as session:
+        source = session.get(SourceMedia, source_id)
+        if source is None:
+            raise HTTPException(status_code=404, detail="Source not found")
+        session.expunge(source)
+    try:
+        return operation(ctx.settings, source, request)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post("/{source_id}/creative-plan")
+def plan_creative_source(source_id: int, request: CreativePlanRequest, ctx: AppContainer = Depends(get_ctx)):
+    return _run_creative(source_id, ctx, request, build_creative_plan)
+
+
+@router.post("/{source_id}/creative-render")
+def render_creative_source(source_id: int, request: CreativeRenderRequest, ctx: AppContainer = Depends(get_ctx)):
+    path = _run_creative(source_id, ctx, request, render_creative)
+    return FileResponse(path, media_type="video/mp4", filename=path.name)
+
+
+def _run_trailer(source_id: int, ctx: AppContainer, request: TrailerRequest, operation):
+    with ctx.db.session() as session:
+        music = session.get(SourceMedia, request.music_source_id)
+        if music is None:
+            raise HTTPException(status_code=404, detail="Music source not found")
+        session.expunge(music)
+    return _run_creative(source_id, ctx, request, lambda settings, film, cue: operation(settings, film, music, cue))
+
+
+@router.post("/{source_id}/trailer-plan")
+def plan_source_trailer(source_id: int, request: TrailerRequest, ctx: AppContainer = Depends(get_ctx)):
+    return _run_trailer(source_id, ctx, request, plan_trailer)
+
+
+@router.post("/{source_id}/trailer-render")
+def render_source_trailer(source_id: int, request: TrailerRequest, ctx: AppContainer = Depends(get_ctx)):
+    path = _run_trailer(source_id, ctx, request, render_trailer)
+    return FileResponse(path, media_type="video/mp4", filename=path.name)
 
 
 @router.post("/ingest-local", status_code=201)
@@ -54,6 +118,7 @@ def ingest_local(req: LocalSourceIngestRequest, ctx: AppContainer = Depends(get_
             allowed_campaign_ids=req.allowed_campaign_ids,
             permission_notes=req.permission_notes,
             copy_to_managed=req.copy_to_managed,
+            language_hint=req.language_hint,
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
@@ -66,7 +131,7 @@ def ingest_local(req: LocalSourceIngestRequest, ctx: AppContainer = Depends(get_
             "ingest_transcribe",
             target_type="source",
             target_id=source_id,
-            payload={"source_id": source_id, "force": False},
+            payload={"source_id": source_id, "force": False, "language_hint": req.language_hint},
         )
         res["transcription_job_id"] = job.id
     return res
@@ -84,6 +149,7 @@ def ingest_url(req: UrlSourceIngestRequest, ctx: AppContainer = Depends(get_ctx)
             permission_verified=req.permission_verified,
             allowed_campaign_ids=req.allowed_campaign_ids,
             permission_notes=req.permission_notes,
+            language_hint=req.language_hint,
         )
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail="Download failed. Check the asset URL and network connection.") from exc
@@ -98,7 +164,7 @@ def ingest_url(req: UrlSourceIngestRequest, ctx: AppContainer = Depends(get_ctx)
             "ingest_transcribe",
             target_type="source",
             target_id=source_id,
-            payload={"source_id": source_id, "force": False},
+            payload={"source_id": source_id, "force": False, "language_hint": req.language_hint},
         )
         res["transcription_job_id"] = job.id
     return res
@@ -114,6 +180,7 @@ def upload_source(
     permission_verified: bool = Form(False),
     permission_notes: str = Form(""),
     auto_transcribe: bool = Form(True),
+    language_hint: str | None = Form(None),
     ctx: AppContainer = Depends(get_ctx),
 ):
     filename = file.filename or "upload.mp4"
@@ -135,6 +202,7 @@ def upload_source(
                 permission_verified=permission_verified,
                 permission_notes=permission_notes,
                 copy_to_managed=True,
+                language_hint=language_hint,
             )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -145,7 +213,7 @@ def upload_source(
             "ingest_transcribe",
             target_type="source",
             target_id=source_id,
-            payload={"source_id": source_id, "force": False},
+            payload={"source_id": source_id, "force": False, "language_hint": language_hint},
         )
         res["transcription_job_id"] = job.id
     return res
@@ -172,13 +240,13 @@ def trigger_transcribe(source_id: int, req: TranscribeRequest, ctx: AppContainer
             "ingest_transcribe",
             target_type="source",
             target_id=source_id,
-            payload={"source_id": source_id, "force": req.force},
+            payload={"source_id": source_id, "force": req.force, "language_hint": req.language_hint},
             deduplicate=not req.force,
         )
         return {"queued": True, "job_id": job.id}
     try:
         with ctx.processing_slots:
-            return ctx.transcription.transcribe_source(source_id, force=req.force)
+            return ctx.transcription.transcribe_source(source_id, force=req.force, language_hint=req.language_hint)
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
