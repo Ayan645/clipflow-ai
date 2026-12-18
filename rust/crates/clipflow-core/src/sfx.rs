@@ -12,10 +12,16 @@ pub const SUPPORTED_SFX: &[&str] = &[
     "swoosh",
     "film_burn",
     "impact",
+    "editorial_hit",
     "pop",
     "click",
     "riser",
     "ambient_warm",
+    "reverse_whoosh",
+    "sub_hit",
+    "tape_stop",
+    "ui_blip",
+    "shutter",
 ];
 
 #[derive(Clone, Copy)]
@@ -314,6 +320,125 @@ pub fn synth_sfx_pcm16(name: &str) -> Result<Vec<i16>, &'static str> {
             let shimmer = glide_phase(&f);
             let mono: Vec<f64> = (0..n)
                 .map(|i| (air[i] + shimmer[i] * 0.25) * ramp[i] * ((dur - t[i]) / 0.03).clamp(0.0, 1.0))
+                .collect();
+            pan_stereo(&mono, &vec![0.0; n])
+        }
+        "editorial_hit" => {
+            let (dur, contact) = (0.34, 0.045);
+            let n = (dur * SAMPLE_RATE as f64) as usize;
+            let t: Vec<f64> = (0..n).map(|i| i as f64 / SAMPLE_RATE as f64).collect();
+            let after: Vec<f64> = t.iter().map(|&x| (x - contact).max(0.0)).collect();
+            let sweep: Vec<f64> = t.iter().map(|&x| (x / contact).clamp(0.0, 1.0)).collect();
+            let air_c: Vec<f64> = sweep.iter().map(|&s| 540.0 + 1670.0 * s).collect();
+            let air = shaped_band_noise(n, &air_c, &vec![1.22; n], 801);
+            let prelap: Vec<f64> = (0..n)
+                .map(|i| 0.18 * air[i] * sweep[i].powi(2) * (-after[i] / 0.022).exp())
+                .collect();
+            let f: Vec<f64> = after.iter().map(|&a| 58.0 + 44.0 * (-a / 0.021).exp()).collect();
+            let glide = glide_phase(&f);
+            let grain = shaped_band_noise(n, &vec![1260.0; n], &vec![1.55; n], 802);
+            let pan_pre: Vec<f64> = sweep.iter().map(|&s| -0.42 + 0.42 * s).collect();
+            let s_pre = pan_stereo(&prelap, &pan_pre);
+            let tap: Vec<f64> = (0..n)
+                .map(|i| {
+                    let body = glide[i] * (-after[i] / 0.073).exp();
+                    let attack = (after[i] / 0.002).min(1.0);
+                    (0.8 * body + 0.66 * grain[i] * (-after[i] / 0.028).exp()) * attack
+                })
+                .collect();
+            let s_tap = pan_stereo(&tap, &vec![0.0; n]);
+            (0..n)
+                .map(|i| {
+                    let fade = ((dur - t[i]) / 0.04).clamp(0.0, 1.0);
+                    ((s_pre[i].0 + s_tap[i].0) * fade, (s_pre[i].1 + s_tap[i].1) * fade)
+                })
+                .collect()
+        }
+        "reverse_whoosh" => {
+            let dur = 0.55;
+            let n = (dur * SAMPLE_RATE as f64) as usize;
+            let t: Vec<f64> = (0..n).map(|i| i as f64 / SAMPLE_RATE as f64).collect();
+            let u: Vec<f64> = t.iter().map(|&x| x / dur).collect();
+            let air_c: Vec<f64> = u.iter().map(|&v| 220.0 + 2400.0 * v * v).collect();
+            let air = shaped_band_noise(n, &air_c, &vec![1.25; n], 901);
+            let f: Vec<f64> = u.iter().map(|&v| 140.0 + 1750.0 * v.powf(2.2)).collect();
+            let sweep = glide_phase(&f);
+            let mono: Vec<f64> = (0..n)
+                .map(|i| {
+                    let env = u[i].powf(3.1) * ((1.0 - u[i]) / 0.04).clamp(0.0, 1.0);
+                    (air[i] * 0.65 + sweep[i] * 0.38) * env
+                })
+                .collect();
+            let pan: Vec<f64> = u.iter().map(|&v| -0.35 + 0.35 * v).collect();
+            pan_stereo(&mono, &pan)
+        }
+        "sub_hit" => {
+            let dur = 0.80;
+            let n = (dur * SAMPLE_RATE as f64) as usize;
+            let t: Vec<f64> = (0..n).map(|i| i as f64 / SAMPLE_RATE as f64).collect();
+            let f: Vec<f64> = t.iter().map(|&x| 32.0 + 64.0 * (-x / 0.07).exp()).collect();
+            let glide = glide_phase(&f);
+            let punch = shaped_band_noise(n, &vec![950.0; n], &vec![1.5; n], 902);
+            let mono: Vec<f64> = (0..n)
+                .map(|i| {
+                    let sub = glide[i] * (-t[i] / 0.23).exp();
+                    let p = punch[i] * (-t[i] / 0.015).exp() * 0.42;
+                    ((sub * 0.92 + p) * 1.35).tanh()
+                        * (t[i] / 0.002).clamp(0.0, 1.0)
+                        * ((dur - t[i]) / 0.06).clamp(0.0, 1.0)
+                })
+                .collect();
+            pan_stereo(&mono, &vec![0.0; n])
+        }
+        "tape_stop" => {
+            let dur = 0.48;
+            let n = (dur * SAMPLE_RATE as f64) as usize;
+            let t: Vec<f64> = (0..n).map(|i| i as f64 / SAMPLE_RATE as f64).collect();
+            let u: Vec<f64> = t.iter().map(|&x| x / dur).collect();
+            let f: Vec<f64> = u
+                .iter()
+                .map(|&v| 440.0 * (1.0 - v.powf(0.72)).max(0.0).powi(2) + 28.0)
+                .collect();
+            let glide = glide_phase(&f);
+            let mono: Vec<f64> = (0..n)
+                .map(|i| {
+                    glide[i]
+                        * (-u[i] * 2.8).exp()
+                        * (t[i] / 0.003).clamp(0.0, 1.0)
+                        * ((dur - t[i]) / 0.03).clamp(0.0, 1.0)
+                })
+                .collect();
+            pan_stereo(&mono, &vec![0.0; n])
+        }
+        "ui_blip" => {
+            let dur = 0.16;
+            let n = (dur * SAMPLE_RATE as f64) as usize;
+            let mono: Vec<f64> = (0..n)
+                .map(|i| {
+                    let x = i as f64 / SAMPLE_RATE as f64;
+                    let p1 = (2.0 * PI * 980.0 * x).sin() * (-x / 0.031).exp();
+                    let p2 = if x >= 0.04 {
+                        let t2 = x - 0.04;
+                        0.65 * (2.0 * PI * 1470.0 * t2).sin() * (-t2 / 0.026).exp()
+                    } else {
+                        0.0
+                    };
+                    (p1 + p2) * (x / 0.001).clamp(0.0, 1.0)
+                })
+                .collect();
+            pan_stereo(&mono, &vec![0.12; n])
+        }
+        "shutter" => {
+            let dur = 0.12;
+            let n = (dur * SAMPLE_RATE as f64) as usize;
+            let t: Vec<f64> = (0..n).map(|i| i as f64 / SAMPLE_RATE as f64).collect();
+            let sn1 = shaped_band_noise(n, &vec![2200.0; n], &vec![1.6; n], 903);
+            let sn2 = shaped_band_noise(n, &vec![1450.0; n], &vec![1.4; n], 904);
+            let mono: Vec<f64> = (0..n)
+                .map(|i| {
+                    let env = (-t[i] / 0.009).exp() + 0.62 * (-(t[i] - 0.035).abs() / 0.007).exp();
+                    (sn1[i] * 0.6 + sn2[i] * 0.4) * env * (t[i] / 0.0005).clamp(0.0, 1.0)
+                })
                 .collect();
             pan_stereo(&mono, &vec![0.0; n])
         }
