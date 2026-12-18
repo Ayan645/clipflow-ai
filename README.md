@@ -4,7 +4,7 @@ Turn a long recording into a short vertical video you can review before publishi
 
 **Beta** · Python 3.11–3.13 · FastAPI · React + TypeScript · SQLite · FFmpeg
 
-[Install](#installation) · [Run locally](#running-locally) · [Editing roadmap](docs/ROADMAP.md) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md)
+[Install](#installation) · [Run locally](#running-locally) · [Developer packages](packages/README.md) · [Editing roadmap](docs/ROADMAP.md) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md)
 
 ## First edit
 
