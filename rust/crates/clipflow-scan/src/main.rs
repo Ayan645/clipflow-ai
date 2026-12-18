@@ -26,6 +26,7 @@ struct Args {
     score_at: f64,
     format: String,
     threshold: f64,
+    min_gap_sec: f64,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -37,6 +38,7 @@ fn parse_args() -> Result<Args, String> {
     let mut score_at = 0.0f64;
     let mut format = "videomd".to_string();
     let mut threshold = 27.0f64;
+    let mut min_gap_sec = 0.25f64;
 
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -72,9 +74,16 @@ fn parse_args() -> Result<Args, String> {
                     .parse()
                     .map_err(|_| "invalid --threshold")?
             }
+            "--min-gap" => {
+                min_gap_sec = it
+                    .next()
+                    .ok_or("--min-gap needs a value")?
+                    .parse()
+                    .map_err(|_| "invalid --min-gap")?
+            }
             "-h" | "--help" => {
                 return Err(
-                    "usage: clipflow-scan <video> [--seconds 30] [--cache-dir DIR] [--score WAV --score-at SEC] [--format videomd|json|card] [--threshold 27.0]".to_string(),
+                    "usage: clipflow-scan <video> [--seconds 30] [--cache-dir DIR] [--score WAV --score-at SEC] [--format videomd|json|card] [--threshold 27.0] [--min-gap 0.25]".to_string(),
                 )
             }
             s if s.starts_with('-') => return Err(format!("unknown flag: {s}")),
@@ -94,6 +103,7 @@ fn parse_args() -> Result<Args, String> {
         score_at,
         format,
         threshold,
+        min_gap_sec: min_gap_sec.clamp(0.08, 5.0),
     })
 }
 
@@ -237,8 +247,8 @@ fn run(args: Args) -> Result<(), String> {
     };
     let cache_key = sha256_bytes(
         format!(
-            "v{VERSION}:{sha}:{:.3}:{:.2}:{score_sha}:{:.3}",
-            args.seconds, args.threshold, args.score_at
+            "v{VERSION}:{sha}:{:.3}:{:.2}:{:.2}:{score_sha}:{:.3}",
+            args.seconds, args.threshold, args.min_gap_sec, args.score_at
         )
         .as_bytes(),
     );
@@ -292,7 +302,7 @@ fn run(args: Args) -> Result<(), String> {
         let mut raw_hits: Vec<(usize, f64, Option<Vec<u8>>, f64, Option<Vec<u8>>, f64, Option<Vec<u8>>, f64)> =
             Vec::new(); // (fi, delta, pre, l_pre, hit, l_hit, post, l_post)
         let mut frame_stats: Vec<(f64, f64, f64, f64)> = Vec::new(); // (t, luma, warm, diff)
-        let min_gap = ((fps * 0.25).round() as usize).max(4); // catch fast 0.25s drum cuts too!
+        let min_gap = ((fps * args.min_gap_sec).round() as usize).max(4); // tunable fast-cut vs podcast spacing
         let mut last_hit = 0usize;
 
         while stdout.read_exact(&mut buf).is_ok() {

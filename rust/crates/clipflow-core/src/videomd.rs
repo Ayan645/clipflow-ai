@@ -194,3 +194,85 @@ pub fn render_videomd(report: &ReferenceReport) -> String {
         body
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_report() -> ReferenceReport {
+        ReferenceReport {
+            engine: "clipflow-scan-rs/1".to_string(),
+            version: 1,
+            source_sha256: "abc123".to_string(),
+            card: ReferenceCard {
+                seconds_analyzed: 4.0,
+                shot_count: 2,
+                median_shot_sec: 2.0,
+                frame_size: [960, 540],
+                mean_luma_255: 42.5,
+                mean_saturation_255: 90.0,
+                mean_warmth_r_minus_b: 12.0,
+                mean_tonal_contrast: 80.0,
+                audio_dynamics: None,
+                music_alignment_status: "sampled".to_string(),
+                flash_candidate_count: 1,
+            },
+            shots: vec![
+                ShotSummary {
+                    id: 1,
+                    start_sec: 0.0,
+                    end_sec: 2.0,
+                    duration_sec: 2.0,
+                    mean_luma_255: Some(40.0),
+                    mean_warmth_r_minus_b: Some(10.0),
+                    mean_motion_diff: Some(2.3),
+                    beat_offset_ms: None,
+                },
+                ShotSummary {
+                    id: 2,
+                    start_sec: 2.0,
+                    end_sec: 4.0,
+                    duration_sec: 2.0,
+                    mean_luma_255: Some(45.0),
+                    mean_warmth_r_minus_b: Some(14.0),
+                    mean_motion_diff: Some(1.1),
+                    beat_offset_ms: Some(15),
+                },
+            ],
+            flash_candidates: vec![FlashEvent {
+                t_sec: 1.0,
+                kind: "exposure_flash".to_string(),
+                delta_luma: 22.0,
+            }],
+            cut_offsets: vec![CutOffset {
+                cut_sec: 2.0,
+                accent_sec: 1.985,
+                cut_minus_accent_ms: 15,
+            }],
+            unknown: vec!["cut motivation".to_string()],
+        }
+    }
+
+    #[test]
+    fn videomd_renders_tilde_markers_and_flash_count() {
+        let md = render_videomd(&sample_report());
+        assert!(md.starts_with("---\nformat: videomd\nversion: 1\n"));
+        assert!(md.contains("diff~=2.3"));
+        assert!(md.contains("beat_off=+15ms"));
+        assert!(md.contains("Flash candidates separated from cuts: 1"));
+        assert!(md.contains("ai_interpretations: 0"));
+        assert!(md.contains("chars:"));
+    }
+
+    #[test]
+    fn cache_roundtrips_report_cleanly() {
+        let dir = std::env::temp_dir().join(format!("clipflow_videomd_test_{}", std::process::id()));
+        let key = sha256_bytes(b"unit-test-key");
+        let rep = sample_report();
+        write_cache(&dir, &key, &rep).unwrap();
+        let loaded = read_cache(&dir, &key).unwrap();
+        assert_eq!(loaded.source_sha256, "abc123");
+        assert_eq!(loaded.shots.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
