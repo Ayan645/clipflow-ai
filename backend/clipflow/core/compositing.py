@@ -10,7 +10,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 import logging
 from math import cos, exp, radians, sin
-from typing import Annotated, Literal
+from pathlib import Path
+from typing import Annotated, Any, Literal
 
 import cv2
 import numpy as np
@@ -18,6 +19,8 @@ from PIL import Image, ImageDraw
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from clipflow.core.graphics_timeline import EditorialEvent
+from clipflow.core.person_roto import extract_person_mattes
+from clipflow.core.sound_design import SUPPORTED_SFX
 from clipflow.core.typography import contains_devanagari, load_editorial_font
 
 logger = logging.getLogger(__name__)
@@ -85,7 +88,7 @@ Property = Literal["x", "y", "scale", "scale_x", "scale_y", "rotation", "opacity
 
 class Layer(Model):
     id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,48}$")
-    kind: Literal["group", "rect", "ellipse", "path", "text", "asset", "sample"]
+    kind: Literal["group", "rect", "ellipse", "path", "text", "asset", "sample", "roto_fg"]
     parent: str | None = None
     start: float = Field(default=0, ge=0)
     end: float | None = Field(default=None, gt=0)
@@ -112,6 +115,9 @@ class Layer(Model):
     feather: float = Field(default=0, ge=0, le=16)
     blur: float = Field(default=0, ge=0, le=16)
     shadow: float = Field(default=0, ge=0, le=16)
+    light_wrap: float = Field(default=0.0, ge=0.0, le=1.0)
+    contour_px: int = Field(default=0, ge=0, le=12)
+    contour_color: Color = (240, 240, 245)
     blend: Literal["normal", "screen", "multiply", "add"] = "normal"
     tracks: dict[Property, Annotated[list[Key], Field(min_length=1, max_length=96)]] = Field(default_factory=dict)
 
@@ -245,8 +251,10 @@ class Cue:
 class Compositor:
     """Paint validated events onto the existing BGR picture, before captions/branding."""
 
-    def __init__(self, events, assets=None):
+    def __init__(self, events, assets=None, *, roto_cache_dir: Path | None = None):
         self.assets = assets or {}
+        self.roto_cache_dir = Path(roto_cache_dir) if roto_cache_dir is not None else None
+        self._roto_cache: dict[tuple[int, int, int], np.ndarray | None] = {}
         self.cues = []
         for event in events:
             spec = event.payload.get("composition")
@@ -267,16 +275,41 @@ class Compositor:
             except (ValueError, ValidationError) as exc:
                 logger.warning("Skipping composition %s: %s",event.decision,str(exc).splitlines()[0])
 
+    def _get_live_roto(self, pristine: np.ndarray, time_sec: float, quality: str) -> np.ndarray | None:
+        if self.roto_cache_dir is None:
+            return None
+        key = (round(time_sec * 24), pristine.shape[0], pristine.shape[1])
+        if key in self._roto_cache:
+            return self._roto_cache[key]
+        if len(self._roto_cache) > 48:
+            self._roto_cache.clear()
+        matte = extract_person_mattes(
+            [pristine],
+            self.roto_cache_dir,
+            quality="accurate" if quality == "final" else "balanced",
+        )[0]
+        self._roto_cache[key] = matte
+        return matte
+
     def apply(self, canvas: np.ndarray, time: float) -> np.ndarray:
         active = [cue for cue in self.cues if cue.event.start <= time < cue.event.end]
         if not active:
             return canvas
         h,w = canvas.shape[:2]
         px = np.diag([w/DESIGN_W,h/DESIGN_H,1])
-        pristine = canvas.copy() if any(layer.kind=="sample" for cue in active for layer,_ in cue.layers) else canvas
+        needs_pristine = any(layer.kind in {"sample", "roto_fg"} for cue in active for layer, _ in cue.layers)
+        pristine = canvas.copy() if needs_pristine else canvas
         for cue in active:
             t = time-cue.event.start+cue.event.motion_offset
             spec = cue.composition
+            if any(layer.kind == "roto_fg" for layer, _ in cue.layers):
+                roto_layer = next(layer for layer, _ in cue.layers if layer.kind == "roto_fg")
+                roto_ok = (
+                    roto_layer.matte is not None
+                    or self._get_live_roto(pristine, time, spec.quality) is not None
+                )
+                if not roto_ok:
+                    continue
             transforms = {}
             cam_x = sample(spec.camera_x,t,0)*DESIGN_W
             cam_y = sample(spec.camera_y,t,0)*DESIGN_H
@@ -310,17 +343,26 @@ class Compositor:
                 zoom = np.clip(1+(cam_z-1)*gain,.25,2.4)
                 camera = _translate(DESIGN_W/2,DESIGN_H/2) @ np.diag([zoom,zoom,1]) @ _translate(
                     -DESIGN_W/2-cam_x*gain,-DESIGN_H/2-cam_y*gain)
-                lw,lh = _size(layer)
-                image = self._image(layer,key,tp,get("reveal",1),pristine,
-                                    get("sample_x",0),get("sample_y",0))
-                if image is None:
-                    continue
-                transform = px @ camera @ matrix @ _translate(-lw*layer.anchor[0],-lh*layer.anchor[1])
+                if layer.kind == "roto_fg":
+                    lw, lh = DESIGN_W, DESIGN_H
+                    matte = self.assets[layer.matte][:, :, 3] if layer.matte else self._get_live_roto(pristine, time, spec.quality)
+                    if matte is None:
+                        continue
+                    image = np.dstack((pristine, matte))
+                else:
+                    lw, lh = _size(layer)
+                    image = self._image(layer,key,tp,get("reveal",1),pristine,
+                                        get("sample_x",0),get("sample_y",0))
+                    if image is None:
+                        continue
+                    matte = self.assets[layer.matte][:,:,3] if layer.matte else None
+                anchor_x = lw * (0.5 if layer.kind == "roto_fg" else layer.anchor[0])
+                anchor_y = lh * (0.5 if layer.kind == "roto_fg" else layer.anchor[1])
+                transform = px @ camera @ matrix @ _translate(-anchor_x, -anchor_y)
                 if layer.quad is not None:
                     original = np.float32([[0,0],[lw,0],[lw,lh],[0,lh]])
                     quad = np.array(layer.quad,np.float32)*np.float32([lw,lh])
                     transform = transform @ cv2.getPerspectiveTransform(original,quad)
-                matte = self.assets[layer.matte][:,:,3] if layer.matte else None
                 self._blend(canvas,image,transform,(lw,lh),opacity,layer,spec.protected,matte,spec.quality)
         return canvas
 
@@ -348,13 +390,13 @@ class Compositor:
         corners = cv2.perspectiveTransform(np.float32([[[0,0],[iw,0],[iw,ih],[0,ih]]]),matrix)[0]
         if not np.isfinite(corners).all():
             return
-        pad = round((max(layer.blur,layer.shadow)*3+2)*w/DESIGN_W)
+        pad = round((max(layer.blur,layer.shadow,layer.contour_px)*3+2)*w/DESIGN_W)
         x0,y0 = np.maximum(0,np.floor(corners.min(axis=0)).astype(int)-pad)
         x1,y1 = np.minimum([w,h],np.ceil(corners.max(axis=0)).astype(int)+pad)
         if x1<=x0 or y1<=y0:
             return
         alpha = image[:,:,3].astype(np.float32)/255
-        if matte is not None:
+        if matte is not None and layer.kind != "roto_fg":
             alpha *= cv2.resize(matte,(iw,ih),interpolation=cv2.INTER_LINEAR).astype(np.float32)/255
         if layer.clip != "none":
             mask = _clip_alpha(iw,ih,layer.clip,round(layer.feather * iw / max(1,lw),2))
@@ -384,6 +426,22 @@ class Compositor:
                 if bx>ax and by>ay:
                     shadow[ay:by,ax:bx] = 0
             bg *= 1-shadow[:,:,None]
+        if layer.contour_px > 0 and layer.blend == "normal":
+            c_px = max(1, round(layer.contour_px * w / DESIGN_W))
+            ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (c_px * 2 + 1, c_px * 2 + 1))
+            a2 = a[:, :, 0]
+            dil = cv2.GaussianBlur(cv2.dilate((a2 > 0.45).astype(np.uint8), ker).astype(np.float32), (3, 3), 0.7)
+            ring = np.clip(dil - a2, 0.0, 1.0)[:, :, None]
+            # Layer colors are schema RGB; OpenCV canvas is BGR.
+            contour_bgr = np.array((layer.contour_color[2], layer.contour_color[1], layer.contour_color[0]), np.float32)[None, None, :]
+            bg = bg * (1.0 - ring) + contour_bgr * ring
+        if layer.light_wrap > 0.01 and layer.blend == "normal":
+            a2 = a[:, :, 0]
+            ek = max(5, round(9 * w / DESIGN_W) | 1)
+            bk = max(9, round(25 * w / DESIGN_W) | 1)
+            inner_edge = np.clip(a2 - cv2.erode(a2, np.ones((ek, ek), np.uint8)), 0.0, 1.0)[:, :, None]
+            blurred_bg = cv2.GaussianBlur(bg, (bk, bk), max(1.0, 8.0 * w / DESIGN_W))
+            fg = np.clip(fg * (1.0 - inner_edge * layer.light_wrap) + blurred_bg * (inner_edge * layer.light_wrap) * a, 0.0, 255.0)
         if layer.blend == "screen":
             mixed = bg + fg*(1-bg/255)
         elif layer.blend == "multiply":
@@ -436,4 +494,48 @@ def composition_events(raw, keeps, *, allowed=True) -> list[EditorialEvent]:
                 }))
         except (ValueError, ValidationError):
             continue
+    return out
+
+
+_SOUND_REF_MAP: dict[str, tuple[str, float]] = {
+    "detail-contact": ("ui_blip", -20.0),
+    "clock-tick": ("ui_blip", -22.0),
+    "data-card": ("ui_blip", -21.0),
+    "ui_blip": ("ui_blip", -20.0),
+    "reveal-hit": ("sub_hit", -17.0),
+    "roto-hit": ("sub_hit", -18.0),
+    "sub_hit": ("sub_hit", -17.0),
+    "freeze-drop": ("tape_stop", -19.0),
+    "tape_stop": ("tape_stop", -19.0),
+    "lead-in": ("reverse_whoosh", -20.0),
+    "reverse_whoosh": ("reverse_whoosh", -20.0),
+    "cutaway-snap": ("shutter", -19.0),
+    "shutter": ("shutter", -19.0),
+}
+
+
+def composition_sfx_events(events: list[EditorialEvent], duration_sec: float | None = None) -> list[dict[str, Any]]:
+    """Map validated Composition.sound_ref hooks onto structural SFX triggers for sound_design mixing."""
+    out: list[dict[str, Any]] = []
+    seen_times: list[float] = []
+    for ev in events:
+        spec = ev.payload.get("composition") if isinstance(ev.payload, dict) else None
+        if not isinstance(spec, dict):
+            continue
+        raw_ref = str(spec.get("sound_ref") or "").strip().lower()
+        if not raw_ref:
+            continue
+        if raw_ref in _SOUND_REF_MAP:
+            sfx_name, gain_db = _SOUND_REF_MAP[raw_ref]
+        elif raw_ref in SUPPORTED_SFX:
+            sfx_name, gain_db = raw_ref, -20.0
+        else:
+            continue
+        t_ev = max(0.0, round(float(ev.start), 4))
+        if duration_sec is not None and t_ev > max(0.0, duration_sec - 0.06):
+            continue
+        if any(abs(t_ev - st) < 0.85 for st in seen_times):
+            continue
+        seen_times.append(t_ev)
+        out.append({"t": t_ev, "name": sfx_name, "gain_db": gain_db})
     return out

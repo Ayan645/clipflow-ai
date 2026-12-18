@@ -25,12 +25,16 @@ from sqlalchemy import select
 from clipflow.config import Settings
 from clipflow.core.browser_graphics import alpha_movie, browser_frames, render_environment
 from clipflow.core.graphics_qc import caption_position, sample_faces
-from clipflow.core.compositing import Compositor, composition_events
+from clipflow.core.compositing import Compositor, composition_events, composition_sfx_events
 from clipflow.core.graphics_timeline import EditorialEvent, GraphicsTimeline
 from clipflow.core.effects import EffectsConfig, EffectsProcessor, build_default_effects_for_style
 from clipflow.core.hardware import build_ffmpeg_encoder_args, detect_hardware
 from clipflow.core.dialogue_direction import (
-    dialogue_accent_sfx, plan_dialogue_accent, plan_editorial_events, plan_reveal_context,
+    dialogue_accent_sfx,
+    plan_auto_compositions,
+    plan_dialogue_accent,
+    plan_editorial_events,
+    plan_reveal_context,
 )
 from clipflow.core.editorial_insert import CAPTION_LANE, blend_offer_support, plan_offer_support
 from clipflow.core.motion_layers import (
@@ -1562,6 +1566,18 @@ def _accent_sound_config(config, event):
     return replace(config, structural_sfx_events=[*config.structural_sfx_events, dialogue_accent_sfx(event)]) if event else config
 
 
+def _composition_sound_config(config, events, duration_sec, *, allowed: bool = True):
+    if not allowed or not events:
+        return config
+    comp_sfx = composition_sfx_events(events, duration_sec)
+    if not comp_sfx:
+        return config
+    merged = [*config.structural_sfx_events, *comp_sfx]
+    if not config.sound_design_enabled:
+        return replace(config, sound_design_enabled=True, structural_sfx_only=True, structural_sfx_events=merged)
+    return replace(config, structural_sfx_events=merged)
+
+
 def _accent_timeline_events(event, duration, reveal_context=None):
     if event is None:
         return []
@@ -2287,7 +2303,15 @@ class EditorService:
         return {
             "wide_portrait": reframing,
             "composition_requests": style_ov.get("composition_events"),
+            "auto_compositions": bool(style_ov.get("auto_compositions", False)) and overlay_ok and not eff_cfg.preserve_original_edit,
             "composition_allowed": overlay_ok and not eff_cfg.preserve_original_edit,
+            "sound_sfx_allowed": (
+                not campaign
+                or (
+                    campaign.music_policy != "original_only"
+                    and "no external audio" not in f"{campaign.editing_rules or ''} {campaign.footage_rules or ''}".lower()
+                )
+            ),
             "speech_captions_enabled": style_ov.get("speech_captions_enabled") is not False,
             "graphics_renderer": style_ov.get("graphics_renderer", "editorial"),
             "strict_graphics_renderer": bool(style_ov.get("strict_graphics_renderer", False)),
@@ -2407,18 +2431,22 @@ class EditorService:
             duration = keeps[-1].out_end
             accent = _resolve_dialogue_accent(vis, remapped, duration) if src.has_audio and (not tpl or tpl.subtitle_enabled) else None
             context = None
+            cuts = _clip_scene_cuts(
+                Path(src.managed_path), Path(src.scene_cache_path) if src.scene_cache_path else None,
+                self.settings.cache_dir / "evidence",
+            ) if (accent and src.width >= src.height and clip.crop_mode == "auto_podcast_director") or vis["auto_compositions"] else []
+            out_cuts = _map_src_cuts_to_out_times(cuts, keeps) if cuts else []
             if accent and src.width >= src.height and clip.crop_mode == "auto_podcast_director":
-                cuts = _clip_scene_cuts(
-                    Path(src.managed_path), Path(src.scene_cache_path) if src.scene_cache_path else None,
-                    self.settings.cache_dir / "evidence",
-                )
-                context = plan_reveal_context(accent, _map_src_cuts_to_out_times(cuts, keeps))
+                context = plan_reveal_context(accent, out_cuts)
+            comp_raw = list(vis["composition_requests"] or []) if isinstance(vis["composition_requests"], list) else []
+            if vis["auto_compositions"] and src.has_audio:
+                comp_raw.extend(plan_auto_compositions(remapped, duration, cut_times=out_cuts))
             return GraphicsTimeline(
                 **self._graphics_type(vis),
                 source_ranges=[(k.src_start, k.src_end) for k in keeps],
                 plate_duration_sec=keeps[-1].out_end,
                 editorial_events=_accent_timeline_events(accent, duration, context) + composition_events(
-                    vis["composition_requests"], keeps, allowed=vis["composition_allowed"],
+                    comp_raw, keeps, allowed=vis["composition_allowed"],
                 ),
                 captions_override=[{key: w[key] for key in ("word", "start", "end")} for w in remapped
                                    if w["end"] > w["start"]] if vis["speech_captions_enabled"] and (not tpl or tpl.subtitle_enabled) else [],
@@ -2596,17 +2624,27 @@ class EditorService:
         )
         words_for_captions = captions_override if captions_override is not None else remapped_words
         out_duration = keep_segments[-1].out_end
-        authored_events = composition_events(
-            vis["composition_requests"], keep_segments, allowed=vis["composition_allowed"],
-        )
-        compositor = Compositor(authored_events)
-        dialogue_accent = _resolve_dialogue_accent(vis, words_for_captions, out_duration) if has_audio and analyze_dialogue_accents else None
-        sound_cfg = _accent_sound_config(sound_cfg, dialogue_accent)
-
         scene_cuts = _clip_scene_cuts(
-            video_path, scene_cache, self.settings.cache_dir / "evidence" if vis["professional_dialogue"] else None,
+            video_path, scene_cache, self.settings.cache_dir / "evidence" if (vis["professional_dialogue"] or vis["auto_compositions"]) else None,
         )
         cut_out_times = _map_src_cuts_to_out_times(scene_cuts, keep_segments)
+        comp_raw = list(vis["composition_requests"] or []) if isinstance(vis["composition_requests"], list) else []
+        if vis["auto_compositions"] and has_audio:
+            comp_raw.extend(
+                plan_auto_compositions(
+                    words_for_captions,
+                    out_duration,
+                    cut_times=cut_out_times,
+                    quality=eff_quality,
+                )
+            )
+        authored_events = composition_events(
+            comp_raw, keep_segments, allowed=vis["composition_allowed"],
+        )
+        compositor = Compositor(authored_events, roto_cache_dir=self.settings.cache_dir)
+        dialogue_accent = _resolve_dialogue_accent(vis, words_for_captions, out_duration) if has_audio and analyze_dialogue_accents else None
+        sound_cfg = _accent_sound_config(sound_cfg, dialogue_accent)
+        sound_cfg = _composition_sound_config(sound_cfg, authored_events, out_duration, allowed=vis["sound_sfx_allowed"])
         reveal_context = plan_reveal_context(dialogue_accent, cut_out_times)
         segment_cut_times = [round(ks.out_start, 4) for ks in keep_segments[1:]]
 
@@ -4076,9 +4114,13 @@ class EditorService:
             vis, captions_override if captions_override is not None else remapped, dur
         ) if src.has_audio and (not tpl or tpl.subtitle_enabled) and not preview_text else None
         preview_frame_time = t_off + .5 / min(24.0, max(15.0, src_fps))
-        compositor = Compositor(composition_events(
-            vis["composition_requests"], keeps, allowed=vis["composition_allowed"],
-        ))
+        preview_comp_raw = list(vis["composition_requests"] or []) if isinstance(vis["composition_requests"], list) else []
+        if vis["auto_compositions"] and src.has_audio:
+            preview_comp_raw.extend(plan_auto_compositions(captions_override if captions_override is not None else remapped, dur))
+        compositor = Compositor(
+            composition_events(preview_comp_raw, keeps, allowed=vis["composition_allowed"]),
+            roto_cache_dir=self.settings.cache_dir,
+        )
         preview_context_active = False
         if preview_accent is not None and dec_w >= dec_h and crop_mode == "auto_podcast_director":
             cuts = _clip_scene_cuts(
@@ -4551,14 +4593,22 @@ class EditorService:
             if max_val > 1e-5:
                 peaks = [round(min(1.0, float(v / max_val)), 4) for v in bin_raw]
 
+        comp_raw_audio = list(vis["composition_requests"] or []) if isinstance(vis["composition_requests"], list) else []
+        if vis["auto_compositions"] and src.has_audio:
+            comp_raw_audio.extend(plan_auto_compositions(remapped, out_dur))
+        comp_ev_audio = composition_events(comp_raw_audio, keeps, allowed=vis["composition_allowed"])
+        sfx_cfg_audio = _accent_sound_config(
+            vis["sound"], _resolve_dialogue_accent(vis, remapped, out_dur) if src.has_audio else None,
+        )
+        sfx_cfg_audio = _composition_sound_config(
+            sfx_cfg_audio, comp_ev_audio, out_dur, allowed=vis["sound_sfx_allowed"],
+        )
         sfx_events = plan_sfx_events(
             duration_sec=out_dur,
             cut_times=[round(k.out_end, 3) for k in keeps[:-1]],
             beat_times=[],
             has_hook=bool(vis["hook_text"] and vis["hook_style"] != "none"),
-            cfg=_accent_sound_config(
-                vis["sound"], _resolve_dialogue_accent(vis, remapped, out_dur) if src.has_audio else None,
-            ),
+            cfg=sfx_cfg_audio,
         )
         return {
             "clip_id": clip_id,

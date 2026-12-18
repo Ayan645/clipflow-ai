@@ -162,6 +162,287 @@ def _clear_before_isolated_reply(ev: EditorialEvent, words: list[dict[str, Any]]
     return ev
 
 
+def _pick_corner_away_from_faces(
+    face_boxes: list[tuple[float, float, float, float]] | None,
+) -> tuple[float, float]:
+    """Place upper infographic card cleanly opposite upper face density."""
+    if not face_boxes:
+        return 0.22, 0.12
+    left_occ = any(fx0 < 0.45 and fy0 < 0.42 for fx0, fy0, _, _ in face_boxes)
+    right_occ = any(fx1 > 0.55 and fy0 < 0.42 for _, fy0, fx1, _ in face_boxes)
+    if left_occ and not right_occ:
+        return 0.78, 0.12
+    return 0.22, 0.12
+
+
+def plan_auto_compositions(
+    words: list[dict[str, Any]],
+    duration: float,
+    *,
+    cut_times: list[float] | None = None,
+    face_boxes: list[tuple[float, float, float, float]] | None = None,
+    allow_roto: bool = True,
+    max_events: int = 2,
+    quality: str = "draft",
+) -> list[dict[str, Any]]:
+    """Automatically author grounded Compositor payloads from speech signals and negative controls."""
+    if duration < 6.0 or not words or max_events <= 0:
+        return []
+    cuts = [float(c) for c in (cut_times or []) if 0.0 < float(c) < duration]
+    # Negative control: preserve fast-cut montages untouched.
+    if len(cuts) / max(1.0, duration) > 0.75:
+        return []
+
+    def _has_cut_near(t0: float, t1: float) -> bool:
+        return any(t0 + 0.08 < c < t1 - 0.08 for c in cuts)
+
+    protected = [
+        [round(max(0.0, x0), 4), round(max(0.0, y0), 4), round(min(1.0, x1), 4), round(min(1.0, y1), 4)]
+        for (x0, y0, x1, y1) in (face_boxes or [])[:8]
+        if x1 > x0 and y1 > y0
+    ]
+
+    results: list[dict[str, Any]] = []
+    occupied: list[tuple[float, float]] = []
+    cx, cy = _pick_corner_away_from_faces(face_boxes)
+
+    # 1. Grounded quantitative / timeframe anchor card
+    anchors: list[tuple[float, float, str, str]] = []
+    for nev in plan_numeric_anchors(words, duration):
+        payload = nev.payload or {}
+        anchors.append(
+            (
+                float(nev.start),
+                float(nev.end),
+                str(payload.get("headline") or nev.decision or "").strip()[:28],
+                str(payload.get("sublabel") or "").strip()[:34],
+            )
+        )
+    if not anchors:
+        for idx in range(len(words) - 1):
+            t_w = float(words[idx].get("start", 0.0))
+            if t_w < 1.0 or t_w > duration - 2.2:
+                continue
+            num_tok = str(words[idx].get("word", "")).strip(" ,.!?:;")
+            unit_tok = str(words[idx + 1].get("word", "")).strip(" ,.!?:;").casefold()
+            if re.fullmatch(r"\d+(?:\.\d+)?", num_tok) and unit_tok in {
+                "hours", "hour", "hrs", "years", "year", "months", "days", "minutes",
+            }:
+                ctx_words: list[str] = []
+                for k in range(idx - 1, max(-1, idx - 5), -1):
+                    raw_prev = str(words[k].get("word", "")).strip()
+                    if raw_prev.endswith((".", "!", "?")):
+                        break
+                    tok_prev = raw_prev.strip(" ,.!?:;")
+                    if tok_prev:
+                        ctx_words.insert(0, tok_prev)
+                if len(ctx_words) > 1 and ctx_words[-1].casefold() in {"for", "in", "of", "at", "about", "around"}:
+                    ctx_words.pop()
+                sub = " ".join(ctx_words).upper()[:30] if ctx_words else "DURATION LOGGED"
+                anchors.append((t_w, min(duration - 0.5, t_w + 3.2), f"{num_tok} {unit_tok.upper()}", sub))
+                break
+
+    for idx, (raw_s, raw_e, headline, sublabel) in enumerate(anchors):
+        if len(results) >= max_events:
+            break
+        ev_start = max(1.0, round(raw_s, 3))
+        ev_end = min(round(duration - 0.5, 3), round(max(ev_start + 1.8, raw_e), 3))
+        ev_dur = round(ev_end - ev_start, 3)
+        if ev_dur < 1.5 or _has_cut_near(ev_start, min(ev_end, ev_start + 1.2)):
+            continue
+        if not headline:
+            continue
+        occupied.append((ev_start, ev_end))
+        comp_id = f"auto-metric-{idx + 1}"
+        layers: list[dict[str, Any]] = [
+            {
+                "id": "card_bg",
+                "kind": "rect",
+                "x": cx,
+                "y": cy,
+                "size": [0.39, 0.105],
+                "color": [14, 16, 22],
+                "opacity": 0.90,
+                "shadow": 8.0,
+                "tracks": {
+                    "scale": [
+                        {"t": 0.0, "value": 0.78},
+                        {"t": 0.34, "value": 1.0, "ease": "overshoot"},
+                    ],
+                    "opacity": [
+                        {"t": 0.0, "value": 0.0},
+                        {"t": 0.14, "value": 0.90, "ease": "bezier", "bezier": [0.16, 1.0, 0.30, 1.0]},
+                        {"t": max(0.2, ev_dur - 0.22), "value": 0.90},
+                        {"t": ev_dur, "value": 0.0},
+                    ],
+                },
+            },
+            {
+                "id": "card_rule",
+                "kind": "path",
+                "x": cx,
+                "y": round(cy + 0.036, 4),
+                "size": [0.36, 0.02],
+                "points": [[0.04, 0.5], [0.96, 0.5]],
+                "color": [244, 63, 94],
+                "stroke": 3.0,
+                "tracks": {
+                    "reveal": [
+                        {"t": 0.06, "value": 0.0},
+                        {"t": 0.48, "value": 1.0, "ease": "bezier", "bezier": [0.16, 1.0, 0.30, 1.0]},
+                    ],
+                    "opacity": [
+                        {"t": 0.0, "value": 0.0},
+                        {"t": 0.14, "value": 1.0},
+                        {"t": max(0.2, ev_dur - 0.22), "value": 1.0},
+                        {"t": ev_dur, "value": 0.0},
+                    ],
+                },
+            },
+            {
+                "id": "card_num",
+                "kind": "text",
+                "x": cx,
+                "y": round(cy - 0.012, 4),
+                "size": [0.39, 0.055],
+                "text": headline.upper(),
+                "font": "Bebas Neue",
+                "font_px": 34,
+                "color": [248, 250, 252],
+                "tracks": {
+                    "opacity": [
+                        {"t": 0.08, "value": 0.0},
+                        {"t": 0.24, "value": 1.0, "ease": "bezier", "bezier": [0.16, 1.0, 0.30, 1.0]},
+                        {"t": max(0.2, ev_dur - 0.20), "value": 1.0},
+                        {"t": ev_dur, "value": 0.0},
+                    ]
+                },
+            },
+        ]
+        if sublabel:
+            layers.append(
+                {
+                    "id": "card_sub",
+                    "kind": "text",
+                    "x": cx,
+                    "y": round(cy + 0.022, 4),
+                    "size": [0.38, 0.028],
+                    "text": sublabel,
+                    "font": "Inter",
+                    "font_px": 13,
+                    "color": [210, 216, 228],
+                    "tracks": {
+                        "opacity": [
+                            {"t": 0.12, "value": 0.0},
+                            {"t": 0.30, "value": 0.95},
+                            {"t": max(0.2, ev_dur - 0.20), "value": 0.95},
+                            {"t": ev_dur, "value": 0.0},
+                        ]
+                    },
+                }
+            )
+        results.append(
+            EditorialEvent(
+                kind="diagram",
+                start=ev_start,
+                end=ev_end,
+                decision=f"auto_metric:{headline}",
+                reason="Grounded spoken quantitative claim.",
+                payload={
+                    "composition": {
+                        "version": 1,
+                        "event_id": comp_id,
+                        "graphic_type": "metric_card",
+                        "clock": "output",
+                        "anchor_refs": [headline],
+                        "sound_ref": "ui_blip",
+                        "quality": "final" if quality == "final" else "draft",
+                        "fallback": "omit_composition",
+                        "protected": protected,
+                        "layers": layers,
+                    }
+                },
+            ).model_dump()
+        )
+
+    # 2. Grounded Q&A reversal depth headline behind Vision-segmented speaker cutout
+    if allow_roto and len(results) < max_events:
+        accent = plan_dialogue_accent(words, duration)
+        if accent is not None:
+            r_start = max(0.5, round(float(accent.start) - 0.06, 3))
+            r_end = min(round(duration - 0.4, 3), round(float(accent.start) + 1.25, 3))
+            r_dur = round(r_end - r_start, 3)
+            overlaps = any(not (r_end <= s - 1.2 or r_start >= e + 1.2) for s, e in occupied)
+            if r_dur >= 0.75 and not overlaps and not _has_cut_near(r_start, r_end):
+                word_text = str((accent.payload or {}).get("word") or accent.decision).strip(".,!?\"'").upper()[:18]
+                if word_text:
+                    results.append(
+                        EditorialEvent(
+                            kind="depth_title",
+                            start=r_start,
+                            end=r_end,
+                            decision=f"auto_roto_depth:{word_text}",
+                            reason="Grounded Q&A reversal with live subject depth separation.",
+                            payload={
+                                "composition": {
+                                    "version": 1,
+                                    "event_id": "auto-roto-depth-1",
+                                    "graphic_type": "roto_depth_headline",
+                                    "clock": "output",
+                                    "anchor_refs": [word_text],
+                                    "sound_ref": "sub_hit",
+                                    "quality": "final" if quality == "final" else "draft",
+                                    "fallback": "omit_composition",
+                                    "layers": [
+                                        {
+                                            "id": "depth_headline",
+                                            "kind": "text",
+                                            "x": 0.5,
+                                            "y": 0.19,
+                                            "size": [0.92, 0.22],
+                                            "text": word_text,
+                                            "font": "Bebas Neue",
+                                            "font_px": 116,
+                                            "color": [244, 237, 225],
+                                            "shadow": 6.0,
+                                            "tracks": {
+                                                "y": [
+                                                    {"t": 0.0, "value": 0.23},
+                                                    {"t": 0.28, "value": 0.19, "ease": "bezier", "bezier": [0.16, 1.0, 0.30, 1.0]},
+                                                ],
+                                                "opacity": [
+                                                    {"t": 0.0, "value": 0.0},
+                                                    {"t": 0.14, "value": 0.96},
+                                                    {"t": max(0.18, r_dur - 0.18), "value": 0.96},
+                                                    {"t": r_dur, "value": 0.0},
+                                                ],
+                                            },
+                                        },
+                                        {
+                                            "id": "live_speaker_fg",
+                                            "kind": "roto_fg",
+                                            "x": 0.5,
+                                            "y": 0.5,
+                                            "size": [1.0, 1.0],
+                                            "light_wrap": 0.24,
+                                            "contour_px": 2,
+                                            "contour_color": [244, 237, 225],
+                                            "tracks": {
+                                                "scale": [
+                                                    {"t": 0.0, "value": 1.0},
+                                                    {"t": min(0.32, r_dur * 0.45), "value": 1.03, "ease": "overshoot"},
+                                                    {"t": r_dur, "value": 1.0, "ease": "in_out"},
+                                                ]
+                                            },
+                                        },
+                                    ],
+                                }
+                            },
+                        ).model_dump()
+                    )
+    return results
+
+
 def plan_editorial_events(
     timeline: GraphicsTimeline,
     *,

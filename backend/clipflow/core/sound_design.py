@@ -28,6 +28,11 @@ SUPPORTED_SFX = (
     "click",
     "riser",
     "ambient_warm",
+    "reverse_whoosh",
+    "sub_hit",
+    "tape_stop",
+    "ui_blip",
+    "shutter",
 )
 
 
@@ -242,6 +247,43 @@ def _synth_sfx_samples(name: str) -> np.ndarray:
         shimmer = _glide_phase(180.0 + 960.0 * ramp) * 0.25
         mono = (air + shimmer) * ramp * np.clip((dur - t) / 0.03, 0.0, 1.0)
         stereo = _pan_stereo(mono, 0.0)
+    elif key == "reverse_whoosh":
+        dur = 0.55
+        t = np.arange(int(dur * SAMPLE_RATE)) / SAMPLE_RATE
+        u = t / dur
+        env = (u ** 3.1) * np.clip((1.0 - u) / 0.04, 0.0, 1.0)
+        air = _shaped_band_noise(len(t), 220.0 + 2400.0 * (u ** 2.0), np.full(len(t), 1.25), seed=901)
+        sweep = _glide_phase(140.0 + 1750.0 * (u ** 2.2)) * 0.38
+        stereo = _pan_stereo((air * 0.65 + sweep) * env, -0.35 + 0.35 * u)
+    elif key == "sub_hit":
+        dur = 0.80
+        t = np.arange(int(dur * SAMPLE_RATE)) / SAMPLE_RATE
+        freq = 32.0 + 64.0 * np.exp(-t / 0.07)
+        sub = _glide_phase(freq) * np.exp(-t / 0.23)
+        punch = _shaped_band_noise(len(t), np.full(len(t), 950.0), np.full(len(t), 1.5), seed=902) * np.exp(-t / 0.015) * 0.42
+        mono = np.tanh((sub * 0.92 + punch) * 1.35) * np.clip(t / 0.002, 0.0, 1.0) * np.clip((dur - t) / 0.06, 0.0, 1.0)
+        stereo = _pan_stereo(mono, 0.0)
+    elif key == "tape_stop":
+        dur = 0.48
+        t = np.arange(int(dur * SAMPLE_RATE)) / SAMPLE_RATE
+        u = t / dur
+        freq = 440.0 * np.maximum(0.0, 1.0 - u ** 0.72) ** 2 + 28.0
+        mono = _glide_phase(freq) * np.exp(-u * 2.8) * np.clip(t / 0.003, 0.0, 1.0) * np.clip((dur - t) / 0.03, 0.0, 1.0)
+        stereo = _pan_stereo(mono, 0.0)
+    elif key == "ui_blip":
+        dur = 0.16
+        t = np.arange(int(dur * SAMPLE_RATE)) / SAMPLE_RATE
+        p1 = np.sin(2.0 * math.pi * 980.0 * t) * np.exp(-t / 0.031)
+        t2 = np.maximum(0.0, t - 0.04)
+        p2 = np.where(t >= 0.04, 0.65 * np.sin(2.0 * math.pi * 1470.0 * t2) * np.exp(-t2 / 0.026), 0.0)
+        stereo = _pan_stereo((p1 + p2) * np.clip(t / 0.001, 0.0, 1.0), 0.12)
+    elif key == "shutter":
+        dur = 0.12
+        t = np.arange(int(dur * SAMPLE_RATE)) / SAMPLE_RATE
+        sn1 = _shaped_band_noise(len(t), np.full(len(t), 2200.0), np.full(len(t), 1.6), seed=903)
+        sn2 = _shaped_band_noise(len(t), np.full(len(t), 1450.0), np.full(len(t), 1.4), seed=904)
+        env = np.exp(-t / 0.009) + 0.62 * np.exp(-np.abs(t - 0.035) / 0.007)
+        stereo = _pan_stereo((sn1 * 0.6 + sn2 * 0.4) * env * np.clip(t / 0.0005, 0.0, 1.0), 0.0)
     else:
         # ambient_warm: soft low-level studio air bed
         dur = 3.0
@@ -290,25 +332,25 @@ def plan_sfx_events(
     if not cfg.sound_design_enabled or duration_sec < 0.4:
         return []
 
+    valid_struct = [
+        {
+            "t": round(float(ev["t"]), 4),
+            "name": str(ev["name"]).lower().strip(),
+            "gain_db": round(_clamp(ev.get("gain_db"), -42.0, -6.0, -26.0), 1),
+        }
+        for ev in (cfg.structural_sfx_events or [])
+        if isinstance(ev, dict)
+        and str(ev.get("name", "")).lower().strip() in SUPPORTED_SFX
+        and 0.0 <= float(ev.get("t", -1.0)) <= max(0.0, duration_sec - 0.05)
+    ]
     if cfg.structural_sfx_only:
-        valid_struct = [
-            {
-                "t": round(float(ev["t"]), 4),
-                "name": str(ev["name"]).lower().strip(),
-                "gain_db": round(_clamp(ev.get("gain_db"), -42.0, -6.0, -26.0), 1),
-            }
-            for ev in (cfg.structural_sfx_events or [])
-            if isinstance(ev, dict)
-            and str(ev.get("name", "")).lower().strip() in SUPPORTED_SFX
-            and 0.0 <= float(ev.get("t", -1.0)) <= max(0.0, duration_sec - 0.05)
-        ]
         return sorted(valid_struct, key=lambda ev: ev["t"])
 
     if cfg.sfx_intensity <= 0.01:
-        return []
+        return sorted(valid_struct, key=lambda ev: ev["t"])
 
     gain_offset = (cfg.sfx_intensity - 0.5) * 8.0
-    events: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = list(valid_struct)
     min_gap = 1.6
 
     def _can_place(t: float) -> bool:
