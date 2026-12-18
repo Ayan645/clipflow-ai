@@ -78,6 +78,7 @@ def analyze_reference_video(
     *,
     hardware_profile: str = "auto",
     max_analysis_sec: float = 90.0,
+    include_timeline_inputs: bool = False,
 ) -> dict[str, Any]:
     """Extract objective temporal, color, framing, and audio Style DNA from a local video."""
     resolved = Path(video_path).resolve()
@@ -149,6 +150,7 @@ def analyze_reference_video(
     lumas, sats, warmths, contrasts = [], [], [], []
     face_counts: list[int] = []
     face_boxes_y: list[tuple[float, float]] = []
+    timeline_frames = []
     sample_ts = [round(window_dur * (i + 0.5) / 8.0, 2) for i in range(8)]
     try:
         for ts in sample_ts:
@@ -170,6 +172,19 @@ def analyze_reference_video(
                 sh = small.shape[0]
                 for (_, fy, _, fbh) in faces:
                     face_boxes_y.append((round(fy / sh, 3), round((fy + fbh) / sh, 3)))
+            if include_timeline_inputs:
+                sh, sw = small.shape[:2]
+                timeline_frames.append({
+                    "requested_sec": ts,
+                    "face_boxes_xywh": None if haar.empty() else [
+                        [round(x / sw, 3), round(y / sh, 3), round(fw / sw, 3), round(fh / sh, 3)]
+                        for x, y, fw, fh in faces
+                    ],
+                    "luma_255": round(lumas[-1], 1),
+                    "saturation_255": round(sats[-1], 1),
+                    "warmth_r_minus_b": round(warmths[-1], 1),
+                    "tonal_contrast": round(contrasts[-1], 1),
+                })
     finally:
         cap.release()
 
@@ -186,6 +201,7 @@ def analyze_reference_video(
     audio_rms_db = None
     audio_crest_db = None
     pause_ratio = 0.0
+    block_dbfs_percentiles = None
     if a_stream is not None:
         aud = subprocess.run(
             [
@@ -205,7 +221,11 @@ def analyze_reference_video(
                 win_n = 1600  # 200ms blocks
                 blocks = pcm[: (len(pcm) // win_n) * win_n].reshape(-1, win_n)
                 block_rms = np.sqrt(np.mean(blocks * blocks, axis=1))
-                pause_ratio = round(float(np.mean(block_rms < (rms * 0.22))), 2)
+                if len(block_rms):
+                    pause_ratio = round(float(np.mean(block_rms < (rms * 0.22))), 2)
+                    if include_timeline_inputs:
+                        levels = 20 * np.log10(np.maximum(block_rms, 1e-6))
+                        block_dbfs_percentiles = [round(float(v), 1) for v in np.percentile(levels, [10, 50, 90])]
 
     # 4. Convert measured telemetry -> honest inferred editorial Style DNA & ClipFlow preset patch
     is_fast_hook_editorial = opening_median <= 3.0 and cuts_per_min >= 8.0
@@ -225,7 +245,7 @@ def analyze_reference_video(
         rec_style = "modern_podcast"
         pacing_label = "balanced_editorial"
 
-    observations = inspect_bursts(resolved, window_dur)
+    observations = inspect_bursts(resolved, window_dur, include_timeline_inputs=include_timeline_inputs)
     count = observations["approximate_words"]
     caption_mode = ("single_word" if count<=1.5 else "phrase") if count is not None else "unknown"
     color_preset = "kodak_warm" if mean_warmth >= 18.0 else ("moody_doc" if mean_luma < 85.0 else "clean_commercial")
@@ -258,6 +278,11 @@ def analyze_reference_video(
     }
 
     return {
+        **({"timeline_inputs": {
+            "boundaries_sec": boundaries,
+            "frame_samples": timeline_frames,
+            "audio_block_dbfs_p10_p50_p90": block_dbfs_percentiles,
+        }} if include_timeline_inputs else {}),
         "source_name": resolved.name,
         "measured": {
             "width": width,
