@@ -122,6 +122,28 @@ def test_videomd_render_marks_inferred_and_hides_raw_ocr(detector_output):
     assert "text_boxes~=1" in md
     assert "Flash candidates separated from cuts: 1" in md
     assert "untrusted reference words" not in md
+    assert "approx_tokens:" in md
+    assert "chars:" in md
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="Requires local FFmpeg")
+def test_scan_with_rust_cli_smoke(tmp_path):
+    video = tmp_path / "rust_scan_smoke.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=black:s=160x96:r=25:d=1",
+            "-f", "lavfi", "-i", "color=c=white:s=160x96:r=25:d=1",
+            "-filter_complex", "concat=n=2:v=1:a=0",
+            "-c:v", "mpeg4", str(video),
+        ],
+        check=True,
+    )
+    report = reference.scan_with_rust_cli(video, seconds=2.0, cache_dir=tmp_path / "cache", output_format="json")
+    if report is None:
+        pytest.skip("clipflow-scan binary not built")
+    assert report["engine"].startswith("clipflow-scan-rs/")
+    assert [round(s["start_sec"], 1) for s in report["shots"]] == [0.0, 1.0]
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="Requires local FFmpeg")

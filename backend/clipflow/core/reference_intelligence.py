@@ -283,10 +283,38 @@ def render_videomd(profile: dict) -> str:
         "median_shot_sec": card["median_shot_sec"],
         "music_alignment_status": card["music_alignment_status"],
         "ai_interpretations": len(profile.get("ai_interpretations") or []),
-        "tokens": _estimate_tokens(body),
+        "chars": len(body),
+        "approx_tokens": _estimate_tokens(body),
     }
     fm = yaml.safe_dump(meta, allow_unicode=True, sort_keys=False, width=1000).strip()
     return f"---\n{fm}\n---\n\n{body}\n"
+
+
+def scan_with_rust_cli(
+    video: Path,
+    *,
+    seconds: float = 30.0,
+    cache_dir: Path | None = None,
+    score: Path | None = None,
+    score_at: float = 0.0,
+    output_format: str = "json",
+) -> dict | str | None:
+    """Invoke the compiled `clipflow-scan` Rust CLI for low-RAM reference scans; None if absent."""
+    repo_root = Path(__file__).resolve().parents[3]
+    binary = repo_root / "rust" / "target" / "release" / "clipflow-scan"
+    if not binary.is_file():
+        return None
+    if output_format not in {"json", "videomd", "card"}:
+        raise ValueError(f"Unsupported output_format: {output_format}")
+    cmd = [str(binary), str(video), "--seconds", str(float(seconds)), "--format", output_format]
+    if cache_dir is not None:
+        cmd.extend(["--cache-dir", str(cache_dir)])
+    if score is not None:
+        cmd.extend(["--score", str(score), "--score-at", str(float(score_at))])
+    res = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=60)
+    if output_format == "videomd":
+        return res.stdout
+    return json.loads(res.stdout)
 
 
 def inspect_reference(
