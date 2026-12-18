@@ -312,8 +312,11 @@ def ensure_sfx_wav(name: str, sfx_cache_dir: Path) -> Path:
 
     native = get_native()
     if native is not None:
-        native.write_sfx_wav(clean, str(target))
-        return target
+        try:
+            native.write_sfx_wav(clean, str(target))
+            return target
+        except ValueError:
+            pass  # Fall back cleanly for newer Python-only SFX names.
 
     stereo = _synth_sfx_samples(clean)
     pcm16 = np.round(stereo * 32767.0).clip(-32768, 32767).astype("<i2")
