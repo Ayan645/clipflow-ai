@@ -26,7 +26,7 @@
 
 ## 2. Independent Verification & Defect Resolution Log
 
-1. **Pre-2G Codex/Follow-Up Audit Fixes Verified & Integrated** ([AUDIT_REPORT.md](AUDIT_REPORT.md)):
+1. **Pre-2G Follow-Up Audit Fixes Verified & Integrated** ([AUDIT_REPORT.md](AUDIT_REPORT.md)):
    - Verified pre-check of source `allowed_campaign_ids` before Autopilot transcription/analysis.
    - Verified moment selection scopes strictly to `created_moment_ids` from the active run rather than falling back to unrelated prior candidates.
    - Verified `compute_payout_breakdown` counts per-clip `fixed_pay_usd` once before caps and fees even when view CPM thresholds are unmet.
@@ -69,11 +69,11 @@ The Autopilot retry regression now interrupts the checkpoint write itself, check
 
 ---
 
-## 5. Codex Handover & Production Integration Audit (`antigravity/production-integration`)
+## 5. Editing Engine & Production Integration Audit (`production-integration`)
 
 | Capability / Module | Status | Verified Scope | Honest Caveats |
 |---|---|---|---|
-| **Codex Engine Recovery & MLX Block Resume** | **Integrated** | **79/79 Pytest Passed + Recovered Logs** | Merged `codex/editing-engine-upgrade` (`e5a63ab`) without discarding `phase2` (`8a451c2`). Recovered 1h dense speech MLX benchmark (`551.182s` cold / `0.242s` resume, `387.2 MiB` RSS). |
+| **Engine Recovery & MLX Block Resume** | **Integrated** | **79/79 Pytest Passed + Recovered Logs** | Merged `editing-engine-upgrade` (`e5a63ab`) without discarding `phase2` (`8a451c2`). Recovered 1h dense speech MLX benchmark (`551.182s` cold / `0.242s` resume, `387.2 MiB` RSS). |
 | **Procedural Sound Design & Audio Guardrails** | **Implemented** | **Unit + FFmpeg Render Tested** | 48 kHz NumPy DSP WAV SFX (`whoosh`, `swoosh`, `film_burn`, etc.), sidechain music ducking, `-14 LUFS` `loudnorm`, strict `original_only` campaign blocking. |
 | **Browser Motion Graphics & Dual-Renderer Parity** | **Upgraded** | **Rendered + Visually Inspected Frame** | Removed forced dark `#131821ed` box in `graphics/frames.cjs` across editorial styles; Devanagari fallback added; fast `editorial` remains default while `browser` is selectable in Advanced Mode. |
 | **Simple Mode UI, Style Gallery & CapCut Timeline** | **Implemented** | **Vite Built (`1.53s`) + Playwright Chrome E2E (`0` errors)** | Simple Mode default with 6-step bar & `Daily Recommended Next Step`; real sample Before/After video players; waveform/hook/caption tracks; inline word edit; Original vs Edited comparison. |

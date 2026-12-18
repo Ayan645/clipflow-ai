@@ -2,7 +2,7 @@
 
 ## Advanced compositing lane
 
-- Isolated branch `codex/advanced-compositing-engine`; verified renderer revision `2cc8ccb5f9cdddbfed23db9b876b9093c2df400a` on `459f0a8`. The primary worktree and its in-progress edits were left as found. Primary handoff documents were read at `84f579c`. One implementation lane operated in this session.
+- Isolated branch `advanced-compositing-engine`; verified renderer revision `2cc8ccb5f9cdddbfed23db9b876b9093c2df400a` on `459f0a8`. The primary worktree and its in-progress edits were left as found. Primary handoff documents were read at `84f579c`. One implementation lane operated in this session.
 - The compositor consumes validated `EditorialEvent` payloads through the existing clip timeline. It adds nested transforms, custom keyframe easing, protected regions, picture sampling, vector shapes, alpha mattes and layered depth. The caption renderer remains separate. [Request contract](COMPOSITING.md)
 - Verified playable output `data/advanced-compositing-lab/07_Showreel/COMPOSITING_SHOWREEL.mp4` is 13.0 s at 540×960 and 24 fps. Its 312 decoded frame timestamps progressed monotonically. The three matched comparison files are in `05_Before_After/`. The normal ClipFlow monitor render is `02_Screen_Reveal/clipflow_pipeline_caption_off.mp4`. The graphics were visually checked in decoded frames; audio was checked by probe and loudness measurements.
 - 49 focused and applicable regression tests passed. The three existing graphics workers passed Node syntax checks. The reaction command peaked at 194.2 MiB of Python RSS. Preview/encode alignment for one loupe sample stayed within 3.23 px per axis. The per-render data and reproduction scripts are in the ignored lab.

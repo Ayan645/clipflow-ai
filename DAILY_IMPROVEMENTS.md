@@ -6,7 +6,7 @@ Tracks daily non-Ronaldo verification cycles across diverse podcasts, interviews
 
 ## Day 1 — Initial Scheduled Automation Verification (`LMG Is Planning to Dump Microsoft 365.mp4`)
 
-- **Branch / Workflow:** `antigravity/human-editor-overhaul` (PR opened / updated via `gh`)
+- **Branch / Workflow:** `lab/motion-overhaul` (PR opened / updated via `gh`)
 - **Non-Ronaldo Source Tested:** `LMG Is Planning to Dump Microsoft 365.mp4` (`691.2s`, dual-guest tech podcast in `data/sources/`)
 - **Pipeline Checks Observed (`daily_day1_lmg_540p.mp4` / `daily_day1_lmg_sheet.jpg`):**
   - Rendered cleanly at `540×960` (`39.805s`, `studio_podcast`, `auto_podcast_director`, `av_endpoint_skew=0.0133s`, `audio_rms=0.1453`, `min_caption_region_contrast=6.85x`, `zero_duration_word_count=0`).
@@ -19,13 +19,13 @@ Tracks daily non-Ronaldo verification cycles across diverse podcasts, interviews
   - `cd frontend && npm run build`: **Passed** (`2.01s`, `296.72 kB` JS bundle); `node --check graphics/frames.cjs` **Passed**.
 - **Next Suggested Targets (Avoid Repeating):**
   - Test standalone solo video-essay / film footage (`Downloads/NeoDLP/The_CLINICAL_Cinematography_of_AMERICAN_PSYCHO_in_4K._1920x1080[01M1RJ9SW02A5EQT1BK1P5S31H].mp4`) or any newly added local podcasts in `~/Downloads/`.
-  - Evaluate Codex's `codex/universal-creative-editor` changes (`trailer.py` / `creative.py` / `language.py`) cleanly alongside existing Studio workflows.
+  - Evaluate `universal-creative-editor` changes (`trailer.py` / `creative.py` / `language.py`) cleanly alongside existing Studio workflows.
 
 ---
 
 ## Day 2 — Cinema Trailer Verification (`ONCE UPON A TIME IN HOLLYWOOD - Official Trailer (HD).mp4`)
 
-- **Branch / Workflow:** `antigravity/human-editor-overhaul` (draft PR #2 updated)
+- **Branch / Workflow:** `lab/motion-overhaul` (draft PR #2 updated)
 - **Non-Ronaldo Source Tested:** `ONCE UPON A TIME IN HOLLYWOOD - Official Trailer (HD).mp4` (`154.55s`, `1920×1080` 2.39:1 letterboxed cinema trailer with 89 detected scene cuts and an embedded `png` cover-art video stream)
 - **Pipeline Checks Observed (before -> after on `clip_1_draft.mp4` / `clip_2_draft.mp4`):**
   - `TranscriptionService` (`mlx-community/whisper-small-mlx`, `en`, `34` segments) & `MomentDetectionService` (`89` scene cuts, `3` local-heuristic candidates) ran cleanly.

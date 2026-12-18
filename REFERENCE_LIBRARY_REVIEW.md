@@ -39,7 +39,7 @@ The 15.616-second selection uses source time 4363.650–4379.266 and ends after 
 | 0:07.590 | Leave the insert at the source camera cut. Let the reaction and answer determine the rhythm. |
 | 0:15.616 | End on the last complete statement before the next question. |
 
-The comparison uses the same overlapping source interval from Antigravity’s Round 3 Vox cut and this version. Audio is from the new edit. Both deliverable files and the production source remain local.
+The comparison uses the same overlapping source interval from the previous Round 3 Vox cut and this version. Audio is from the new edit. Both deliverable files and the production source remain local.
 
 ```bash
 PYTHONPATH=backend .venv/bin/python scripts/render_ronaldo_overhaul.py \

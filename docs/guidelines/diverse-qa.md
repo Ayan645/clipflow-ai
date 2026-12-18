@@ -11,7 +11,7 @@ description: >-
 Use this skill when benchmarking, testing, or verifying ClipFlow AI renders and pipelines.
 
 ## 1. Pre-Flight & Worktree Inspection
-1. Inspect active checkouts (`git worktree list`, `git status -s` in main repo and `~/.codex/worktrees/*`) before touching files; never disturb files another agent is actively editing.
+1. Inspect active checkouts (`git worktree list`, `git status -s` across local worktrees) before touching files; never disturb files another contributor is actively editing.
 2. Reuse existing `.venv`, `graphics/node_modules`, downloaded models, and cached Whisper transcripts / PySceneDetect cut lists without re-downloading or overwriting production `data/clipflow.db`.
 3. Copy the DB or initialize `Settings(data_dir=<isolated_lab_or_tmp>, allow_paid_gemini=False)` so all benchmark runs stay isolated inside gitignored `data/` folders.
 

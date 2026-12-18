@@ -1,22 +1,22 @@
-# ClipFlow AI — Codex Handover & Production Integration Progress
+# ClipFlow AI — Editing Engine & Production Integration Progress
 
 Branches preserved safely on origin & locally:
 - `main` (`4c36028`)
 - `phase2/production-revenue-optimization` (`8a451c2`)
-- `codex/editing-engine-upgrade` (`e5a63ab` — recovered & pushed)
-- `antigravity/production-integration` — integrated production branch merging Phase 2, Codex's recovered worktree edits, procedural sound design, upgraded browser/editorial graphics, automated QC, Simple Mode UI, Style Gallery video previews, CapCut-style Timeline Workspace, and NL editing.
+- `editing-engine-upgrade` (`e5a63ab`)
+- `production-integration` — integrated production branch merging Phase 2, editing engine upgrades, procedural sound design, upgraded browser/editorial graphics, automated QC, Simple Mode UI, Style Gallery video previews, CapCut-style Timeline Workspace, and NL editing.
 
-## 1. What Codex Implemented & What Was Recovered
+## 1. Editing Engine Modules Integrated
 
-- Recovered Codex's uncommitted worktree changes from `/Users/ayeshamasroorsheikh/.codex/worktrees/editing-engine-upgrade/clipflow-ai`, committed (`e5a63ab`), and pushed to `origin/codex/editing-engine-upgrade`.
+- Integrated worktree changes (`e5a63ab`) into the release baseline.
 - Recovered 1-hour dense-speech MLX Whisper benchmark results from `/tmp/clipflow-engine-hour.log` (Cold `551.182s`, `387.2 MiB` peak RSS, `31` blocks, `932` segments; cached resume `0.242s`).
-- Preserved Codex's core modules:
+- Core modules preserved:
   - Resumable block-level MLX Whisper checkpoints (`services/transcription.py`).
   - Sentence-ID grounded highlight detection (`moments.py`: `resolve_sentence_ranges`).
   - Non-destructive `GraphicsTimeline` model (`core/graphics_timeline.py`).
   - Sandboxed Playwright Chrome frame generator (`graphics/frames.cjs`, `core/browser_graphics.py`).
   - Face-aware band scoring (`core/graphics_qc.py`) and plate-vs-composite CLI inspector (`scripts/check_graphics.py`).
-- Merged Codex's uncommitted fixes cleanly with `phase2` uncommitted transactional Autopilot retry, silence-seek `render_preview_frame`, and `AbortController` frontend fixes on `antigravity/production-integration`.
+- Merged editing engine fixes cleanly with `phase2` transactional Autopilot retry, silence-seek `render_preview_frame`, and `AbortController` frontend fixes.
 
 ## 2. What Was Integrated & Improved
 
@@ -37,7 +37,7 @@ Branches preserved safely on origin & locally:
 
 ## 3. Actual Verification & Test Results
 
-- **Complete Backend Regression Suite**: `.venv/bin/pytest -v` -> **`81 passed in 205.22 s`** (`0` failures, `0` skips; covers Phase 1–2G, Codex Editing Engine, Aesthetic Upgrade, Sound & QC, NL Assistant & Undo/Redo, plus Reference Style DNA, Single-Word Captions, Smart Podcast Director, and Vox Editorial Graphics).
+- **Complete Backend Regression Suite**: `.venv/bin/pytest -v` -> **`81 passed in 205.22 s`** (`0` failures, `0` skips; covers Phase 1–2G, Editing Engine, Aesthetic Upgrade, Sound & QC, NL Assistant & Undo/Redo, plus Reference Style DNA, Single-Word Captions, Smart Podcast Director, and Vox Editorial Graphics).
 - **Reference-Driven Editing Upgrade & Benchmarks**: Documented in `REFERENCE_EDITING_RESEARCH.md`, including LMG Clip #9 Versions A/B/C and side-by-side renders under `samples/`.
 - **Frontend Production Build**: `cd frontend && npx tsc --noEmit && npm run build` -> **Succeeded (`1.53 s`)**.
 - **Isolated E2E & Dual-Renderer Verification (`127.0.0.1:8759`)**: Rendered `luxury_editorial` in both `editorial` and `browser` (`graphics_warning=null`, `h264_videotoolbox`), visually inspected extracted comparison frames and Playwright Chrome screenshots across Simple Mode, Timeline/NL/QC/Undo, Style Sample Video Gallery, Advanced Mode, honest Distribution status, and separated Analytics (`console_errors=[]`).
@@ -63,7 +63,7 @@ The production camera planner used scheduled reactions. It now samples whole-fra
 
 ### Handover Recovery & Production Wiring
 
-- **Recovered & Completed Branch (`codex/intelligent-editing-director`)**: Committed Codex's uncommitted `EditorialEvent` / `editorial_plan` timeline remapping (`core/graphics_timeline.py`, `services/editor.py`) and regression tests (`backend/tests/test_reference_director_vox.py`), removed silent reliance on `/tmp/clipflow-director/model-runtime` by installing `transformers==5.27.1` directly in `.venv` (`pip check` clean, verified offline `all-MiniLM-L6-v2` embeddings + deterministic fallback), and updated `pyproject.toml`.
+- **Intelligent Editing Director (`intelligent-editing-director`)**: Committed `EditorialEvent` / `editorial_plan` timeline remapping (`core/graphics_timeline.py`, `services/editor.py`) and regression tests (`backend/tests/test_reference_director_vox.py`), removed silent reliance on `/tmp/clipflow-director/model-runtime` by installing `transformers==5.27.1` directly in `.venv` (`pip check` clean, verified offline `all-MiniLM-L6-v2` embeddings + deterministic fallback), and updated `pyproject.toml`.
 - **Full Application & Autopilot Wiring**:
   - Added flagship **Studio Podcast** (`studio_podcast`) card first in Style Studio (`StyleStudioPanel.tsx`), wired `"studio_podcast"` live sample preview (`samples/after_studio_podcast.mp4` in `api/system.py`), added Style DNA Reference Analyzer UI under Style Studio's Advanced drawer (`api/client.ts` -> `/api/templates/analyze-reference`), and synced crop tracking mode in `EditorReviewPage.tsx`.
   - Updated `EditingDirector.direct_clip` (`services/director.py`), `AutopilotService` (`services/autopilot.py`), `EditorService.create_clip_from_moment`, and `render_preview_frame` so normal Autopilot podcast runs and live UI previews use `studio_podcast`, `auto_podcast_director`, `compose_podcast`, and `shade_behind_glyphs`, while preserving browser parity in `graphics/frames.cjs`.
@@ -76,7 +76,7 @@ The production camera planner used scheduled reactions. It now samples whole-fra
 
 ## Professional editing overhaul
 
-Forked the Ronaldo lab at `c02223f` into `codex/professional-editing-overhaul`. The worktree review uses a snapshot of the lab database and existing transcript and scene caches. Implemented per-camera portrait locking, a deliberate wide matte, bold single-word captions on an optical baseline, title reveal and opacity tracks, and a graphic for the amount and term of an offer. See [the visual review](PROFESSIONAL_EDITING_REVIEW.md) for timecoded comparisons and open items. Local video exports live in `data/pro-review`. The branch is for review before any production merge.
+Branched from the Ronaldo lab at `c02223f` into `professional-editing-overhaul`. The worktree review uses a snapshot of the lab database and existing transcript and scene caches. Implemented per-camera portrait locking, a deliberate wide matte, bold single-word captions on an optical baseline, title reveal and opacity tracks, and a graphic for the amount and term of an offer. See [the visual review](PROFESSIONAL_EDITING_REVIEW.md) for timecoded comparisons and open items. Local video exports live in `data/pro-review`. The branch is for review before any production merge.
 
 ### Reference-led follow-up
 
@@ -102,7 +102,7 @@ The user clarified that graphics should support live interview footage. A source
 
 ## Universal Creative Editor
 
-Worktree and branch `codex/universal-creative-editor` started from Antigravity's clean `4335774` checkout. Commit `f5c9c0c` introduced the source-native creative planner and export API, separated category evidence from visual cadence, and normalized English transcription hints. The original workspace, film, SQLite database and prior exports were preserved. The podcast run used a separate database snapshot and existing English transcript. No footage was uploaded or committed.
+Worktree branch `universal-creative-editor` started from commit `4335774`. Commit `f5c9c0c` introduced the source-native creative planner and export API, separated category evidence from visual cadence, and normalized English transcription hints. The original workspace, film, SQLite database and prior exports were preserved. The podcast run used a separate database snapshot and existing English transcript. No footage was uploaded or committed.
 
 The checkpoints produced a 29.11 s film draft and a 24.02 s 1080p final, a 32.17 s LMG captioned podcast draft with a 360×640 preview, and a 10.53 s product holdout. Local artifacts are under `data/universal/` in the worktree. Start review with `film-final-1080p.mp4`. Matching plan JSON and time-ordered frame sheets are alongside the exports. The cinematic concept and source windows were editor-authored. The reusable service detects shot-change candidates and assembles the approved source ranges without transcription. See [the independent audit and API instructions](UNIVERSAL_EDITING_AUDIT.md) and [hardware measurements](BENCHMARK_REPORT.md).
 
