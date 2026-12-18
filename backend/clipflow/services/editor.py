@@ -25,6 +25,7 @@ from clipflow.config import Settings
 from clipflow.core.browser_graphics import alpha_movie, browser_frames, render_environment
 from clipflow.core.graphics_qc import caption_position, sample_faces
 from clipflow.core.graphics_timeline import EditorialEvent, GraphicsTimeline
+from clipflow.core.screen_reveal import PixelBox, ScreenReveal, paint_reveal, reveal_has_editorial_conflict
 from clipflow.core.effects import EffectsConfig, EffectsProcessor, build_default_effects_for_style
 from clipflow.core.hardware import build_ffmpeg_encoder_args, detect_hardware
 from clipflow.core.dialogue_direction import plan_editorial_events
@@ -2260,6 +2261,7 @@ class EditorService:
         return {
             "wide_portrait": reframing,
             "graphics_renderer": style_ov.get("graphics_renderer", "editorial"),
+            "tracked_screen_reveal_enabled": style_ov.get("tracked_screen_reveal_enabled") is True,
             "subtitle_style": sub_style,
             "caption_mode": str(style_ov.get("caption_mode") or "auto"),
             "font_family": font_family,
@@ -2926,8 +2928,24 @@ class EditorService:
             usable = int(dec_h * max(0.5, float(banner["banner_top_pct"]) - 0.015))
             protected_bottom = round((dec_h - usable) * target_w / max(1, dec_w))
 
+        # The flag is experimental and opt-in. No overlays on protected,
+        # preserved, or multi-pane modes until their paint geometry is available.
+        screen_reveal = None
+        if (
+            vis.get("tracked_screen_reveal_enabled") and vis["overlay_allowed"]
+            and not effects_cfg.preserve_original_edit and campaign is None
+            and not protected_bottom and broll_file is None
+            and vis["wide_portrait"] is None and vis["wide_framing_mode"] == "auto"
+            and not use_gaming_split and not use_split_screen
+        ):
+            screen_reveal = ScreenReveal(target_w, target_h, out_fps, PixelBox(
+                scaled_sz.left_px, scaled_sz.top_px,
+                target_w-scaled_sz.right_px, target_h-scaled_sz.bottom_px,
+            ))
+        initial_caption_y = sub_y0
+
         editorial_plan: GraphicsTimeline | None = None
-        if podcast_shots or is_single_word or words_for_captions:
+        if podcast_shots or is_single_word or words_for_captions or screen_reveal is not None:
             eff_wide_mode = (
                 vis["wide_framing_mode"]
                 if vis["wide_framing_mode"] in {"auto", "dual_stack", "editorial_stage", "kinetic_rack"}
@@ -3396,6 +3414,8 @@ class EditorService:
         crop_w = min(dec_w, max(2, int(round((crop_h * target_w / target_h) / 2.0)) * 2))
 
         keep_index = 0
+        reveal_previous_keep = 0
+        reveal_cut_frames = {round(t*out_fps) for t in cut_out_times} if screen_reveal is not None else set()
         src_frame_idx = 0
         out_frame_idx = 0
         behind_state: dict[str, Any] = {}
@@ -3564,6 +3584,41 @@ class EditorService:
                         is_transition_burst=is_burst,
                     )
 
+                reveal_mark = None
+                if screen_reveal is not None:
+                    # Inspect the actual plate after geometric effects, rather
+                    # than painting a tracked position from before gate weave.
+                    frame_center = t_out + .5 / out_fps
+                    block_reveal = (
+                        top_overlay is not None or attr_overlay is not None
+                        or bool(hook_text and hook_style != "none" and t_out < hook_duration_sec)
+                        or bool(offer and offer.start_sec <= frame_center and t_out < offer.end_sec)
+                        or any(v.start_sec <= frame_center and t_out <= v.end_sec for v in vox_events)
+                        or reveal_has_editorial_conflict(
+                            editorial_plan.editorial_events if editorial_plan is not None else (),
+                            t_out,
+                            depth_title_in_paint=(
+                                behind_title_rgba is not None and behind_start <= frame_center and t_out < behind_end
+                            ),
+                            frame_center=frame_center,
+                        )
+                    )
+                    protected_caption_bands = (
+                        tuple(PixelBox(0, y, target_w, y+sub_strip_h)
+                              for y in {initial_caption_y, sub_y0}) if chunks else ()
+                    )
+                    reveal_mark = screen_reveal.observe(
+                        canvas, out_frame_idx,
+                        cut=cut_reset or out_frame_idx in reveal_cut_frames or keep_index != reveal_previous_keep,
+                        blocked=block_reveal, protected=protected_caption_bands,
+                    )
+                    reveal_previous_keep = keep_index
+
+                # Same native plate for editable captions and for the browser
+                # alpha caption layer. The browser lane makes no new decisions.
+                if reveal_mark is not None:
+                    paint_reveal(canvas, reveal_mark)
+
                 active_stage_item: tuple[int, EditorialEvent] | None = None
                 active_ledger_item: tuple[int, EditorialEvent] | None = None
                 active_counter_item: tuple[int, EditorialEvent] | None = None
@@ -3723,6 +3778,9 @@ class EditorService:
                 raise RuntimeError(f"FFmpeg failed: {log.read()[-600:].decode(errors='replace')}")
         if not out_frame_idx or abs(out_frame_idx - total_expected_out_frames) > 2:
             raise ValueError("Incomplete video decode. Check source integrity and the trim range.")
+        if screen_reveal is not None and editorial_plan is not None:
+            screen_reveal.finish(min(out_duration, out_frame_idx/out_fps))
+            editorial_plan.editorial_events.extend(screen_reveal.events)
         out_probe = probe_media(tmp_mp4, caps.ffprobe_path)
         tmp_mp4.replace(out_mp4)
         if eff_quality == "final":
