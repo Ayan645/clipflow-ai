@@ -212,20 +212,31 @@ def analyze_reference_video(
             timeout=20,
         )
         if aud.returncode == 0 and aud.stdout:
-            pcm = np.frombuffer(aud.stdout, dtype=np.int16).astype(np.float32) / 32768.0
-            if len(pcm) >= 800:
-                rms = float(np.sqrt(np.mean(pcm * pcm)))
-                peak = float(np.max(np.abs(pcm)))
-                audio_rms_db = round(float(20.0 * np.log10(rms + 1e-6)), 1)
-                audio_crest_db = round(float(20.0 * np.log10((peak + 1e-6) / (rms + 1e-6))), 1)
-                win_n = 1600  # 200ms blocks
-                blocks = pcm[: (len(pcm) // win_n) * win_n].reshape(-1, win_n)
-                block_rms = np.sqrt(np.mean(blocks * blocks, axis=1))
-                if len(block_rms):
-                    pause_ratio = round(float(np.mean(block_rms < (rms * 0.22))), 2)
-                    if include_timeline_inputs:
-                        levels = 20 * np.log10(np.maximum(block_rms, 1e-6))
-                        block_dbfs_percentiles = [round(float(v), 1) for v in np.percentile(levels, [10, 50, 90])]
+            from clipflow.core.native import get_native
+
+            native = get_native()
+            rust_audio = native.audio_dynamics_pcm16(aud.stdout, 8000) if native is not None else None
+            if rust_audio is not None:
+                audio_rms_db = rust_audio["rms_dbfs"]
+                audio_crest_db = rust_audio["crest_db"]
+                pause_ratio = rust_audio["pause_ratio"]
+                if include_timeline_inputs:
+                    block_dbfs_percentiles = rust_audio["block_dbfs_p10_p50_p90"]
+            else:
+                pcm = np.frombuffer(aud.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+                if len(pcm) >= 800:
+                    rms = float(np.sqrt(np.mean(pcm * pcm)))
+                    peak = float(np.max(np.abs(pcm)))
+                    audio_rms_db = round(float(20.0 * np.log10(rms + 1e-6)), 1)
+                    audio_crest_db = round(float(20.0 * np.log10((peak + 1e-6) / (rms + 1e-6))), 1)
+                    win_n = 1600  # 200ms blocks
+                    blocks = pcm[: (len(pcm) // win_n) * win_n].reshape(-1, win_n)
+                    block_rms = np.sqrt(np.mean(blocks * blocks, axis=1))
+                    if len(block_rms):
+                        pause_ratio = round(float(np.mean(block_rms < (rms * 0.22))), 2)
+                        if include_timeline_inputs:
+                            levels = 20 * np.log10(np.maximum(block_rms, 1e-6))
+                            block_dbfs_percentiles = [round(float(v), 1) for v in np.percentile(levels, [10, 50, 90])]
 
     # 4. Convert measured telemetry -> honest inferred editorial Style DNA & ClipFlow preset patch
     is_fast_hook_editorial = opening_median <= 3.0 and cuts_per_min >= 8.0

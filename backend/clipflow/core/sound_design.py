@@ -252,6 +252,13 @@ def ensure_sfx_wav(name: str, sfx_cache_dir: Path) -> Path:
     if target.exists() and target.stat().st_size > 1024:
         return target
 
+    from clipflow.core.native import get_native
+
+    native = get_native()
+    if native is not None:
+        native.write_sfx_wav(clean, str(target))
+        return target
+
     stereo = _synth_sfx_samples(clean)
     pcm16 = np.round(stereo * 32767.0).clip(-32768, 32767).astype("<i2")
     tmp = sfx_cache_dir / f".tmp_{clean}.wav"
