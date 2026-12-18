@@ -40,13 +40,14 @@ def text_lines(frame,ocr):
     return observations
 
 
-def inspect_bursts(path,duration):
+def inspect_bursts(path,duration,*,include_timeline_inputs=False):
     ocr=shutil.which("tesseract")
     cap=cv2.VideoCapture(str(path))
     samples=[]; motion=[]; changes=[]; attempted=0
     try:
         for fraction in (.12,.47,.82):
             previous=None
+            previous_t=None
             prev_lines=[]
             for n in range(6):
                 t=min(max(0,duration-.05),max(0,duration-1.4)*fraction+n*.22)
@@ -57,7 +58,8 @@ def inspect_bursts(path,duration):
                 image=cv2.resize(image,(round(w*960/max(w,h)),round(h*960/max(w,h))),interpolation=cv2.INTER_AREA)
                 gray=cv2.cvtColor(image,cv2.COLOR_BGR2GRAY)
                 lines=text_lines(image,ocr) if ocr else None
-                if lines is not None: attempted+=1
+                ocr_succeeded=lines is not None
+                if ocr_succeeded: attempted+=1
                 lines=lines or []
                 for line in lines:
                     for old in prev_lines:
@@ -67,6 +69,8 @@ def inspect_bursts(path,duration):
                             changes.append(dict(t=round(t,3),**line))
                             break
                 samples.append(dict(t=round(t,3),lines=lines))
+                if include_timeline_inputs:
+                    samples[-1]["ocr_succeeded"] = ocr_succeeded
                 if previous is not None:
                     pts=cv2.goodFeaturesToTrack(previous,90,.02,6)
                     if pts is not None and len(pts)>=8:
@@ -77,7 +81,14 @@ def inspect_bursts(path,duration):
                             if m is not None and np.mean(inliers)>.60:
                                 motion.append(dict(t=round(t,3),scale_ratio=round(float(np.hypot(*m[0,:2])),4),
                                     median_flow_px=round(float(np.median(np.linalg.norm(a-b,axis=2))),2)))
+                                if include_timeline_inputs:
+                                    height,width=gray.shape
+                                    center=np.array([width/2,height/2,1])
+                                    dx,dy=m @ center - center[:2]
+                                    motion[-1].update(from_sec=round(previous_t,3),
+                                                      center_displacement_xy=[round(dx/width,4),round(dy/height,4)])
                 previous=gray
+                previous_t=t
                 if lines:
                     prev_lines=lines
     finally: cap.release()

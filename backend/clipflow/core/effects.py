@@ -241,6 +241,21 @@ def apply_cube_lut_bgr(frame_bgr: np.ndarray, lut: ParsedCubeLut, strength: floa
             return cv2.addWeighted(mapped, strength, frame_bgr, 1.0 - strength, 0.0)
         return mapped
 
+    # Fast single-pass parallel Rust path (zero intermediate float32 full-frame allocations)
+    from clipflow.core.native import get_native
+
+    native = get_native()
+    if native is not None and frame_bgr.ndim == 3 and frame_bgr.shape[2] == 3 and frame_bgr.dtype == np.uint8:
+        h, w = frame_bgr.shape[:2]
+        src = np.ascontiguousarray(frame_bgr)
+        table = np.ascontiguousarray(lut.table, dtype=np.float32)
+        dmin = [float(lut.domain_min[0]), float(lut.domain_min[1]), float(lut.domain_min[2])]
+        dmax = [float(lut.domain_max[0]), float(lut.domain_max[1]), float(lut.domain_max[2])]
+        out_bytes = native.apply_cube_lut_3d_bgr(
+            src.tobytes(), w, h, table.tobytes(), int(lut.size), dmin, dmax, float(strength),
+        )
+        return np.frombuffer(out_bytes, dtype=np.uint8).reshape((h, w, 3)).copy()
+
     # 3D LUT trilinear interpolation in normalized float32
     scale_max = lut.size - 1
     b = frame_bgr[:, :, 0].astype(np.float32) / 255.0
