@@ -640,7 +640,7 @@ class EffectsProcessor:
             blended = 1.0 - (1.0 - base_f) * (1.0 - over_full)
             out = np.clip(blended * 255.0, 0.0, 255.0).astype(np.uint8)
 
-        # 7. Exposure ramp + vignette + fade transitions combined as a single float gain pass
+        # 7-8. Vignette + luminance film grain (fused single-pass Rust path when gain is neutral)
         gain = 1.0
         if cfg.exposure_ramp_intensity > 0.0:
             # Gentle opening optical exposure lift settling over first 0.5s
@@ -654,13 +654,39 @@ class EffectsProcessor:
             elif self.duration_sec - t_out < fsec:
                 gain *= max(0.08, (self.duration_sec - t_out) / fsec)
 
+        if (
+            abs(gain - 1.0) <= 1e-3
+            and (self._vignette_mask is not None or (self._grain_bank and cfg.film_grain_intensity > 0.0))
+        ):
+            from clipflow.core.native import get_native
+
+            native = get_native()
+            if native is not None and out.ndim == 3 and out.shape[2] == 3 and out.dtype == np.uint8:
+                src = np.ascontiguousarray(out)
+                vig = float(cfg.vignette_intensity) if self._vignette_mask is not None else 0.0
+                grain_sigma = float(cfg.film_grain_intensity) * 7.5 if self._grain_bank else 0.0
+                out_bytes = native.apply_fused_frame_fx_bgr(
+                    src.tobytes(),
+                    self.width,
+                    self.height,
+                    None,
+                    0,
+                    [0.0, 0.0, 0.0],
+                    [1.0, 1.0, 1.0],
+                    0.0,
+                    vig,
+                    grain_sigma,
+                    int(frame_idx),
+                )
+                return np.frombuffer(out_bytes, dtype=np.uint8).reshape((self.height, self.width, 3)).copy()
+
         if self._vignette_mask is not None or abs(gain - 1.0) > 1e-3:
             out_f = out.astype(np.float32) * gain
             if self._vignette_mask is not None:
                 out_f *= self._vignette_mask
             out = np.clip(out_f, 0.0, 255.0).astype(np.uint8)
 
-        # 8. Organic luminance film grain (applied last so grain sits coherently across exposure & glows)
+        # Organic luminance film grain fallback (applied last across exposure & glows)
         if self._grain_bank and cfg.film_grain_intensity > 0.0:
             tile_q = self._grain_bank[frame_idx % len(self._grain_bank)]
             tile_f = cv2.resize(
