@@ -111,28 +111,42 @@ def inspect_mono(stereo: np.ndarray, sample_rate: int = REVIEW_SAMPLE_RATE) -> d
     if not len(stereo):
         return {"status": "unavailable", "risky_windows": []}
     size = sample_rate // 8
-    count = len(stereo) // size
-    if not count:
+    if len(stereo) < size:
         return {"status": "too_short", "risky_windows": []}
-    frames = stereo[:count * size].reshape(count, size, 2)
-    taper = np.hanning(size)
+
+    # Keep FFT scratch space bounded. Use a separate taper on the final
+    # partial window so a late attack is measured at its actual level.
+    risky = []
+    has_audio = False
     frequencies = np.fft.rfftfreq(size, 1 / sample_rate)
     band = (frequencies >= 300) & (frequencies <= 6500)
-    spectrum = np.fft.rfft(frames * taper[None, :, None], axis=1)[:, band]
-    channel_power = np.sum(np.abs(spectrum) ** 2, axis=1) * 2 / (size * np.sum(taper ** 2))
-    stereo_power = channel_power.mean(axis=1)
-    mono_power = np.sum(np.abs(spectrum.mean(axis=2)) ** 2, axis=1) * 2 / (size * np.sum(taper ** 2))
-    loss = 10 * np.log10(np.maximum(mono_power, 1e-12) / np.maximum(stereo_power, 1e-12))
-    audible = stereo_power >= 10 ** (-48 / 10)
-    risky = []
-    for index in np.flatnonzero(audible & (loss <= -9)):
-        start, end = index * size / sample_rate, (index + 1) * size / sample_rate
-        if risky and risky[-1]["end_sec"] == start:
-            risky[-1]["end_sec"] = end
-            risky[-1]["worst_loss_db"] = min(risky[-1]["worst_loss_db"], round(float(loss[index]), 1))
-        else:
-            risky.append({"start_sec": start, "end_sec": end, "worst_loss_db": round(float(loss[index]), 1)})
-    return {"status": "sampled" if np.any(audible) else "quiet", "risky_windows": risky}
+    full_taper = np.hanning(size)
+    for start in range(0, len(stereo), 32 * size):
+        block = stereo[start:start + 32 * size]
+        count, remainder = divmod(len(block), size)
+        frames = np.zeros((count + bool(remainder), size, 2), dtype=np.float32)
+        frames.reshape(-1, 2)[:len(block)] = block
+        taper = np.tile(full_taper, (len(frames), 1))
+        if remainder:
+            taper[-1] = 0
+            taper[-1, :remainder] = np.hanning(remainder + 2)[1:-1]
+        spectrum = np.fft.rfft(frames * taper[:, :, None], axis=1)[:, band]
+        norm = 2 / (size * np.sum(taper ** 2, axis=1))
+        stereo_power = np.sum(np.abs(spectrum) ** 2, axis=1).mean(axis=1) * norm
+        mono_power = np.sum(np.abs(spectrum.mean(axis=2)) ** 2, axis=1) * norm
+        loss = 10 * np.log10(np.maximum(mono_power, 1e-12) / np.maximum(stereo_power, 1e-12))
+        audible = stereo_power >= 10 ** (-48 / 10)
+        has_audio |= bool(np.any(audible))
+        for index in np.flatnonzero(audible & (loss <= -9)):
+            first = start + int(index) * size
+            end = min(first + size, len(stereo)) / sample_rate
+            loss_db = round(float(loss[index]), 1)
+            if risky and risky[-1]["end_sec"] == first / sample_rate:
+                risky[-1]["end_sec"] = end
+                risky[-1]["worst_loss_db"] = min(risky[-1]["worst_loss_db"], loss_db)
+            else:
+                risky.append({"start_sec": first / sample_rate, "end_sec": end, "worst_loss_db": loss_db})
+    return {"status": "sampled" if has_audio else "quiet", "risky_windows": risky}
 
 
 def inspect_foley(stereo: np.ndarray, reference: FoleyReference, fps: float) -> dict:

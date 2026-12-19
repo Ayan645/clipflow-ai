@@ -102,6 +102,28 @@ def test_verified_sfx_path_compensates_for_attack_preroll(tmp_path: Path):
     assert sfx_delay_value(wave_path, legacy) == "1500"
 
 
+def test_mono_risk_spans_fft_batches_and_ends_at_last_sample(monkeypatch):
+    sr = 16000
+    t = np.arange(8 * sr + 960) / sr
+    tone = .15 * np.sin(2 * np.pi * 770 * t)
+    right = tone.copy()
+    right[t >= 3.875] *= -1
+    real_fft = np.fft.rfft
+    batches = []
+
+    def record_batch(samples, **kwargs):
+        batches.append(len(samples))
+        return real_fft(samples, **kwargs)
+
+    monkeypatch.setattr(np.fft, "rfft", record_batch)
+    report = inspect_mono(np.column_stack((tone, right)))
+    assert max(batches) <= 32
+    risk, = report["risky_windows"]
+    assert risk["start_sec"] == 3.875
+    assert risk["end_sec"] == len(tone) / sr
+    assert risk["worst_loss_db"] < -30
+
+
 @pytest.mark.parametrize("structural_only", [False, True])
 def test_duplicate_paths_keep_one_verified_hit_and_distinct_layers(structural_only):
     events = [
