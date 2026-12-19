@@ -156,6 +156,8 @@ class Composition(Model):
     fallback: Literal["omit_composition"] = "omit_composition"
     anchor_refs: list[Annotated[str, Field(max_length=100)]] = Field(default_factory=list, max_length=16)
     sound_ref: str | None = Field(default=None, max_length=100)
+    # Reviewed contact on the original composition clock, before keep-range edits.
+    sound_contact_sec: float | None = Field(default=None, ge=0, le=3600)
 
     @model_validator(mode="after")
     def valid_hierarchy(self):
@@ -522,11 +524,23 @@ def composition_sfx_events(events: list[EditorialEvent], duration_sec: float | N
             sfx_name, gain_db = raw_ref, -20.0
         else:
             continue
-        t_ev = max(0.0, round(float(ev.start), 4))
+        try:
+            contact = Composition.model_validate(spec).sound_contact_sec
+        except ValidationError:
+            continue
+        # Continued fragments inherit animation phase. Only the fragment
+        # containing the contact owns its attack, including the legacy start.
+        local = (contact or 0.0) - ev.motion_offset
+        if local < -1e-9 or local >= ev.end - ev.start - 1e-9:
+            continue
+        t_ev = ev.start + max(0.0, local)
         if duration_sec is not None and t_ev > max(0.0, duration_sec - 0.06):
             continue
         if any(abs(t_ev - st) < 0.85 for st in seen_times):
             continue
         seen_times.append(t_ev)
-        out.append({"t": t_ev, "name": sfx_name, "gain_db": gain_db})
+        cue = {"t": t_ev, "name": sfx_name, "gain_db": gain_db}
+        if contact is not None:
+            cue["verified_contact"] = True
+        out.append(cue)
     return out

@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from clipflow.core.compositing import Compositor, Key, composition_events, sample
+from clipflow.core.compositing import Compositor, Key, composition_events, composition_sfx_events, sample
 from clipflow.core.graphics_timeline import EditorialEvent, GraphicsTimeline
 
 
@@ -131,3 +131,17 @@ def test_proxy_matte_scales_to_output_and_empty_mask_skips_background():
     mask[:, 30:, 3] = 255
     result = Compositor([cue], {"person": mask}).apply(plate.copy(), 2)
     assert result[80, 30].any() and not result[80, 90].any()
+
+
+@pytest.mark.parametrize(("offset", "expected"), [
+    (None, [0]), (0.25, [0.25]), (1, []), (1.5, []), (2, [1]), (2.375, [1.375]), (3, []),
+])
+def test_sound_contact_follows_keep_ranges_without_retriggering(offset, expected):
+    keeps = [SimpleNamespace(src_start=1, src_end=2, out_start=0, out_end=1),
+             SimpleNamespace(src_start=3, src_end=4, out_start=1, out_end=2)]
+    cue = event([{"id": "marker", "kind": "ellipse"}], clock="source",
+                sound_ref="detail-contact", sound_contact_sec=offset)
+    kept = composition_events([cue.model_dump()], keeps)
+    sounds = composition_sfx_events(kept)
+    assert [item["t"] for item in sounds] == expected
+    assert all(item.get("verified_contact", False) == (offset is not None) for item in sounds)
