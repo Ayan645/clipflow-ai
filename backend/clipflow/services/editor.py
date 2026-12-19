@@ -66,6 +66,7 @@ from clipflow.core.sound_design import (
     SoundDesignConfig,
     ensure_sfx_wav,
     plan_sfx_events,
+    sfx_delay_value,
 )
 from clipflow.core.vox_graphics import VoxCalloutEvent, plan_vox_callouts, render_vox_callout_overlay
 from clipflow.core.typography import (
@@ -2832,10 +2833,10 @@ class EditorService:
                 extra_audio_inputs.extend(["-i", str(sfx_wav)])
                 s_idx = next_in_idx
                 next_in_idx += 1
-                delay_ms = max(0, int(round(float(ev["t"]) * 1000)))
+                delay = sfx_delay_value(sfx_wav, ev)
                 audio_filters.append(
                     f"[{s_idx}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                    f"adelay={delay_ms}:all=1,volume={float(ev['gain_db']):.1f}dB[sx{s_i}]"
+                    f"adelay={delay}:all=1,volume={float(ev['gain_db']):.1f}dB[sx{s_i}]"
                 )
                 mix_labels.append(f"[sx{s_i}]")
 

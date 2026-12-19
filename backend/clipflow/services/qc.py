@@ -15,6 +15,9 @@ from sqlalchemy import select
 
 from clipflow.config import Settings
 from clipflow.core.hardware import detect_hardware
+from clipflow.core.sequence_review import (
+    FoleyReference, ProtectedHold, REVIEW_SAMPLE_RATE, inspect_foley, inspect_mono, inspect_motion,
+)
 from clipflow.core.timeline_view import render_cut_boundary_sheet
 from clipflow.core.typography import group_semantic_phrases
 from clipflow.services.editor import get_platform_safe_zone
@@ -411,6 +414,9 @@ class ClipsQCService:
         beat_times: list[float] | None = None,
         is_cinema: bool = False,
         diagnostic_png: Path | None = None,
+        playback_review: bool = False,
+        protected_holds: tuple[ProtectedHold, ...] = (),
+        foley_reference: FoleyReference | None = None,
     ) -> dict[str, Any]:
         """Self-evaluate rendered output around opening, cut boundaries, pacing, music sync, and ending."""
         video_path = Path(video_path)
@@ -513,21 +519,52 @@ class ClipsQCService:
                 end_b = _read_small(dur - 0.25)
                 if end_a is not None and end_b is not None:
                     metrics["ending_hold_motion"] = round(float(np.mean(cv2.absdiff(end_a, end_b))), 2)
+            if playback_review:
+                motion = inspect_motion(cap, fps, protected_holds)
+                metrics["sequence_motion"] = motion
+                for start, end in motion["low_motion_for_review"]:
+                    _rec("warning", "low_motion_review",
+                         f"Low picture activity from {start:.2f}–{end:.2f}s. Review the performance and pacing.", start)
         finally:
             cap.release()
 
         # 6. Audio section RMS balance & cut-boundary transient pop detection
+        audio_args = ["-ac", "1", "-ar", "8000", "-f", "s16le"]
+        if playback_review:
+            audio_args = ["-map", "0:a:0", "-af", "aresample=async=1:first_pts=0",
+                          "-ac", "2", "-ar", str(REVIEW_SAMPLE_RATE), "-f", "f32le"]
         aud = subprocess.run(
             [
                 caps.ffmpeg_path, "-nostdin", "-v", "error", "-i", str(video_path),
-                "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1",
+                "-vn", *audio_args, "pipe:1",
             ],
             capture_output=True,
             timeout=20,
         )
+        if playback_review:
+            stereo = np.frombuffer(aud.stdout, dtype="<f4").reshape(-1, 2) if aud.returncode == 0 else np.empty((0, 2))
+            mono = inspect_mono(stereo)
+            metrics["mobile_mono"] = mono
+            for window in mono["risky_windows"]:
+                _rec("warning", "mobile_mono_cancellation",
+                     f"Phone-band mono loses up to {abs(window['worst_loss_db']):.1f} dB here.", window["start_sec"])
+            if foley_reference is not None:
+                impact = inspect_foley(stereo, foley_reference, fps)
+                metrics["verified_foley"] = impact
+                if not impact["within_frame"]:
+                    _rec("warning", "foley_contact_unconfirmed",
+                         "The isolated cue was not confirmed within one output frame of the reviewed contact.",
+                         foley_reference.contact_sec)
+                if impact["duplicate"]:
+                    _rec("warning", "duplicate_foley_attack", "The isolated cue matched more than once near contact.",
+                         foley_reference.contact_sec)
+
         if aud.returncode == 0 and aud.stdout:
-            pcm = np.frombuffer(aud.stdout, dtype=np.int16).astype(np.float32) / 32768.0
-            sr = 8000
+            if playback_review:
+                pcm, sr = stereo.mean(axis=1), REVIEW_SAMPLE_RATE
+            else:
+                pcm = np.frombuffer(aud.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+                sr = 8000
             if len(pcm) > sr:
                 def _sec_db(t0: float, t1: float) -> float:
                     i0, i1 = max(0, int(t0 * sr)), min(len(pcm), int(t1 * sr))
@@ -549,6 +586,9 @@ class ClipsQCService:
                 # Check instantaneous 20ms RMS step across each cut boundary (detect missing fades / pops)
                 half_w = int(0.025 * sr)
                 audio_steps: list[float] = []
+                recognized_contacts: list[float] = []
+                verified = metrics.get("verified_foley") or {}
+                confirmed_contact = verified.get("contact_sec") if verified.get("within_frame") and not verified.get("duplicate") else None
                 for ct in cuts:
                     ci = int(ct * sr)
                     if ci - half_w >= 0 and ci + half_w < len(pcm):
@@ -557,9 +597,14 @@ class ClipsQCService:
                         jump = abs(float(pcm[ci]) - float(pcm[ci - 1]))
                         step_db = abs(20.0 * math.log10(max(1e-4, post_rms) / max(1e-4, pre_rms)))
                         if (pre_rms > 0.015 or post_rms > 0.015) and (step_db > 22.0 or jump > 0.42):
-                            audio_steps.append(ct)
-                            _rec("warning", "cut_audio_step", f"Abrupt audio step at cut {ct:.2f}s (step={step_db:.1f} dB, sample_jump={jump:.2f}).", ct, {"action": "add_30ms_boundary_fade"})
+                            if jump <= 0.42 and confirmed_contact is not None and abs(ct - confirmed_contact) <= 1 / fps:
+                                recognized_contacts.append(ct)
+                            else:
+                                audio_steps.append(ct)
+                                _rec("warning", "cut_audio_step", f"Abrupt audio step at cut {ct:.2f}s (step={step_db:.1f} dB, sample_jump={jump:.2f}).", ct, {"action": "add_30ms_boundary_fade"})
                 metrics["audio_step_cut_count"] = len(audio_steps)
+                if recognized_contacts:
+                    metrics["audio_steps_at_verified_contacts"] = recognized_contacts
 
         if diagnostic_png is not None:
             sheet = render_cut_boundary_sheet(

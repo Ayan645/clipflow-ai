@@ -101,7 +101,10 @@ class SoundDesignConfig:
                 if not math.isfinite(t_val) or t_val < 0.0:
                     continue
                 gain_val = _clamp(ev.get("gain_db"), -42.0, -6.0, -26.0)
-                struct_events.append({"t": round(t_val, 4), "name": name, "gain_db": round(gain_val, 1)})
+                event = {"t": round(t_val, 4), "name": name, "gain_db": round(gain_val, 1)}
+                if ev.get("verified_contact") is True:
+                    event.update(t=t_val, verified_contact=True)
+                struct_events.append(event)
 
         return cls(
             sound_design_enabled=bool(data.get("sound_design_enabled", False)),
@@ -145,6 +148,47 @@ def _pan_stereo(mono: np.ndarray, pos: np.ndarray | float) -> np.ndarray:
     left = mono * np.cos(theta)
     right = mono * np.sin(theta)
     return np.stack([left, right], axis=1)
+
+
+def foley_attack_sample(pcm: np.ndarray, rate: int) -> int | None:
+    """Locate the leading rise of an isolated tactile cue before placing it."""
+    if rate <= 0 or not len(pcm):
+        return None
+    envelope = np.abs(np.asarray(pcm, dtype=np.float32))
+    if envelope.ndim == 2:
+        envelope = envelope.max(axis=1)
+    peak = float(np.max(envelope))
+    if not np.isfinite(peak) or peak < 1e-5:
+        return None
+    # Use the leading event within a short discrete cue, before its tail.
+    crosses = np.flatnonzero(envelope >= .12 * peak)
+    return int(crosses[0])
+
+
+def foley_delay_samples(pcm: np.ndarray, rate: int, contact_sec: float) -> int:
+    """Delay a known cue so its audible attack lands at the reviewed output time."""
+    attack = foley_attack_sample(pcm, rate)
+    if attack is None or not math.isfinite(contact_sec) or contact_sec < 0:
+        raise ValueError("A real isolated Foley attack and a valid contact time are required")
+    delay = round(contact_sec * rate) - attack
+    if delay < 0:
+        raise ValueError("Cannot align this cue without cutting into its lead-in")
+    return delay
+
+
+def sfx_delay_value(path: Path, event: dict[str, Any]) -> str:
+    """Return FFmpeg's sample-delay syntax for reviewed output-time contacts."""
+    seconds = float(event["t"])
+    if event.get("verified_contact") is True:
+        try:
+            with wave.open(str(path), "rb") as audio:
+                if audio.getsampwidth() == 2 and audio.getframerate() == SAMPLE_RATE:
+                    pcm = np.frombuffer(audio.readframes(audio.getnframes()), dtype="<i2")
+                    delay = foley_delay_samples(pcm.reshape(-1, audio.getnchannels()), SAMPLE_RATE, seconds)
+                    return f"{delay}S"
+        except (OSError, EOFError, wave.Error, ValueError):
+            pass
+    return str(max(0, round(seconds * 1000)))
 
 
 def _shaped_band_noise(n: int, centre_hz: np.ndarray, width_oct: np.ndarray, seed: int) -> np.ndarray:
@@ -344,9 +388,10 @@ def plan_sfx_events(
 
     valid_struct = [
         {
-            "t": round(float(ev["t"]), 4),
+            "t": float(ev["t"]) if ev.get("verified_contact") is True else round(float(ev["t"]), 4),
             "name": str(ev["name"]).lower().strip(),
             "gain_db": round(_clamp(ev.get("gain_db"), -42.0, -6.0, -26.0), 1),
+            **({"verified_contact": True} if ev.get("verified_contact") is True else {}),
         }
         for ev in (cfg.structural_sfx_events or [])
         if isinstance(ev, dict)

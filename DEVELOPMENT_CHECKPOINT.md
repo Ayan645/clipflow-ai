@@ -14,3 +14,11 @@
 - **Compositing:** connect the trusted mask registry to normal rendering when its approved asset contract is ready. Check temporal alignment on a moving foreground and expand frame-level caption and gesture exclusion.
 - **Sound:** bind the supplied cue reference through the existing mixer. Validate contact timing against the delivered graphic, then review the mix by ear.
 - **Review:** inspect the three caption-off renders and select any 1080p final after review. Keep all media, source timing fixtures, databases, and cached assets local.
+
+## Cinetic playback review
+
+- Isolated `codex/cinetic-qc` from `3b19480`. Rechecked the primary app tree and staged state. Preserved the primary edits, ongoing branch history and all private media. One active implementation lane used the creative, motion and sound handoffs.
+- Opt-in complete-sequence motion evidence, protected-hold advisory QC, verified-contact placement through the current mixer, known-cue duplicate detection and phone-band mono checks. Default cut/QC and campaign behavior remain on their existing paths.
+- Ready to play under ignored `data/cinetic-qc/`: `AIB - A - Delayed and Doubled Foley.mp4`, `AIB - B - One Frame-Aligned Foley.mp4`, and `AIB - B - Phone Mono.mp4`. Reviewed native frames at 7.250 s, mobile contact sheets, QC traces and matched loudness. The comparison reuses the earlier hand-directed picture and authorized original Foley.
+- B matched one attack at 7.250 s. A matched at +154.63 and +279.63 ms. The Theo freeze control was flagged for review. The unmodified Theo and quiet Anupama controls produced no new flags. Thirteen distinct focused tests passed across the initial regression run and corrected rerun.
+- Next owner is the playback reviewer. Listen to A/B in stereo and B in phone mono before considering wider adoption. Keep cue verification explicit and do not treat this cycle as approval to publish. [Implementation notes](CINETIC_QC.md)
