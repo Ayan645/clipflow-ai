@@ -254,7 +254,6 @@ class Compositor:
     def __init__(self, events, assets=None, *, roto_cache_dir: Path | None = None):
         self.assets = assets or {}
         self.roto_cache_dir = Path(roto_cache_dir) if roto_cache_dir is not None else None
-        self._roto_cache: dict[tuple[int, int, int], np.ndarray | None] = {}
         self.cues = []
         for event in events:
             spec = event.payload.get("composition")
@@ -269,27 +268,22 @@ class Compositor:
                         image = self.assets.get(name)
                         if not isinstance(image,np.ndarray) or image.dtype != np.uint8 or image.ndim != 3 or image.shape[2] != 4:
                             raise ValueError("Composition needs a registered BGRA asset or matte")
-                        if image.shape[0]*image.shape[1] > 4_200_000:
+                        if not image.size or image.shape[0]*image.shape[1] > 4_200_000:
                             raise ValueError("Asset exceeds local raster limit")
+                        if layer.kind == "roto_fg" and name == layer.matte and not image[:, :, 3].any():
+                            raise ValueError("Foreground matte has no subject coverage")
                 self.cues.append(Cue(event,composition,tuple((layer,layer.model_dump_json()) for layer in composition.layers)))
             except (ValueError, ValidationError) as exc:
                 logger.warning("Skipping composition %s: %s",event.decision,str(exc).splitlines()[0])
 
-    def _get_live_roto(self, pristine: np.ndarray, time_sec: float, quality: str) -> np.ndarray | None:
+    def _get_live_roto(self, pristine: np.ndarray, quality: str) -> np.ndarray | None:
         if self.roto_cache_dir is None:
             return None
-        key = (round(time_sec * 24), pristine.shape[0], pristine.shape[1])
-        if key in self._roto_cache:
-            return self._roto_cache[key]
-        if len(self._roto_cache) > 48:
-            self._roto_cache.clear()
-        matte = extract_person_mattes(
+        return extract_person_mattes(
             [pristine],
             self.roto_cache_dir,
             quality="accurate" if quality == "final" else "balanced",
         )[0]
-        self._roto_cache[key] = matte
-        return matte
 
     def apply(self, canvas: np.ndarray, time: float) -> np.ndarray:
         active = [cue for cue in self.cues if cue.event.start <= time < cue.event.end]
@@ -299,16 +293,16 @@ class Compositor:
         px = np.diag([w/DESIGN_W,h/DESIGN_H,1])
         needs_pristine = any(layer.kind in {"sample", "roto_fg"} for cue in active for layer, _ in cue.layers)
         pristine = canvas.copy() if needs_pristine else canvas
+        # Share segmentation within this picture only. A different frame or
+        # preview seek can have different pixels at the same nominal time.
+        live_masks: dict[str, np.ndarray | None] = {}
         for cue in active:
             t = time-cue.event.start+cue.event.motion_offset
             spec = cue.composition
-            if any(layer.kind == "roto_fg" for layer, _ in cue.layers):
-                roto_layer = next(layer for layer, _ in cue.layers if layer.kind == "roto_fg")
-                roto_ok = (
-                    roto_layer.matte is not None
-                    or self._get_live_roto(pristine, time, spec.quality) is not None
-                )
-                if not roto_ok:
+            if any(layer.kind == "roto_fg" and not layer.matte for layer, _ in cue.layers):
+                if spec.quality not in live_masks:
+                    live_masks[spec.quality] = self._get_live_roto(pristine, spec.quality)
+                if live_masks[spec.quality] is None:
                     continue
             transforms = {}
             cam_x = sample(spec.camera_x,t,0)*DESIGN_W
@@ -345,9 +339,9 @@ class Compositor:
                     -DESIGN_W/2-cam_x*gain,-DESIGN_H/2-cam_y*gain)
                 if layer.kind == "roto_fg":
                     lw, lh = DESIGN_W, DESIGN_H
-                    matte = self.assets[layer.matte][:, :, 3] if layer.matte else self._get_live_roto(pristine, time, spec.quality)
-                    if matte is None:
-                        continue
+                    matte = self.assets[layer.matte][:, :, 3] if layer.matte else live_masks[spec.quality]
+                    if matte.shape != (h, w):
+                        matte = cv2.resize(matte, (w, h), interpolation=cv2.INTER_LINEAR)
                     image = np.dstack((pristine, matte))
                 else:
                     lw, lh = _size(layer)

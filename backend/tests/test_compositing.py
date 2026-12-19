@@ -101,3 +101,33 @@ def test_protected_region_excludes_contours_and_shadows_without_inventing_an_edg
     expected = plain.copy()
     expected[168:312, 108:162] = plate[168:312, 108:162]
     assert np.array_equal(actual, expected)
+
+
+def test_live_matte_follows_each_60fps_picture_and_quality(monkeypatch, tmp_path):
+    calls = []
+
+    def segment(frames, cache, quality):
+        calls.append(quality)
+        return [frames[0][:, :, 0].copy()]
+
+    monkeypatch.setattr("clipflow.core.compositing.extract_person_mattes", segment)
+    layers = [{"id": "bg", "kind": "rect", "x": .5, "y": .5, "size": [1, 1]},
+              {"id": "subject", "kind": "roto_fg", "x": .5, "y": .5}]
+    comp = Compositor([event(layers), event(layers), event(layers, quality="final")], roto_cache_dir=tmp_path)
+    for t, x in [(1., 20), (1 + 1/60, 90), (1., 60)]:
+        plate = np.zeros((160, 120, 3), np.uint8)
+        plate[:, x-5:x+5, 0] = 255
+        result = comp.apply(plate, t)
+        assert tuple(result[80, x]) == (255, 0, 0)
+    assert calls == ["balanced", "accurate"] * 3
+
+
+def test_proxy_matte_scales_to_output_and_empty_mask_skips_background():
+    mask = np.zeros((80, 60, 4), np.uint8)
+    plate = np.zeros((160, 120, 3), np.uint8)
+    cue = event([{"id": "bg", "kind": "rect", "x": .5, "y": .5, "size": [1, 1]},
+                 {"id": "fg", "kind": "roto_fg", "matte": "person", "x": .5, "y": .5}])
+    assert not Compositor([cue], {"person": mask}).apply(plate.copy(), 2).any()
+    mask[:, 30:, 3] = 255
+    result = Compositor([cue], {"person": mask}).apply(plate.copy(), 2)
+    assert result[80, 30].any() and not result[80, 90].any()
