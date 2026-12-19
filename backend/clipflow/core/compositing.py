@@ -407,11 +407,6 @@ class Compositor:
         patch = cv2.warpPerspective(inp,_translate(-x0,-y0)@matrix,(x1-x0,y1-y0),flags=interpolation)
         if layer.blur:
             patch = cv2.GaussianBlur(patch,(0,0),max(.25,layer.blur*w/DESIGN_W))
-        for left,top,right,bottom in protected:
-            ax,ay = max(0,round(left*w)-x0),max(0,round(top*h)-y0)
-            bx,by = min(x1-x0,round(right*w)-x0),min(y1-y0,round(bottom*h)-y0)
-            if bx>ax and by>ay:
-                patch[ay:by,ax:bx] = 0
         bg = canvas[y0:y1,x0:x1].astype(np.float32)
         a = patch[:,:,3:4]
         fg = patch[:,:,:3]
@@ -420,11 +415,6 @@ class Compositor:
             np.clip(fg,0,a*255,out=fg)
         if layer.shadow:
             shadow = cv2.GaussianBlur(a[:,:,0],(0,0),max(.25,layer.shadow*w/DESIGN_W))*.36
-            for left,top,right,bottom in protected:
-                ax,ay = max(0,round(left*w)-x0),max(0,round(top*h)-y0)
-                bx,by = min(x1-x0,round(right*w)-x0),min(y1-y0,round(bottom*h)-y0)
-                if bx>ax and by>ay:
-                    shadow[ay:by,ax:bx] = 0
             bg *= 1-shadow[:,:,None]
         if layer.contour_px > 0 and layer.blend == "normal":
             c_px = max(1, round(layer.contour_px * w / DESIGN_W))
@@ -450,6 +440,13 @@ class Compositor:
             mixed = bg+fg
         else:
             mixed = bg*(1-a)+fg
+        # Apply protection last. Cutting holes in alpha earlier creates an
+        # artificial edge that the contour, shadow and light wrap can repaint.
+        for left, top, right, bottom in protected:
+            ax, ay = max(x0, round(left * w)), max(y0, round(top * h))
+            bx, by = min(x1, round(right * w)), min(y1, round(bottom * h))
+            if bx > ax and by > ay:
+                mixed[ay-y0:by-y0, ax-x0:bx-x0] = canvas[ay:by, ax:bx]
         canvas[y0:y1,x0:x1] = np.clip(np.rint(mixed),0,255).astype(np.uint8)
 
 

@@ -88,3 +88,16 @@ def test_source_clock_publishes_only_kept_portions_and_preserves_phase():
     timeline=GraphicsTimeline(source_ranges=[(1,2),(3,4)],plate_duration_sec=2,editorial_events=scheduled,captions_override=[])
     assert GraphicsTimeline.model_validate_json(timeline.model_dump_json()) == timeline
     assert not composition_events([cue.model_dump()],keeps,allowed=False)
+
+
+@pytest.mark.parametrize("quality", ["draft", "final"])
+def test_protected_region_excludes_contours_and_shadows_without_inventing_an_edge(quality):
+    layer = {"id": "title", "kind": "rect", "x": .5, "y": .5, "size": [.6, .5],
+             "contour_px": 10, "shadow": 6, "light_wrap": .5, "color": [20, 50, 80]}
+    plate = np.full((480, 270, 3), 128, np.uint8)
+    plain = Compositor([event([layer], quality=quality)]).apply(plate.copy(), 2)
+    cue = event([layer], quality=quality, protected=[[.4, .35, .6, .65]])
+    actual = Compositor([cue]).apply(plate.copy(), 2)
+    expected = plain.copy()
+    expected[168:312, 108:162] = plate[168:312, 108:162]
+    assert np.array_equal(actual, expected)
