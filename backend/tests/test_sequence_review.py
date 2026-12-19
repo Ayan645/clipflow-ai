@@ -100,3 +100,18 @@ def test_verified_sfx_path_compensates_for_attack_preroll(tmp_path: Path):
     verified, legacy = plan_sfx_events(duration_sec=3, cut_times=[], beat_times=[], has_hook=False, cfg=cfg)
     assert sfx_delay_value(wave_path, verified) == "53680S"
     assert sfx_delay_value(wave_path, legacy) == "1500"
+
+
+@pytest.mark.parametrize("structural_only", [False, True])
+def test_duplicate_paths_keep_one_verified_hit_and_distinct_layers(structural_only):
+    events = [
+        {"t": .125, "name": "shutter", "gain_db": -18},
+        {"t": .1251, "name": "shutter", "gain_db": -23, "verified_contact": True},
+        {"t": .125, "name": "sub_hit", "gain_db": -25},
+        {"t": .35, "name": "shutter", "gain_db": -24},
+    ]
+    cfg = SoundDesignConfig(sound_design_enabled=True, structural_sfx_events=events,
+                            structural_sfx_only=structural_only)
+    plan = plan_sfx_events(duration_sec=5, cut_times=[], beat_times=[], has_hook=True, cfg=cfg)
+    assert plan == [events[2], events[1], events[3]]
+    assert len(cfg.structural_sfx_events) == 4

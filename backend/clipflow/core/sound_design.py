@@ -398,10 +398,17 @@ def plan_sfx_events(
         and str(ev.get("name", "")).lower().strip() in SUPPORTED_SFX
         and 0.0 <= float(ev.get("t", -1.0)) <= max(0.0, duration_sec - 0.05)
     ]
-    if cfg.structural_sfx_only:
-        return sorted(valid_struct, key=lambda ev: ev["t"])
-
-    if cfg.sfx_intensity <= 0.01:
+    # A saved timeline and its composition can both request the same hit.
+    # Resolve collisions on the mixer's millisecond clock, preserving distinct
+    # layered sounds and the editor's first gain unless timing was verified.
+    unique: dict[tuple[str, int], dict[str, Any]] = {}
+    for cue in valid_struct:
+        key = (cue["name"], round(cue["t"] * 1000))
+        previous = unique.get(key)
+        if previous is None or (cue.get("verified_contact") and not previous.get("verified_contact")):
+            unique[key] = cue
+    valid_struct = list(unique.values())
+    if cfg.structural_sfx_only or cfg.sfx_intensity <= 0.01:
         return sorted(valid_struct, key=lambda ev: ev["t"])
 
     gain_offset = (cfg.sfx_intensity - 0.5) * 8.0
@@ -411,7 +418,7 @@ def plan_sfx_events(
     def _can_place(t: float) -> bool:
         return 0.0 <= t <= max(0.0, duration_sec - 0.2) and all(abs(t - ev["t"]) >= min_gap for ev in events)
 
-    if cfg.impact_on_hooks and has_hook:
+    if cfg.impact_on_hooks and has_hook and _can_place(0.04):
         events.append({"t": 0.04, "name": "impact", "gain_db": round(-16.5 + gain_offset, 1)})
 
     if cfg.film_burn_sfx:
