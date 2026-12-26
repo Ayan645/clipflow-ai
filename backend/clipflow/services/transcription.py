@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 from typing import Any, Callable
 import wave
+import zlib
 
 import numpy as np
 from sqlalchemy import delete
@@ -262,6 +263,71 @@ def quiet_cut(samples: np.ndarray, rate: int) -> int:
     return len(samples) - count * block + int(start + end) * block // 2
 
 
+_CHAR_RUN_RE = re.compile(r"(.)\1{5,}")
+_SYLLABLE_RUN_RE = re.compile(r"(.{2,4})\1{4,}")
+_TOKEN_PUNCT_RE = re.compile(r"[\s.,!?;:\"'।\-]+")
+
+
+def _strip_repetition_hallucinations(
+    text: str,
+    words: list[dict[str, Any]],
+    *,
+    compression_ratio: float | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Excise Whisper autoregressive repetition loops while keeping valid speech prefixes."""
+    clean_words = list(words)
+    if clean_words:
+        for idx, w in enumerate(clean_words):
+            tok = str(w.get("word", ""))
+            if _CHAR_RUN_RE.search(tok) or _SYLLABLE_RUN_RE.search(tok):
+                clean_words = clean_words[:idx]
+                break
+        run_norm = ""
+        run_start = 0
+        run_len = 0
+        for idx, w in enumerate(clean_words):
+            norm = _TOKEN_PUNCT_RE.sub("", str(w.get("word", ""))).lower()
+            if norm and norm == run_norm:
+                run_len += 1
+                if run_len >= 4:
+                    clean_words = clean_words[: (0 if run_start == 0 else run_start + 1)]
+                    break
+            else:
+                run_norm = norm
+                run_start = idx
+                run_len = 1 if norm else 0
+
+    joined = " ".join(str(w.get("word", "")).strip() for w in clean_words if str(w.get("word", "")).strip())
+    if not words:
+        joined = text.strip()
+    elif len(clean_words) < len(words) and (
+        len(clean_words) <= 2
+        or (
+            compression_ratio is not None
+            and float(compression_ratio) > 3.2
+            and len(clean_words) <= max(5, int(len(words) * 0.4))
+        )
+    ):
+        return "", []
+
+    if not joined or _CHAR_RUN_RE.search(joined) or _SYLLABLE_RUN_RE.search(joined):
+        return "", []
+
+    norm_tokens = [_TOKEN_PUNCT_RE.sub("", w).lower() for w in joined.split()]
+    norm_tokens = [t for t in norm_tokens if t]
+    if len(norm_tokens) >= 8 and (len(set(norm_tokens)) / len(norm_tokens)) < 0.25:
+        return "", []
+
+    utf8 = joined.encode("utf-8")
+    if len(utf8) >= 24:
+        zlib_cr = len(utf8) / max(1, len(zlib.compress(utf8)))
+        if (compression_ratio is not None and float(compression_ratio) > 2.8 and zlib_cr > 2.6) or (
+            len(utf8) >= 32 and zlib_cr > 2.9
+        ):
+            return "", []
+    return joined, clean_words
+
+
 def _normalize_segments(raw_result: dict[str, Any]) -> list[dict[str, Any]]:
     normalized: list[dict[str, Any]] = []
     for idx, seg in enumerate(raw_result.get("segments") or []):
@@ -297,8 +363,15 @@ def _normalize_segments(raw_result: dict[str, Any]) -> list[dict[str, Any]]:
                         "timing_source": "interpolated",
                     }
                 )
+        text, words = _strip_repetition_hallucinations(
+            text,
+            words,
+            compression_ratio=seg.get("compression_ratio"),
+        )
+        if not text:
+            continue
         seg_entry: dict[str, Any] = {
-            "segment_index": idx,
+            "segment_index": len(normalized),
             "start_sec": round(start, 3),
             "end_sec": round(end, 3),
             "text": text,

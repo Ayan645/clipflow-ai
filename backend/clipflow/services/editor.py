@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 from contextlib import ExitStack, nullcontext
@@ -66,6 +67,7 @@ from clipflow.core.sound_design import (
     SoundDesignConfig,
     ensure_sfx_wav,
     plan_sfx_events,
+    sfx_delay_value,
 )
 from clipflow.core.vox_graphics import VoxCalloutEvent, plan_vox_callouts, render_vox_callout_overlay
 from clipflow.core.typography import (
@@ -733,6 +735,25 @@ def _find_true_silent_subinterval(
     return None
 
 
+# A saved clip and its output-clock edits must always use the same cut planner.
+# Unmarked clips retain the row-order planner; new clips pin their policy at creation.
+_SOURCE_GAP_CLOCK = "source_union_v1"
+
+
+def _source_word_gaps(words, source_time_order):
+    if not source_time_order:
+        for left, right in zip(words, words[1:]):
+            yield left["end"], right["start"]
+        return
+    # Plan against the union of spoken source intervals, not transcript row order.
+    # Never change the word list used for captions or any authored output cues.
+    frontier = None
+    for start, end in sorted((w["start"], w["end"]) for w in words):
+        if frontier is not None and start > frontier:
+            yield frontier, start
+        frontier = end if frontier is None else max(frontier, end)
+
+
 def compute_keep_segments(
     words: list[dict[str, Any]],
     wav_path: Path | None,
@@ -740,6 +761,7 @@ def compute_keep_segments(
     trim_end: float,
     *,
     remove_silence: bool = True,
+    source_time_gaps: bool = False,
     min_silence_ms: int = 750,
     silence_threshold_db: float = -38.0,
     pad_ms: int = 160,
@@ -783,11 +805,11 @@ def compute_keep_segments(
 
     cuts: list[tuple[float, float]] = []
     # Check inter-word gaps conservatively using 100ms silent-core scanning
-    for prev_w, next_w in zip(clip_words, clip_words[1:]):
-        gap = next_w["start"] - prev_w["end"]
+    for prior_end, next_start in _source_word_gaps(clip_words, source_time_gaps):
+        gap = next_start - prior_end
         if gap >= min_silence_sec + (2.0 * pad_sec):
-            cand_s = prev_w["end"] + pad_sec
-            cand_e = next_w["start"] - pad_sec
+            cand_s = prior_end + pad_sec
+            cand_e = next_start - pad_sec
             silent_core = _find_true_silent_subinterval(
                 wav_path, cand_s, cand_e, silence_threshold_db, min_cut_sec=0.35
             )
@@ -880,6 +902,33 @@ def _map_src_cuts_to_out_times(
                 cut_out_times.append(round(ks.out_start + (cut - ks.src_start), 4))
                 break
     return sorted(set(cut_out_times))
+
+
+def _framing_cut_times(
+    scene_cuts: list[float],
+    keep_segments: list[KeepSegment],
+    retained_cut_times: list[float],
+    sample_dt: float,
+) -> list[float]:
+    """Carry an isolated, observed camera cut through an excision for crop interpolation only."""
+    if not scene_cuts or len(keep_segments) < 2 or not np.isfinite(sample_dt) or sample_dt <= 0:
+        return retained_cut_times
+    source_cuts = sorted({cut for cut in scene_cuts if np.isfinite(cut)})
+    visible = sorted(set(retained_cut_times))
+    boundaries = set(visible)
+    for outgoing, incoming in zip(keep_segments, keep_segments[1:]):
+        seam = incoming.out_start
+        # Don't jump to the far sample across an unsampled intermediate shot:
+        # require a tracker interval in each adjacent keep and no nearby retained cut.
+        if (outgoing.src_end >= incoming.src_start
+                or outgoing.out_end - outgoing.out_start < sample_dt
+                or incoming.out_end - incoming.out_start < sample_dt
+                or bisect_right(visible, seam + sample_dt) != bisect_left(visible, seam - sample_dt)):
+            continue
+        # With no source cut, or a cutaway and return, don't invent a camera change.
+        if bisect_right(source_cuts, incoming.src_start) - bisect_left(source_cuts, outgoing.src_end) == 1:
+            boundaries.add(seam)
+    return sorted(boundaries)
 
 
 def interpolate_crop_center(
@@ -1096,7 +1145,8 @@ def analyze_framing_timeline(
 
     def _out_to_src(t_out: float) -> float:
         for ks in keep_segments:
-            if ks.out_start <= t_out <= ks.out_end:
+            # Match the frame writer: the incoming shot owns the shared output boundary.
+            if ks.out_start <= t_out < ks.out_end:
                 return ks.src_start + (t_out - ks.out_start)
         return keep_segments[-1].src_end
 
@@ -1125,6 +1175,7 @@ def analyze_framing_timeline(
     haar = None
 
     try:
+        import mediapipe  # noqa: F401
         from mediapipe.tasks import python as mp_tasks
         from mediapipe.tasks.python import vision
 
@@ -2084,7 +2135,8 @@ class EditorService:
                 hook_text=eff_hook_text or None,
                 hook_style=eff_hook_style,
                 hook_duration_sec=max(0.0, min(8.0, eff_hook_dur)),
-                style_overrides_json=json.dumps(style_overrides) if style_overrides else None,
+                style_overrides_json=json.dumps({**(style_overrides or {}),
+                                                 "_history": {"source_gap_clock": _SOURCE_GAP_CLOCK}}),
             )
             if moment:
                 moment.status = "selected"
@@ -2178,6 +2230,9 @@ class EditorService:
                     style_ov.update(parsed)
             except Exception:
                 pass
+        # Preview overrides cannot silently replace the source clock of a saved cut.
+        saved_history = style_ov.get("_history")
+        source_time_gaps = isinstance(saved_history, dict) and saved_history.get("source_gap_clock") == _SOURCE_GAP_CLOCK
         if isinstance(override_dict, dict):
             style_ov.update({k: v for k, v in override_dict.items() if v is not None})
         style_ov.pop("_history", None)
@@ -2301,6 +2356,7 @@ class EditorService:
         if wide_portrait is not None and not eff_cfg.preserve_original_edit:
             reframing = WidePortrait.model_validate(wide_portrait)
         return {
+            "source_time_gaps": source_time_gaps,
             "wide_portrait": reframing,
             "composition_requests": style_ov.get("composition_events"),
             "auto_compositions": bool(style_ov.get("auto_compositions", False)) and overlay_ok and not eff_cfg.preserve_original_edit,
@@ -2421,6 +2477,7 @@ class EditorService:
                 clip.trim_start_sec, clip.trim_end_sec,
                 remove_silence=bool(clip.remove_silence) and not vis["retain_source_pacing"],
                 strict_word_timing=vis["professional_dialogue"],
+                source_time_gaps=vis["source_time_gaps"],
                 min_silence_ms=tpl.min_silence_ms if tpl else 750,
                 silence_threshold_db=tpl.silence_threshold_db if tpl else -38,
                 pad_ms=tpl.silence_pad_ms if tpl else 160)
@@ -2618,6 +2675,7 @@ class EditorService:
             trim_end,
             remove_silence=remove_silence,
             strict_word_timing=vis["professional_dialogue"],
+            source_time_gaps=vis["source_time_gaps"],
             min_silence_ms=min_silence_ms,
             silence_threshold_db=silence_thresh_db,
             pad_ms=silence_pad_ms,
@@ -2679,6 +2737,7 @@ class EditorService:
         left_samples = framing["left_samples"]
         right_samples = framing["right_samples"]
         cx_dt = float(framing["dt"])
+        framing_cut_times = _framing_cut_times(scene_cuts, keep_segments, cut_out_times, cx_dt)
         letterbox_bounds = framing.get("letterbox_bounds")
 
         if progress_cb:
@@ -2832,10 +2891,10 @@ class EditorService:
                 extra_audio_inputs.extend(["-i", str(sfx_wav)])
                 s_idx = next_in_idx
                 next_in_idx += 1
-                delay_ms = max(0, int(round(float(ev["t"]) * 1000)))
+                delay = sfx_delay_value(sfx_wav, ev)
                 audio_filters.append(
                     f"[{s_idx}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                    f"adelay={delay_ms}:all=1,volume={float(ev['gain_db']):.1f}dB[sx{s_i}]"
+                    f"adelay={delay}:all=1,volume={float(ev['gain_db']):.1f}dB[sx{s_i}]"
                 )
                 mix_labels.append(f"[sx{s_i}]")
 
@@ -3543,11 +3602,11 @@ class EditorService:
                 if pair_active and not (podcast_plan and podcast_plan["banner"]["detected"]):
                     canvas = manual_pair.compose(frame,target_w,target_h)
                 elif use_gaming_split:
-                    gx = interpolate_crop_center(cx_samples, cx_dt, t_out, cut_out_times)
+                    gx = interpolate_crop_center(cx_samples, cx_dt, t_out, framing_cut_times)
                     canvas = _compose_gaming_split_frame(frame, gaming_facecam_box, gx, target_w, target_h)
                 elif use_split_screen:
-                    lx = interpolate_crop_center(left_samples, cx_dt, t_out, cut_out_times)
-                    rx = interpolate_crop_center(right_samples, cx_dt, t_out, cut_out_times)
+                    lx = interpolate_crop_center(left_samples, cx_dt, t_out, framing_cut_times)
+                    rx = interpolate_crop_center(right_samples, cx_dt, t_out, framing_cut_times)
                     canvas = _compose_dual_split_frame(
                         frame,
                         lx,
@@ -3592,7 +3651,7 @@ class EditorService:
                     elif active_shot in lanes:
                         sub_y0 = max(min_sub_top, min(max_safe_sub_y0, round(target_h * lanes[active_shot]) - sub_strip_h // 2))
                 else:
-                    cx = interpolate_crop_center(cx_samples, cx_dt, t_out, cut_out_times)
+                    cx = interpolate_crop_center(cx_samples, cx_dt, t_out, framing_cut_times)
                     zoom = compute_punch_zoom_factor(
                         t_out,
                         cut_out_times,
@@ -4060,6 +4119,7 @@ class EditorService:
                 words, Path(src.audio_wav_path) if src.audio_wav_path else None, trim_start, trim_end,
                 remove_silence=bool(clip.remove_silence) and not vis["retain_source_pacing"],
                 strict_word_timing=vis["professional_dialogue"],
+                source_time_gaps=vis["source_time_gaps"],
                 min_silence_ms=tpl.min_silence_ms if tpl else 750,
                 silence_threshold_db=tpl.silence_threshold_db if tpl else -38.0,
                 pad_ms=tpl.silence_pad_ms if tpl else 160,
@@ -4507,6 +4567,7 @@ class EditorService:
                 clip.trim_end_sec,
                 remove_silence=bool(clip.remove_silence) and not vis["retain_source_pacing"],
                 strict_word_timing=vis["professional_dialogue"],
+                source_time_gaps=vis["source_time_gaps"],
                 min_silence_ms=tpl.min_silence_ms if tpl else 750,
                 silence_threshold_db=tpl.silence_threshold_db if tpl else -38.0,
                 pad_ms=tpl.silence_pad_ms if tpl else 160,

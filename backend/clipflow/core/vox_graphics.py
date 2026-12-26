@@ -34,6 +34,12 @@ from clipflow.core.typography import (
 
 
 @dataclass(frozen=True)
+class _PercentRail:
+    fraction: float
+    unit_start_sec: float
+
+
+@dataclass(frozen=True)
 class VoxCalloutEvent:
     kind: str  # "stat_card" | "entity_cutout" | "quote_callout"
     headline: str
@@ -41,6 +47,9 @@ class VoxCalloutEvent:
     start_sec: float
     end_sec: float
     sharing_sec: float | None = None
+    percent_rail: _PercentRail | None = None
+    # Static consumers see the number alone. Only the timed painter reveals its spoken unit.
+    spoken_percent_start_sec: float | None = None
 
 
 _STOPWORDS = {
@@ -48,6 +57,55 @@ _STOPWORDS = {
     "should", "actually", "really", "mostly", "still", "because", "though",
     "thank", "every", "thing", "when", "they", "what", "make", "that",
 }
+
+
+# If the literal looks like a fragment or a bound, keep the existing text card
+# rather than drawing a precise share. Unknown scale is not zero percent.
+_PERCENT_PREFIX_AMBIGUOUS = {
+    "-", "−", "–", "—", "+", "±", "<", ">", "≤", "≥", "~", "≈", "/", ".", ",",
+    "$", "£", "€", "minus", "negative", "plus", "positive", "point", "between",
+    "from", "to", "and", "or", "about", "around", "almost", "roughly",
+    "approximately", "under", "over", "least", "most", "than",
+    "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+    "hundred", "thousand", "million", "billion", "per",
+}
+_PERCENT_SUFFIX_AMBIGUOUS = {"to", "or", "point", "points", "-", "−", "–", "—", "±"}
+
+
+def _literal_percent_value(words: list[dict[str, Any]], idx: int) -> float | None:
+    """Match precisely two tokens, not a unit inferred by normalizing a fragment."""
+    if idx + 1 >= len(words):
+        return None
+    token = str(words[idx].get("word", "")).strip()
+    unit = str(words[idx + 1].get("word", "")).strip().lower().rstrip(".,;:!?")
+    # A comma, sign, number word or currency prefix is not this two-token case.
+    if unit != "percent" or not re.fullmatch(r"(?:0|[1-9][0-9]{0,2})(?:\.[0-9]{1,6})?", token):
+        return None
+    return float(token)
+
+
+def _unqualified_percent(words: list[dict[str, Any]], idx: int) -> bool:
+    previous = str(words[idx - 1].get("word", "")).strip().casefold() if idx else ""
+    following = (
+        str(words[idx + 2].get("word", "")).strip().casefold() if idx + 2 < len(words) else ""
+    )
+    return not (
+        previous in _PERCENT_PREFIX_AMBIGUOUS
+        or previous[-1:].isdigit()
+        or previous.endswith(("-", "−", "–", "—", "±", "<", ">", "≤", "≥", "~", "≈", "/"))
+        or following.rstrip(".,;:!?") in _PERCENT_SUFFIX_AMBIGUOUS
+    )
+
+
+def _spoken_percent_time(number: dict[str, Any], unit: dict[str, Any], end_sec: float) -> float | None:
+    ns, ne = _numeric_word_time(number.get("start")), _numeric_word_time(number.get("end"))
+    us, ue = _numeric_word_time(unit.get("start")), _numeric_word_time(unit.get("end"))
+    if ns is None or ne is None or us is None or ue is None:
+        return None
+    # Keep at least half a second of readable type before the existing 0.20 s exit.
+    if not (ns < ne <= us < ue <= end_sec and us - ne <= 0.5 and end_sec - us >= 0.70):
+        return None
+    return us  # exact output-clock onset, never round a reveal into an earlier frame
 
 
 def plan_vox_callouts(
@@ -67,8 +125,8 @@ def plan_vox_callouts(
 
     # Priority 1: Real spoken statistics, currencies, multi-token figures, percentages, or timelines
     for idx, w in enumerate(words_remapped):
-        t = float(w.get("start", 0.0))
-        if t < min_start or t > out_duration - 2.4:
+        t = _numeric_word_time(w.get("start"))
+        if t is None or t < min_start or t > out_duration - 2.4:
             continue
         raw = str(w.get("word", "")).strip()
         clean_raw = raw.strip(",.;!?")
@@ -90,19 +148,32 @@ def plan_vox_callouts(
         if not all(abs(t - ev.start_sec) >= min_gap for ev in events):
             continue
         headline = f"{norm_num} {next_word.upper()}" if (is_scaled_stat or is_timeline) else clean_raw
-        ctx_words = [
-            str(words_remapped[k].get("word", "")).strip()
-            for k in range(max(0, idx - 2), min(len(words_remapped), idx + 4))
-        ]
-        sub = " ".join(ctx_words).strip(" ,.;:!?")
+        # This label is shown for the whole cue, not updated word by word.
+        sub = _numeric_context_before(words_remapped[max(0, idx - 2):idx], min(t, round(t, 2)))
         kind = "timeline_node" if is_timeline else ("stat_bar" if is_scaled_stat else "stat_card")
+        end = round(min(out_duration - 0.3, t + 3.4), 2)
+        unit_start = None
+        rail = None
+        if is_scaled_stat and next_word == "percent":
+            value = _literal_percent_value(words_remapped, idx)
+            if value is not None:
+                onset = _spoken_percent_time(w, words_remapped[idx + 1], end)
+                if onset is None or _unqualified_percent(words_remapped, idx):
+                    # No clock means no unit, even on an otherwise text-only card.
+                    # Valid qualified/range phrases retain their existing text treatment.
+                    headline = norm_num
+                    unit_start = onset
+                    if onset is not None and value <= 100:
+                        rail = _PercentRail(value / 100.0, onset)
         events.append(
             VoxCalloutEvent(
                 kind=kind,
                 headline=headline[:24],
                 sublabel=sub[:40],
                 start_sec=round(t, 2),
-                end_sec=round(min(out_duration - 0.3, t + 3.4), 2),
+                end_sec=end,
+                percent_rail=rail,
+                spoken_percent_start_sec=unit_start,
             )
         )
 
@@ -123,6 +194,35 @@ def plan_vox_callouts(
 
     return sorted(events[:max_callouts], key=lambda ev: ev.start_sec)
 
+
+
+def _numeric_word_time(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) and value >= 0.0 else None
+
+
+def _numeric_context_before(words: list[dict[str, Any]], onset: float) -> str:
+    """Take only complete adjacent words heard by the first possible card frame."""
+    context: list[str] = []
+    for item in reversed(words):
+        start = _numeric_word_time(item.get("start"))
+        end = _numeric_word_time(item.get("end"))
+        token = item.get("word")
+        if start is None or end is None or not (start < end <= onset):
+            break  # No guessing across a gap, overlapping speech, or an out-of-order edit.
+        if not isinstance(token, str) or not token.strip():
+            break
+        token = token.strip()
+        if len(" ".join([token, *context])) > 40:
+            break  # Do not turn a partially printed word into a different claim.
+        context.insert(0, token)
+        onset = start
+    return " ".join(context).strip(" ,.;:!?")
 
 
 _NUMBER_WORDS = {
@@ -605,12 +705,35 @@ def render_vox_callout_overlay(
         italic=(event.kind == "entity_cutout"),
     )
 
-    sw, sh = measure_tracked_text(draw, event.sublabel, sub_font, letter_spacing=2.2 * scale_factor)
-    hw, hh = measure_tracked_text(draw, event.headline, head_font, letter_spacing=0.8 * scale_factor)
-
     pad_x = max(18, int(round(32 * scale_factor)))
     pad_y = max(12, int(round(22 * scale_factor)))
-    extra_bar_h = int(round(26 * scale_factor)) if event.kind in {"stat_bar", "timeline_node"} else 0
+    rail = event.percent_rail if event.kind == "stat_bar" else None
+    # Unhydrated dictionaries, legacy/manual events, and bad timing must
+    # degrade to text. Never infer a scale by reparsing the printed label.
+    if not (
+        isinstance(rail, _PercentRail)
+        and type(rail.fraction) in (int, float)
+        and type(rail.unit_start_sec) in (int, float)
+        and 0 <= rail.fraction <= 1
+        and event.start_sec - 0.005 <= rail.unit_start_sec < event.end_sec
+    ):
+        rail = None
+    unit = event.spoken_percent_start_sec
+    clocked_unit = (
+        event.kind == "stat_bar" and type(unit) in (int, float)
+        and event.start_sec - 0.005 <= unit < event.end_sec
+        and (event.percent_rail is None or (rail is not None and rail.unit_start_sec == unit))
+    )
+    # Reserve the final geometry once. On the number beat there is no unit ink or
+    # yellow highlight under the not-yet-spoken word; the number never jumps.
+    layout_headline = event.headline + " PERCENT" if clocked_unit else event.headline
+    visible_headline = layout_headline if not clocked_unit or t_out >= unit else event.headline
+    spacing = 0.8 * scale_factor
+    sw, sh = measure_tracked_text(draw, event.sublabel, sub_font, letter_spacing=2.2 * scale_factor)
+    hw, hh = measure_tracked_text(draw, layout_headline, head_font, letter_spacing=spacing)
+    visible_w = (hw if visible_headline == layout_headline else
+                 measure_tracked_text(draw, visible_headline, head_font, letter_spacing=spacing)[0])
+    extra_bar_h = int(round(26 * scale_factor)) if rail is not None or event.kind == "timeline_node" else 0
     card_w = min(int(width * 0.78), max(sw, hw, int(round(280 * scale_factor))) + pad_x * 2)
     card_h = sh + hh + pad_y * 2 + int(round(16 * scale_factor)) + extra_bar_h
 
@@ -642,12 +765,12 @@ def render_vox_callout_overlay(
     # Amber editorial highlighter swipe behind headline
     hl_y0 = y0 + pad_y + sh + int(round(10 * scale_factor))
     hl_y1 = hl_y0 + hh + int(round(8 * scale_factor))
-    hl_w = int(round((hw + int(16 * scale_factor)) * min(1.0, in_p * 1.15)))
+    hl_w = int(round((visible_w + int(16 * scale_factor)) * min(1.0, in_p * 1.15)))
     hl_x0 = x0 + (card_w - hw) // 2 - int(round(8 * scale_factor))
     draw.rectangle([(hl_x0, hl_y0), (hl_x0 + hl_w, hl_y1)], fill=(250, 204, 21, int(round(180 * ease))))
 
     # Subtle paper fiber speckles deterministically seeded
-    rng = np.random.default_rng(zlib.crc32(event.headline.encode()))
+    rng = np.random.default_rng(zlib.crc32(layout_headline.encode()))
     n_dots = 28
     xs = rng.integers(x0 + 4, max(x0 + 5, x1 - 4), size=n_dots)
     ys = rng.integers(y0 + strip_h + 2, max(y0 + strip_h + 3, y1 - 4), size=n_dots)
@@ -666,19 +789,27 @@ def render_vox_callout_overlay(
     draw_tracked_text(
         draw,
         (x0 + (card_w - hw) // 2, hl_y0 + int(round(2 * scale_factor))),
-        event.headline,
+        visible_headline,
         head_font,
         (24, 24, 27, alpha),
-        letter_spacing=0.8 * scale_factor,
+        letter_spacing=spacing,
     )
-    if event.kind == "stat_bar":
-        bx0 = x0 + pad_x
-        bx1 = x1 - pad_x
+    if rail is not None and t_out >= rail.unit_start_sec:
+        bx0, bx1 = x0 + pad_x, x1 - pad_x
         by = hl_y1 + int(round(12 * scale_factor))
         bh = max(4, int(round(7 * scale_factor)))
-        draw.rectangle([(bx0, by), (bx1, by + bh)], fill=(214, 206, 192, alpha))
-        fill_w = int(round((bx1 - bx0) * min(1.0, in_p * 1.1) * 0.84))
-        draw.rectangle([(bx0, by), (bx0 + fill_w, by + bh)], fill=(220, 38, 38, alpha))
+        # The full scale and measured fill appear together after the unit.
+        # Changing their contrast, not their lengths, preserves the ratio on every frame.
+        strength = min(1.0, max(0.0, (t_out - rail.unit_start_sec) / 0.16))
+        if strength > 0 and bx1 >= bx0:
+            def ink(color: tuple[int, int, int]) -> tuple[int, int, int, int]:
+                return (*tuple(round(a + (b - a) * strength)
+                               for a, b in zip((244, 239, 230), color)), alpha)
+            draw.rectangle([(bx0, by), (bx1, by + bh)], fill=ink((214, 206, 192)))
+            # PIL rectangle endpoints are inclusive; zero must paint no fill pixels.
+            fill_w = round((bx1 - bx0 + 1) * rail.fraction)
+            if fill_w:
+                draw.rectangle([(bx0, by), (bx0 + fill_w - 1, by + bh)], fill=ink((220, 38, 38)))
     elif event.kind == "timeline_node":
         tx0 = x0 + pad_x
         tx1 = x1 - pad_x

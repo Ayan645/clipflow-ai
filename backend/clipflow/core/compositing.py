@@ -156,6 +156,8 @@ class Composition(Model):
     fallback: Literal["omit_composition"] = "omit_composition"
     anchor_refs: list[Annotated[str, Field(max_length=100)]] = Field(default_factory=list, max_length=16)
     sound_ref: str | None = Field(default=None, max_length=100)
+    # Reviewed contact on the original composition clock, before keep-range edits.
+    sound_contact_sec: float | None = Field(default=None, ge=0, le=3600)
 
     @model_validator(mode="after")
     def valid_hierarchy(self):
@@ -254,7 +256,6 @@ class Compositor:
     def __init__(self, events, assets=None, *, roto_cache_dir: Path | None = None):
         self.assets = assets or {}
         self.roto_cache_dir = Path(roto_cache_dir) if roto_cache_dir is not None else None
-        self._roto_cache: dict[tuple[int, int, int], np.ndarray | None] = {}
         self.cues = []
         for event in events:
             spec = event.payload.get("composition")
@@ -269,27 +270,22 @@ class Compositor:
                         image = self.assets.get(name)
                         if not isinstance(image,np.ndarray) or image.dtype != np.uint8 or image.ndim != 3 or image.shape[2] != 4:
                             raise ValueError("Composition needs a registered BGRA asset or matte")
-                        if image.shape[0]*image.shape[1] > 4_200_000:
+                        if not image.size or image.shape[0]*image.shape[1] > 4_200_000:
                             raise ValueError("Asset exceeds local raster limit")
+                        if layer.kind == "roto_fg" and name == layer.matte and not image[:, :, 3].any():
+                            raise ValueError("Foreground matte has no subject coverage")
                 self.cues.append(Cue(event,composition,tuple((layer,layer.model_dump_json()) for layer in composition.layers)))
             except (ValueError, ValidationError) as exc:
                 logger.warning("Skipping composition %s: %s",event.decision,str(exc).splitlines()[0])
 
-    def _get_live_roto(self, pristine: np.ndarray, time_sec: float, quality: str) -> np.ndarray | None:
+    def _get_live_roto(self, pristine: np.ndarray, quality: str) -> np.ndarray | None:
         if self.roto_cache_dir is None:
             return None
-        key = (round(time_sec * 24), pristine.shape[0], pristine.shape[1])
-        if key in self._roto_cache:
-            return self._roto_cache[key]
-        if len(self._roto_cache) > 48:
-            self._roto_cache.clear()
-        matte = extract_person_mattes(
+        return extract_person_mattes(
             [pristine],
             self.roto_cache_dir,
             quality="accurate" if quality == "final" else "balanced",
         )[0]
-        self._roto_cache[key] = matte
-        return matte
 
     def apply(self, canvas: np.ndarray, time: float) -> np.ndarray:
         active = [cue for cue in self.cues if cue.event.start <= time < cue.event.end]
@@ -299,16 +295,16 @@ class Compositor:
         px = np.diag([w/DESIGN_W,h/DESIGN_H,1])
         needs_pristine = any(layer.kind in {"sample", "roto_fg"} for cue in active for layer, _ in cue.layers)
         pristine = canvas.copy() if needs_pristine else canvas
+        # Share segmentation within this picture only. A different frame or
+        # preview seek can have different pixels at the same nominal time.
+        live_masks: dict[str, np.ndarray | None] = {}
         for cue in active:
             t = time-cue.event.start+cue.event.motion_offset
             spec = cue.composition
-            if any(layer.kind == "roto_fg" for layer, _ in cue.layers):
-                roto_layer = next(layer for layer, _ in cue.layers if layer.kind == "roto_fg")
-                roto_ok = (
-                    roto_layer.matte is not None
-                    or self._get_live_roto(pristine, time, spec.quality) is not None
-                )
-                if not roto_ok:
+            if any(layer.kind == "roto_fg" and not layer.matte for layer, _ in cue.layers):
+                if spec.quality not in live_masks:
+                    live_masks[spec.quality] = self._get_live_roto(pristine, spec.quality)
+                if live_masks[spec.quality] is None:
                     continue
             transforms = {}
             cam_x = sample(spec.camera_x,t,0)*DESIGN_W
@@ -345,9 +341,9 @@ class Compositor:
                     -DESIGN_W/2-cam_x*gain,-DESIGN_H/2-cam_y*gain)
                 if layer.kind == "roto_fg":
                     lw, lh = DESIGN_W, DESIGN_H
-                    matte = self.assets[layer.matte][:, :, 3] if layer.matte else self._get_live_roto(pristine, time, spec.quality)
-                    if matte is None:
-                        continue
+                    matte = self.assets[layer.matte][:, :, 3] if layer.matte else live_masks[spec.quality]
+                    if matte.shape != (h, w):
+                        matte = cv2.resize(matte, (w, h), interpolation=cv2.INTER_LINEAR)
                     image = np.dstack((pristine, matte))
                 else:
                     lw, lh = _size(layer)
@@ -407,11 +403,6 @@ class Compositor:
         patch = cv2.warpPerspective(inp,_translate(-x0,-y0)@matrix,(x1-x0,y1-y0),flags=interpolation)
         if layer.blur:
             patch = cv2.GaussianBlur(patch,(0,0),max(.25,layer.blur*w/DESIGN_W))
-        for left,top,right,bottom in protected:
-            ax,ay = max(0,round(left*w)-x0),max(0,round(top*h)-y0)
-            bx,by = min(x1-x0,round(right*w)-x0),min(y1-y0,round(bottom*h)-y0)
-            if bx>ax and by>ay:
-                patch[ay:by,ax:bx] = 0
         bg = canvas[y0:y1,x0:x1].astype(np.float32)
         a = patch[:,:,3:4]
         fg = patch[:,:,:3]
@@ -420,11 +411,6 @@ class Compositor:
             np.clip(fg,0,a*255,out=fg)
         if layer.shadow:
             shadow = cv2.GaussianBlur(a[:,:,0],(0,0),max(.25,layer.shadow*w/DESIGN_W))*.36
-            for left,top,right,bottom in protected:
-                ax,ay = max(0,round(left*w)-x0),max(0,round(top*h)-y0)
-                bx,by = min(x1-x0,round(right*w)-x0),min(y1-y0,round(bottom*h)-y0)
-                if bx>ax and by>ay:
-                    shadow[ay:by,ax:bx] = 0
             bg *= 1-shadow[:,:,None]
         if layer.contour_px > 0 and layer.blend == "normal":
             c_px = max(1, round(layer.contour_px * w / DESIGN_W))
@@ -450,6 +436,13 @@ class Compositor:
             mixed = bg+fg
         else:
             mixed = bg*(1-a)+fg
+        # Apply protection last. Cutting holes in alpha earlier creates an
+        # artificial edge that the contour, shadow and light wrap can repaint.
+        for left, top, right, bottom in protected:
+            ax, ay = max(x0, round(left * w)), max(y0, round(top * h))
+            bx, by = min(x1, round(right * w)), min(y1, round(bottom * h))
+            if bx > ax and by > ay:
+                mixed[ay-y0:by-y0, ax-x0:bx-x0] = canvas[ay:by, ax:bx]
         canvas[y0:y1,x0:x1] = np.clip(np.rint(mixed),0,255).astype(np.uint8)
 
 
@@ -531,11 +524,23 @@ def composition_sfx_events(events: list[EditorialEvent], duration_sec: float | N
             sfx_name, gain_db = raw_ref, -20.0
         else:
             continue
-        t_ev = max(0.0, round(float(ev.start), 4))
+        try:
+            contact = Composition.model_validate(spec).sound_contact_sec
+        except ValidationError:
+            continue
+        # Continued fragments inherit animation phase. Only the fragment
+        # containing the contact owns its attack, including the legacy start.
+        local = (contact or 0.0) - ev.motion_offset
+        if local < -1e-9 or local >= ev.end - ev.start - 1e-9:
+            continue
+        t_ev = ev.start + max(0.0, local)
         if duration_sec is not None and t_ev > max(0.0, duration_sec - 0.06):
             continue
         if any(abs(t_ev - st) < 0.85 for st in seen_times):
             continue
         seen_times.append(t_ev)
-        out.append({"t": t_ev, "name": sfx_name, "gain_db": gain_db})
+        cue = {"t": t_ev, "name": sfx_name, "gain_db": gain_db}
+        if contact is not None:
+            cue["verified_contact"] = True
+        out.append(cue)
     return out

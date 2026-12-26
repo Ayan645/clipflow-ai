@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from clipflow.core.compositing import Compositor, Key, composition_events, sample
+from clipflow.core.compositing import Compositor, Key, composition_events, composition_sfx_events, sample
 from clipflow.core.graphics_timeline import EditorialEvent, GraphicsTimeline
 
 
@@ -88,3 +88,60 @@ def test_source_clock_publishes_only_kept_portions_and_preserves_phase():
     timeline=GraphicsTimeline(source_ranges=[(1,2),(3,4)],plate_duration_sec=2,editorial_events=scheduled,captions_override=[])
     assert GraphicsTimeline.model_validate_json(timeline.model_dump_json()) == timeline
     assert not composition_events([cue.model_dump()],keeps,allowed=False)
+
+
+@pytest.mark.parametrize("quality", ["draft", "final"])
+def test_protected_region_excludes_contours_and_shadows_without_inventing_an_edge(quality):
+    layer = {"id": "title", "kind": "rect", "x": .5, "y": .5, "size": [.6, .5],
+             "contour_px": 10, "shadow": 6, "light_wrap": .5, "color": [20, 50, 80]}
+    plate = np.full((480, 270, 3), 128, np.uint8)
+    plain = Compositor([event([layer], quality=quality)]).apply(plate.copy(), 2)
+    cue = event([layer], quality=quality, protected=[[.4, .35, .6, .65]])
+    actual = Compositor([cue]).apply(plate.copy(), 2)
+    expected = plain.copy()
+    expected[168:312, 108:162] = plate[168:312, 108:162]
+    assert np.array_equal(actual, expected)
+
+
+def test_live_matte_follows_each_60fps_picture_and_quality(monkeypatch, tmp_path):
+    calls = []
+
+    def segment(frames, cache, quality):
+        calls.append(quality)
+        return [frames[0][:, :, 0].copy()]
+
+    monkeypatch.setattr("clipflow.core.compositing.extract_person_mattes", segment)
+    layers = [{"id": "bg", "kind": "rect", "x": .5, "y": .5, "size": [1, 1]},
+              {"id": "subject", "kind": "roto_fg", "x": .5, "y": .5}]
+    comp = Compositor([event(layers), event(layers), event(layers, quality="final")], roto_cache_dir=tmp_path)
+    for t, x in [(1., 20), (1 + 1/60, 90), (1., 60)]:
+        plate = np.zeros((160, 120, 3), np.uint8)
+        plate[:, x-5:x+5, 0] = 255
+        result = comp.apply(plate, t)
+        assert tuple(result[80, x]) == (255, 0, 0)
+    assert calls == ["balanced", "accurate"] * 3
+
+
+def test_proxy_matte_scales_to_output_and_empty_mask_skips_background():
+    mask = np.zeros((80, 60, 4), np.uint8)
+    plate = np.zeros((160, 120, 3), np.uint8)
+    cue = event([{"id": "bg", "kind": "rect", "x": .5, "y": .5, "size": [1, 1]},
+                 {"id": "fg", "kind": "roto_fg", "matte": "person", "x": .5, "y": .5}])
+    assert not Compositor([cue], {"person": mask}).apply(plate.copy(), 2).any()
+    mask[:, 30:, 3] = 255
+    result = Compositor([cue], {"person": mask}).apply(plate.copy(), 2)
+    assert result[80, 30].any() and not result[80, 90].any()
+
+
+@pytest.mark.parametrize(("offset", "expected"), [
+    (None, [0]), (0.25, [0.25]), (1, []), (1.5, []), (2, [1]), (2.375, [1.375]), (3, []),
+])
+def test_sound_contact_follows_keep_ranges_without_retriggering(offset, expected):
+    keeps = [SimpleNamespace(src_start=1, src_end=2, out_start=0, out_end=1),
+             SimpleNamespace(src_start=3, src_end=4, out_start=1, out_end=2)]
+    cue = event([{"id": "marker", "kind": "ellipse"}], clock="source",
+                sound_ref="detail-contact", sound_contact_sec=offset)
+    kept = composition_events([cue.model_dump()], keeps)
+    sounds = composition_sfx_events(kept)
+    assert [item["t"] for item in sounds] == expected
+    assert all(item.get("verified_contact", False) == (offset is not None) for item in sounds)
