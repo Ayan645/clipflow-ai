@@ -46,6 +46,12 @@ MENU_KEYWORDS = re.compile(
 )
 _DIGIT_RE = re.compile(r"^\d{1,3}$")
 
+SCORE_ROI_PRESETS: dict[str, tuple[float, float, float, float]] = {
+    "top_center": (0.28, 0.0, 0.72, 0.14),
+    "top_left": (0.01, 0.01, 0.34, 0.14),
+    "bottom_left": (0.01, 0.82, 0.38, 0.98),
+}
+
 EVENT_POINTS = {
     "player_kill": 6.0,
     "multikill": 10.0,
@@ -300,18 +306,13 @@ def is_menu_frame(frame_bgr: np.ndarray, ocr_text: str = "") -> bool:
     return False
 
 
-def ocr_roi_tsv(frame_bgr: np.ndarray, ocr_bin: str) -> list[tuple[float, str, float]]:
-    """Run local Tesseract TSV OCR on an ROI crop returning `(center_x_px, text, conf_0_1)`."""
-    # Upscale small HUD text cleanly for reliable digit recognition.
-    h, w = frame_bgr.shape[:2]
-    scale = 2.0 if h < 140 else 1.0
-    crop = cv2.resize(frame_bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC) if scale > 1.0 else frame_bgr
-    ok, buf = cv2.imencode(".png", crop)
+def _run_tesseract_tsv(img: np.ndarray, ocr_bin: str, scale: float, psm: str = "6") -> list[tuple[float, str, float]]:
+    ok, buf = cv2.imencode(".png", img)
     if not ok:
         return []
     try:
         run = subprocess.run(
-            [ocr_bin, "stdin", "stdout", "--psm", "6", "tsv"],
+            [ocr_bin, "stdin", "stdout", "--psm", psm, "tsv"],
             input=buf.tobytes(),
             capture_output=True,
             timeout=5,
@@ -338,6 +339,62 @@ def ocr_roi_tsv(frame_bgr: np.ndarray, ocr_bin: str) -> list[tuple[float, str, f
     return items
 
 
+def _bright_colored_text_mask(crop_bgr: np.ndarray) -> np.ndarray | None:
+    """Isolate saturated yellow/gold/bright HUD banners as black text on white canvas for Tesseract."""
+    hsv = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV)
+    # Yellow/amber/gold banners (e.g. "TRIPLE KILL", "MVP", trophy tags)
+    yellow = cv2.inRange(hsv, np.array([14, 90, 140], dtype=np.uint8), np.array([42, 255, 255], dtype=np.uint8))
+    frac = float(np.mean(yellow > 0))
+    if frac < 0.002 or frac > 0.35:
+        return None
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (2, 2))
+    cleaned = cv2.morphologyEx(yellow, cv2.MORPH_CLOSE, kernel)
+    # Black text on pure white padded border yields highest Tesseract recall.
+    inv = 255 - cleaned
+    return cv2.copyMakeBorder(inv, 12, 12, 12, 12, cv2.BORDER_CONSTANT, value=255)
+
+
+def ocr_roi_tsv(
+    frame_bgr: np.ndarray,
+    ocr_bin: str,
+    *,
+    enable_contrast_fallback: bool = True,
+) -> list[tuple[float, str, float]]:
+    """Run local Tesseract TSV OCR on an ROI crop returning `(center_x_px, text, conf_0_1)`."""
+    # Upscale small HUD text cleanly for reliable digit and banner recognition.
+    h, _ = frame_bgr.shape[:2]
+    scale = 2.0 if h < 140 else 1.0
+    crop = cv2.resize(frame_bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC) if scale > 1.0 else frame_bgr
+    primary = _run_tesseract_tsv(crop, ocr_bin, scale, psm="6")
+    if not enable_contrast_fallback:
+        return primary
+
+    # Keep primary if it already matched a kill/banner keyword or confident digits.
+    joined = " ".join(t for _, t, _ in primary)
+    if KILLFEED_PATTERNS.search(joined) or any(c >= SCORE_MIN_CONF and parse_score_value(t, 3) is not None for _, t, c in primary):
+        return primary
+
+    # Fallback 1: bright yellow/gold HUD banner mask (handles stylized game banners).
+    mask = _bright_colored_text_mask(crop)
+    if mask is not None:
+        masked_items = _run_tesseract_tsv(mask, ocr_bin, scale, psm="11")
+        masked_joined = " ".join(t for _, t, _ in masked_items)
+        if KILLFEED_PATTERNS.search(masked_joined) or any(c >= 0.55 for _, _, c in masked_items):
+            # Shift x-coordinates back for the 12px border added during masking.
+            shifted = [(max(0.0, x - 12.0 / scale), t, c) for x, t, c in masked_items]
+            if KILLFEED_PATTERNS.search(masked_joined) or not primary:
+                return shifted
+
+    # Fallback 2: inverted Otsu grayscale for white text over busy dark backgrounds.
+    if not primary:
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        otsu_items = _run_tesseract_tsv(thresh, ocr_bin, scale, psm="6")
+        if otsu_items:
+            return otsu_items
+    return primary
+
+
 def group_lines_from_items(items: list[tuple[float, str, float]]) -> list[tuple[str, float]]:
     """Join word tokens inside one OCR strip into a single line with mean confidence."""
     if not items:
@@ -352,11 +409,16 @@ def analyze_visual_highlights(
     *,
     sample_fps: float = 1.0,
     max_duration_sec: float = 120.0,
-    score_roi_norm: tuple[float, float, float, float] = (0.28, 0.0, 0.72, 0.14),
+    score_roi_norm: tuple[float, float, float, float] | None = None,
+    score_roi_preset: str = "top_center",
     feed_roi_norm: tuple[float, float, float, float] = (0.55, 0.06, 0.99, 0.36),
     score_rules: ScoreRules = OVERLAY_SCORE_RULES,
 ) -> dict[str, Any]:
     """Scan local gameplay/sports footage for scoreboard changes, kill-feed/banners, and menu spans."""
+    if score_roi_norm is None:
+        if score_roi_preset not in SCORE_ROI_PRESETS:
+            raise ValueError(f"Unknown score_roi_preset '{score_roi_preset}'. Choose one of {sorted(SCORE_ROI_PRESETS)}.")
+        score_roi_norm = SCORE_ROI_PRESETS[score_roi_preset]
     ocr_bin = shutil.which("tesseract")
     if not ocr_bin:
         return {"status": "unavailable", "reason": "tesseract not installed", "events": [], "menu_times": []}

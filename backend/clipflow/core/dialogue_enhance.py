@@ -1,9 +1,11 @@
 """Optional local neural dialogue-enhancement backend (`raw`, `ffmpeg_afftdn`, `dpdfnet`).
 
 Default stays `"raw"` (never changes production defaults). DPDFNet uses Apache-2.0
-`Ceva-IP/DPDFNet` ONNX weights (`~8.4 MB` FP32) executed locally via `onnxruntime`
-only when explicitly requested and installed. Original audio, secondary speakers,
-and campaign audio rules are always preserved alongside any enhanced sidecar copy.
+`Ceva-IP/DPDFNet` ONNX weights at live Hugging Face path `onnx/baseline.onnx`
+(`8.72 MB` FP32; note upstream `hub.py` references a stale `dpdfnet_baseline.onnx` name)
+executed locally via `onnxruntime` only when explicitly requested and installed.
+Original audio, secondary speakers, and campaign audio rules are always preserved
+alongside any enhanced sidecar copy.
 """
 
 from __future__ import annotations
@@ -44,6 +46,15 @@ def _write_wav_pcm16(path: Path, data: np.ndarray, sr: int) -> None:
         wf.writeframes(pcm.tobytes())
 
 
+def _blend_wet_dry(original: np.ndarray, enhanced: np.ndarray, wet: float) -> np.ndarray:
+    """Blend enhanced and original signals so users can retain natural ambience or secondary voices."""
+    w = float(max(0.0, min(1.0, wet)))
+    if w >= 0.999:
+        return enhanced
+    n = min(len(original), len(enhanced))
+    return (w * enhanced[:n] + (1.0 - w) * original[:n]).astype(np.float32)
+
+
 def enhance_dialogue_audio(
     input_wav: Path,
     output_wav: Path,
@@ -51,8 +62,11 @@ def enhance_dialogue_audio(
     backend: str = "raw",
     onnx_model_path: Path | None = None,
     afftdn_nr: float = 10.0,
+    wet: float = 1.0,
 ) -> dict[str, Any]:
     """Produce an enhanced copy of `input_wav` without altering the original file."""
+    if not (0.0 <= float(wet) <= 1.0):
+        raise ValueError(f"wet must be in [0.0, 1.0], got {wet}")
     mode = backend.lower().strip()
     t0 = time.perf_counter()
     if mode == "raw":
@@ -84,9 +98,15 @@ def enhance_dialogue_audio(
             timeout=60,
         )
         out_data, sr, ch = _read_wav_pcm16(output_wav)
+        if wet < 0.999:
+            orig_data, o_sr, _ = _read_wav_pcm16(input_wav)
+            if o_sr == sr and orig_data.shape == out_data.shape:
+                out_data = _blend_wet_dry(orig_data, out_data, wet)
+                _write_wav_pcm16(output_wav, out_data, sr)
         return {
             "backend": "ffmpeg_afftdn",
             "applied": True,
+            "wet": round(float(wet), 3),
             "wall_sec": round(time.perf_counter() - t0, 3),
             "sample_rate": sr,
             "channels": ch,
@@ -100,7 +120,7 @@ def enhance_dialogue_audio(
             raise RuntimeError("onnxruntime is not installed in this environment") from exc
         if onnx_model_path is None or not Path(onnx_model_path).is_file():
             raise FileNotFoundError(f"DPDFNet ONNX model not found: {onnx_model_path}")
-        return _run_dpdfnet_onnx(input_wav, output_wav, Path(onnx_model_path), ort, t0)
+        return _run_dpdfnet_onnx(input_wav, output_wav, Path(onnx_model_path), ort, t0, wet=float(wet))
 
     raise ValueError(f"Unsupported dialogue enhancement backend '{backend}'. Choose raw, ffmpeg_afftdn, or dpdfnet.")
 
@@ -111,6 +131,8 @@ def _run_dpdfnet_onnx(
     model_path: Path,
     ort: Any,
     t0: float,
+    *,
+    wet: float = 1.0,
 ) -> dict[str, Any]:
     """Run causal streaming `Ceva-IP/DPDFNet` ONNX (`16 kHz` STFT-frame contract) preserving duration."""
     data, sr, ch = _read_wav_pcm16(input_wav)
@@ -137,8 +159,10 @@ def _run_dpdfnet_onnx(
     win = np.sin(0.5 * np.pi * (np.sin(np.pi * (idx + 0.5) / float(n_fft)) ** 2)).astype(np.float32)
 
     orig_len = len(mono)
+    # Warm up causal streaming STFT state with 4 lead hops (40 ms @ 16 kHz) to avoid frame-0 startup spikes.
+    lead = hop * 4
     pad_tail = (hop - (orig_len % hop)) % hop
-    padded = np.pad(mono, (hop, hop + pad_tail), mode="reflect")
+    padded = np.pad(mono, (lead, hop + pad_tail), mode="reflect")
     n_frames = max(0, (len(padded) - n_fft) // hop + 1)
 
     state = None
@@ -178,18 +202,20 @@ def _run_dpdfnet_onnx(
         out_buf[s0 : s0 + n_fft] += rec
         win_acc[s0 : s0 + n_fft] += win_sq
 
-    enh = (out_buf / np.maximum(win_acc, 1e-6))[hop : hop + orig_len]
-    _write_wav_pcm16(output_wav, enh, sr)
+    enh = (out_buf / np.maximum(win_acc, 1e-6))[lead : lead + orig_len]
+    mixed = _blend_wet_dry(mono, enh, wet)
+    _write_wav_pcm16(output_wav, mixed, sr)
     return {
         "backend": "dpdfnet",
         "applied": True,
+        "wet": round(float(wet), 3),
         "model": model_path.name,
         "n_fft": n_fft,
         "hop": hop,
         "wall_sec": round(time.perf_counter() - t0, 3),
         "sample_rate": sr,
         "channels": 1,
-        "duration_sec": round(len(enh) / sr, 4),
+        "duration_sec": round(len(mixed) / sr, 4),
     }
 
 

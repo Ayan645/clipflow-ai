@@ -17,6 +17,7 @@ from fractions import Fraction
 import json
 from pathlib import Path
 from typing import Any
+import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
 
 
@@ -300,3 +301,54 @@ def edl_dict_to_xmeml(
         captions=list(captions or []),
     )
     return export_xmeml(seq, relative_urls=relative_urls), export_captions_srt(seq.captions)
+
+
+def parse_xmeml_roundtrip(xml_str: str) -> dict[str, Any]:
+    """Parse an exported `xmeml` v5 string back into structured counts, timing, and relink metadata."""
+    cleaned = xml_str.split("<!DOCTYPE xmeml>\n")[-1] if "<!DOCTYPE xmeml>" in xml_str else xml_str
+    root = ET.fromstring(cleaned)
+    if root.tag != "xmeml" or root.attrib.get("version") != "5":
+        raise ValueError(f"Expected xmeml version='5', got tag={root.tag!r} version={root.attrib.get('version')!r}")
+    seq = root.find("./sequence")
+    if seq is None:
+        raise ValueError("Missing <sequence> element in xmeml")
+    rate = seq.find("./rate")
+    tracks: list[dict[str, Any]] = []
+    file_urls: dict[str, str] = {}
+    for fnode in root.findall(".//file[@id]"):
+        url = fnode.findtext("pathurl")
+        if url:
+            file_urls[fnode.attrib["id"]] = url
+    for kind in ("video", "audio"):
+        for tnode in seq.findall(f"./media/{kind}/track"):
+            clips: list[dict[str, Any]] = []
+            for cnode in tnode.findall("./clipitem"):
+                fref = cnode.find("./file")
+                fid = fref.attrib.get("id") if fref is not None else None
+                effects = [
+                    {
+                        "effectid": enode.findtext("effectid") or "",
+                        "keyframes": len(enode.findall(".//keyframe")),
+                    }
+                    for enode in cnode.findall("./filter/effect")
+                ]
+                clips.append(
+                    {
+                        "name": cnode.findtext("name") or "",
+                        "start": int(cnode.findtext("start") or 0),
+                        "end": int(cnode.findtext("end") or 0),
+                        "in": int(cnode.findtext("in") or 0),
+                        "out": int(cnode.findtext("out") or 0),
+                        "pathurl": file_urls.get(fid or "", ""),
+                        "effects": effects,
+                    }
+                )
+            tracks.append({"kind": kind, "name": tnode.findtext("name") or "", "clips": clips})
+    return {
+        "name": seq.findtext("name") or "",
+        "duration_frames": int(seq.findtext("duration") or 0),
+        "timebase": int(rate.findtext("timebase") or 0) if rate is not None else 0,
+        "ntsc": (rate.findtext("ntsc") or "FALSE").upper() == "TRUE" if rate is not None else False,
+        "tracks": tracks,
+        "file_urls": file_urls,
+    }

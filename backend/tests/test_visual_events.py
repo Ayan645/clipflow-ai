@@ -1,15 +1,23 @@
 """Tests for Cutpoint-adapted ScoreTracker, KillFeedDetector, Menu suppression, and idempotent rescoring."""
 
+import shutil
+
+import cv2
+import numpy as np
+import pytest
+
 from clipflow.core.visual_events import (
     GAMEPLAY_SCORE_RULES,
     KillFeedDetector,
     OVERLAY_SCORE_RULES,
+    SCORE_ROI_PRESETS,
     ScoreRules,
     ScoreTracker,
+    analyze_visual_highlights,
     is_menu_frame,
+    ocr_roi_tsv,
     rescore_candidates_with_events,
 )
-import numpy as np
 
 
 def test_score_tracker_accepts_held_score_and_rejects_clock_and_bounce_misread():
@@ -86,3 +94,17 @@ def test_rescore_candidates_is_idempotent_and_preserves_podcast_without_events()
     assert r1[0]["id"] == 2
     assert r1[0]["retention_score"] == r2[0]["retention_score"]
     assert r1[0]["score_pre_events"] == 55.0
+
+
+def test_score_roi_preset_validation_and_yellow_banner_ocr_fallback(tmp_path):
+    assert {"top_center", "top_left", "bottom_left"} <= set(SCORE_ROI_PRESETS)
+    with pytest.raises(ValueError):
+        analyze_visual_highlights(tmp_path / "none.mp4", score_roi_preset="invalid_corner")
+
+    ocr_bin = shutil.which("tesseract")
+    if ocr_bin:
+        canvas = np.full((120, 420, 3), (38, 42, 48), dtype=np.uint8)
+        cv2.putText(canvas, "TRIPLE KILL", (24, 78), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 220, 255), 4, cv2.LINE_AA)
+        items = ocr_roi_tsv(canvas, ocr_bin, enable_contrast_fallback=True)
+        joined = " ".join(t for _, t, _ in items).lower()
+        assert "triple" in joined or "kill" in joined
