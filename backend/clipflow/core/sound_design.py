@@ -18,6 +18,8 @@ import numpy as np
 
 
 SAMPLE_RATE = 48000
+# The transition lands at the envelope crest, not at the WAV's first sample.
+_CUT_SWOOSH_CREST_SEC = 0.29
 SUPPORTED_SFX = (
     "whoosh",
     "swoosh",
@@ -233,7 +235,7 @@ def _synth_sfx_samples(name: str) -> np.ndarray:
     elif key == "swoosh":
         dur = 0.36
         t = np.arange(int(dur * SAMPLE_RATE)) / SAMPLE_RATE
-        peak = 0.29
+        peak = _CUT_SWOOSH_CREST_SEC
         env = np.where(t < peak, (t / peak) ** 2.2, np.exp(-(t - peak) / 0.024))
         centre = 420.0 * (4200.0 / 420.0) ** np.clip(t / peak, 0.0, 1.0) ** 1.35
         air = _shaped_band_noise(len(t), centre, np.full(len(t), 1.05), seed=201)
@@ -436,7 +438,11 @@ def plan_sfx_events(
 
     if cfg.whoosh_on_cuts:
         for ct in sorted(cut_times):
-            t_ev = max(0.0, round(ct - 0.22, 3))
+            # Clamping at zero makes an early cut sound late. If the full
+            # rise cannot fit, leave the cut dry instead of faking the hit.
+            if not _CUT_SWOOSH_CREST_SEC <= ct < duration_sec:
+                continue
+            t_ev = round(ct - _CUT_SWOOSH_CREST_SEC, 3)
             if _can_place(t_ev):
                 events.append({"t": t_ev, "name": "swoosh", "gain_db": round(-18.0 + gain_offset, 1)})
 
