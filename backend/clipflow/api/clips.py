@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -16,7 +17,8 @@ from clipflow.api.schemas import (
     NLCommandRequest,
 )
 from clipflow.container import AppContainer
-from clipflow.db.models import Clip
+from clipflow.core.premiere_xml import edl_dict_to_xmeml
+from clipflow.db.models import Clip, SourceMedia, TranscriptSegment
 
 router = APIRouter(prefix="/api/clips", tags=["clips"])
 
@@ -282,6 +284,123 @@ def export_clip_bundle(clip_id: int, ctx: AppContainer = Depends(get_ctx)):
         return ctx.review.export_metadata_bundle(clip_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.get("/{clip_id}/export-xml")
+def export_clip_premiere_xml(
+    clip_id: int,
+    format: str = "xmeml",
+    relative_media: bool = False,
+    ctx: AppContainer = Depends(get_ctx),
+):
+    """Export a clip timeline as Premiere-compatible FCP7 XML v5 (`xmeml`) or synchronized SRT."""
+    fmt = format.lower().strip()
+    if fmt not in {"xmeml", "srt"}:
+        raise HTTPException(status_code=400, detail="format must be 'xmeml' or 'srt'")
+
+    with ctx.db.session() as session:
+        clip = session.get(Clip, clip_id)
+        if not clip:
+            raise HTTPException(status_code=404, detail="Clip not found")
+        source = session.get(SourceMedia, clip.source_id)
+        if not source:
+            raise HTTPException(status_code=404, detail="Clip source media not found")
+        if not source.permission_verified:
+            raise HTTPException(
+                status_code=403,
+                detail="Source permission is not verified; refusing Premiere XML export",
+            )
+        src_path = source.managed_path or source.original_path or ""
+        t_start = float(clip.trim_start_sec)
+        t_end = float(clip.trim_end_sec)
+        fps = float(source.fps or 30.0)
+        width = int(clip.rendered_width or 1080)
+        height = int(clip.rendered_height or 1920)
+        title = clip.title or f"Clip_{clip.id}"
+        captions: list[dict] = []
+        if clip.captions_override_json:
+            try:
+                raw_caps = json.loads(clip.captions_override_json)
+                if isinstance(raw_caps, list):
+                    captions = raw_caps
+            except json.JSONDecodeError:
+                captions = []
+        if not captions:
+            segs = (
+                session.query(TranscriptSegment)
+                .filter(
+                    TranscriptSegment.source_id == source.id,
+                    TranscriptSegment.end_sec >= t_start,
+                    TranscriptSegment.start_sec <= t_end,
+                )
+                .order_by(TranscriptSegment.segment_index.asc())
+                .all()
+            )
+            for seg in segs:
+                try:
+                    words = json.loads(seg.words_json or "[]")
+                except json.JSONDecodeError:
+                    words = []
+                if isinstance(words, list) and words:
+                    for w in words:
+                        ws = float(w.get("start", seg.start_sec))
+                        we = float(w.get("end", ws + 0.2))
+                        if we < t_start or ws > t_end:
+                            continue
+                        captions.append(
+                            {
+                                "word": str(w.get("word") or w.get("text") or "").strip(),
+                                "start": max(0.0, ws - t_start),
+                                "end": max(0.04, min(t_end - t_start, we - t_start)),
+                            }
+                        )
+                elif seg.text.strip():
+                    captions.append(
+                        {
+                            "text": seg.text.strip(),
+                            "start": max(0.0, float(seg.start_sec) - t_start),
+                            "end": max(0.04, min(t_end - t_start, float(seg.end_sec) - t_start)),
+                        }
+                    )
+
+    dur = max(0.1, t_end - t_start)
+    edl = {
+        "title": title,
+        "fps": fps,
+        "width": width,
+        "height": height,
+        "rights_cleared": True,
+        "pieces": [
+            {
+                "shot_id": 1,
+                "role": "hook",
+                "source_path": src_path,
+                "src_in_sec": t_start,
+                "src_out_sec": t_end,
+                "out_start_sec": 0.0,
+                "out_end_sec": dur,
+            }
+        ],
+    }
+    rel_map = {src_path: f"media/{Path(src_path).name}"} if relative_media and src_path else None
+    xml_str, srt_str = edl_dict_to_xmeml(edl, captions=captions, relative_urls=rel_map)
+    if fmt == "srt":
+        return Response(
+            content=srt_str,
+            media_type="application/x-subrip; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="clip_{clip_id}.srt"',
+                "X-ClipFlow-Caption-Count": str(len(captions)),
+            },
+        )
+    return Response(
+        content=xml_str,
+        media_type="application/xml; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="clip_{clip_id}.xml"',
+            "X-ClipFlow-Caption-Count": str(len(captions)),
+        },
+    )
 
 
 @router.get("/{clip_id}/export/{filename}")
