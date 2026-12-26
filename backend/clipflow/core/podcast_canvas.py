@@ -294,6 +294,9 @@ def apply_behind_subject_title(
 
     fg_bin = np.where((mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
     fg_bin = cv2.morphologyEx(fg_bin, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    # Protect only the interior of the current observed mask. Hair, soft
+    # edges and motion blur keep the established feather/temporal blending.
+    q_solid_core = cv2.erode(fg_bin, np.ones((7, 7), np.uint8)).astype(np.float32) / 255.0
     fg_bin = cv2.GaussianBlur(fg_bin, (5, 5), 1.6)
     q_raw_alpha = fg_bin.astype(np.float32) / 255.0
 
@@ -327,7 +330,10 @@ def apply_behind_subject_title(
 
     # Composite title onto background, then restore masked foreground subject on top
     title_rgb = title_rgba[:, :, :3][:, :, ::-1].astype(np.float32)
-    vis_alpha = (t_alpha * (1.0 - fg_alpha * 0.96))[..., None]
+    solid_core = cv2.resize(q_solid_core, (cw, ch), interpolation=cv2.INTER_LINEAR)
+    # Full protection follows the current core immediately, not stale EMA
+    # history. The eroded transition remains inside the observed matte.
+    vis_alpha = (t_alpha * (1.0 - fg_alpha * 0.96) * (1.0 - solid_core))[..., None]
     out = canvas.astype(np.float32) * (1.0 - vis_alpha) + title_rgb * vis_alpha
     return np.clip(out, 0, 255).astype(np.uint8)
 
