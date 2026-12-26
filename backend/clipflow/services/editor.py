@@ -734,6 +734,25 @@ def _find_true_silent_subinterval(
     return None
 
 
+# A saved clip and its output-clock edits must always use the same cut planner.
+# Unmarked clips retain the row-order planner; new clips pin their policy at creation.
+_SOURCE_GAP_CLOCK = "source_union_v1"
+
+
+def _source_word_gaps(words, source_time_order):
+    if not source_time_order:
+        for left, right in zip(words, words[1:]):
+            yield left["end"], right["start"]
+        return
+    # Plan against the union of spoken source intervals, not transcript row order.
+    # Never change the word list used for captions or any authored output cues.
+    frontier = None
+    for start, end in sorted((w["start"], w["end"]) for w in words):
+        if frontier is not None and start > frontier:
+            yield frontier, start
+        frontier = end if frontier is None else max(frontier, end)
+
+
 def compute_keep_segments(
     words: list[dict[str, Any]],
     wav_path: Path | None,
@@ -741,6 +760,7 @@ def compute_keep_segments(
     trim_end: float,
     *,
     remove_silence: bool = True,
+    source_time_gaps: bool = False,
     min_silence_ms: int = 750,
     silence_threshold_db: float = -38.0,
     pad_ms: int = 160,
@@ -784,11 +804,11 @@ def compute_keep_segments(
 
     cuts: list[tuple[float, float]] = []
     # Check inter-word gaps conservatively using 100ms silent-core scanning
-    for prev_w, next_w in zip(clip_words, clip_words[1:]):
-        gap = next_w["start"] - prev_w["end"]
+    for prior_end, next_start in _source_word_gaps(clip_words, source_time_gaps):
+        gap = next_start - prior_end
         if gap >= min_silence_sec + (2.0 * pad_sec):
-            cand_s = prev_w["end"] + pad_sec
-            cand_e = next_w["start"] - pad_sec
+            cand_s = prior_end + pad_sec
+            cand_e = next_start - pad_sec
             silent_core = _find_true_silent_subinterval(
                 wav_path, cand_s, cand_e, silence_threshold_db, min_cut_sec=0.35
             )
@@ -2085,7 +2105,8 @@ class EditorService:
                 hook_text=eff_hook_text or None,
                 hook_style=eff_hook_style,
                 hook_duration_sec=max(0.0, min(8.0, eff_hook_dur)),
-                style_overrides_json=json.dumps(style_overrides) if style_overrides else None,
+                style_overrides_json=json.dumps({**(style_overrides or {}),
+                                                 "_history": {"source_gap_clock": _SOURCE_GAP_CLOCK}}),
             )
             if moment:
                 moment.status = "selected"
@@ -2179,6 +2200,9 @@ class EditorService:
                     style_ov.update(parsed)
             except Exception:
                 pass
+        # Preview overrides cannot silently replace the source clock of a saved cut.
+        saved_history = style_ov.get("_history")
+        source_time_gaps = isinstance(saved_history, dict) and saved_history.get("source_gap_clock") == _SOURCE_GAP_CLOCK
         if isinstance(override_dict, dict):
             style_ov.update({k: v for k, v in override_dict.items() if v is not None})
         style_ov.pop("_history", None)
@@ -2302,6 +2326,7 @@ class EditorService:
         if wide_portrait is not None and not eff_cfg.preserve_original_edit:
             reframing = WidePortrait.model_validate(wide_portrait)
         return {
+            "source_time_gaps": source_time_gaps,
             "wide_portrait": reframing,
             "composition_requests": style_ov.get("composition_events"),
             "auto_compositions": bool(style_ov.get("auto_compositions", False)) and overlay_ok and not eff_cfg.preserve_original_edit,
@@ -2422,6 +2447,7 @@ class EditorService:
                 clip.trim_start_sec, clip.trim_end_sec,
                 remove_silence=bool(clip.remove_silence) and not vis["retain_source_pacing"],
                 strict_word_timing=vis["professional_dialogue"],
+                source_time_gaps=vis["source_time_gaps"],
                 min_silence_ms=tpl.min_silence_ms if tpl else 750,
                 silence_threshold_db=tpl.silence_threshold_db if tpl else -38,
                 pad_ms=tpl.silence_pad_ms if tpl else 160)
@@ -2619,6 +2645,7 @@ class EditorService:
             trim_end,
             remove_silence=remove_silence,
             strict_word_timing=vis["professional_dialogue"],
+            source_time_gaps=vis["source_time_gaps"],
             min_silence_ms=min_silence_ms,
             silence_threshold_db=silence_thresh_db,
             pad_ms=silence_pad_ms,
@@ -4061,6 +4088,7 @@ class EditorService:
                 words, Path(src.audio_wav_path) if src.audio_wav_path else None, trim_start, trim_end,
                 remove_silence=bool(clip.remove_silence) and not vis["retain_source_pacing"],
                 strict_word_timing=vis["professional_dialogue"],
+                source_time_gaps=vis["source_time_gaps"],
                 min_silence_ms=tpl.min_silence_ms if tpl else 750,
                 silence_threshold_db=tpl.silence_threshold_db if tpl else -38.0,
                 pad_ms=tpl.silence_pad_ms if tpl else 160,
@@ -4508,6 +4536,7 @@ class EditorService:
                 clip.trim_end_sec,
                 remove_silence=bool(clip.remove_silence) and not vis["retain_source_pacing"],
                 strict_word_timing=vis["professional_dialogue"],
+                source_time_gaps=vis["source_time_gaps"],
                 min_silence_ms=tpl.min_silence_ms if tpl else 750,
                 silence_threshold_db=tpl.silence_threshold_db if tpl else -38.0,
                 pad_ms=tpl.silence_pad_ms if tpl else 160,

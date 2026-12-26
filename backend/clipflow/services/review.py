@@ -15,7 +15,7 @@ from clipflow.config import Settings
 from clipflow.db.database import DatabaseManager
 from clipflow.db.models import Campaign, Clip, SourceMedia, TranscriptSegment
 from clipflow.services.campaigns import evaluate_campaign_metrics
-from clipflow.services.editor import EditorService
+from clipflow.services.editor import _SOURCE_GAP_CLOCK, EditorService
 from clipflow.services.ingestion import staged_file
 
 logger = logging.getLogger("clipflow.review")
@@ -104,7 +104,7 @@ class ReviewService:
             return data
 
     @staticmethod
-    def _extract_history_and_clean_style(raw_json: str | None) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
+    def _extract_history_and_clean_style(raw_json: str | None) -> tuple[dict[str, Any], dict[str, Any]]:
         try:
             parsed = json.loads(raw_json or "{}")
             if not isinstance(parsed, dict):
@@ -116,6 +116,8 @@ class ReviewService:
             "undo": list(raw_hist.get("undo", [])) if isinstance(raw_hist, dict) else [],
             "redo": list(raw_hist.get("redo", [])) if isinstance(raw_hist, dict) else [],
         }
+        if isinstance(raw_hist, dict) and raw_hist.get("source_gap_clock") == _SOURCE_GAP_CLOCK:
+            hist["source_gap_clock"] = _SOURCE_GAP_CLOCK
         return hist, parsed
 
     @classmethod
@@ -140,17 +142,19 @@ class ReviewService:
         }
 
     @staticmethod
-    def _encode_style_with_history(clean_style: dict[str, Any], hist: dict[str, list[dict[str, Any]]]) -> str | None:
+    def _encode_style_with_history(clean_style: dict[str, Any], hist: dict[str, Any]) -> str | None:
         payload = dict(clean_style)
-        if hist.get("undo") or hist.get("redo"):
+        if hist.get("undo") or hist.get("redo") or hist.get("source_gap_clock") == _SOURCE_GAP_CLOCK:
             payload["_history"] = {
                 "undo": hist.get("undo", [])[-25:],
                 "redo": hist.get("redo", [])[-25:],
+                **({"source_gap_clock": _SOURCE_GAP_CLOCK}
+                   if hist.get("source_gap_clock") == _SOURCE_GAP_CLOCK else {}),
             }
         return json.dumps(payload, sort_keys=True) if payload else None
 
     @classmethod
-    def _apply_clip_snapshot(cls, clip: Clip, snap: dict[str, Any], hist: dict[str, list[dict[str, Any]]]) -> None:
+    def _apply_clip_snapshot(cls, clip: Clip, snap: dict[str, Any], hist: dict[str, Any]) -> None:
         clip.trim_start_sec = float(snap["trim_start_sec"])
         clip.trim_end_sec = float(snap["trim_end_sec"])
         clip.crop_mode = str(snap["crop_mode"])
