@@ -17,7 +17,7 @@
 
 ## Cinetic playback review
 
-- Isolated `codex/cinetic-qc` from `3b19480`. Rechecked the primary app tree and staged state. Preserved the primary edits, ongoing branch history and all private media. One active implementation lane used the creative, motion and sound handoffs.
+- Isolated `cinetic-qc` from `3b19480`. Rechecked the primary app tree and staged state. Preserved the primary edits, ongoing branch history and all private media. One active implementation lane used the creative, motion and sound handoffs.
 - Opt-in complete-sequence motion evidence, protected-hold advisory QC, verified-contact placement through the current mixer, known-cue duplicate detection and phone-band mono checks. Default cut/QC and campaign behavior remain on their existing paths.
 - Ready to play under ignored `data/cinetic-qc/`: `AIB - A - Delayed and Doubled Foley.mp4`, `AIB - B - One Frame-Aligned Foley.mp4`, and `AIB - B - Phone Mono.mp4`. Reviewed native frames at 7.250 s, mobile contact sheets, QC traces and matched loudness. The comparison reuses the earlier hand-directed picture and authorized original Foley.
 - B matched one attack at 7.250 s. A matched at +154.63 and +279.63 ms. The Theo freeze control was flagged for review. The unmodified Theo and quiet Anupama controls produced no new flags. Thirteen distinct focused tests passed across the initial regression run and corrected rerun.
@@ -25,6 +25,6 @@
 
 ## Picture and sound fixes for playback review
 
-- On `codex/cinetic-qc`, `319b1ed` protects pixels after the full blend, `c634d77` follows the current picture and matte resolution, `3792d19` maps reviewed contact times through trims, and `7349336` reconciles duplicate mixer requests. Mobile mono QC now checks partial end windows and processes up to four seconds of FFT data at once.
+- On `cinetic-qc`, `319b1ed` protects pixels after the full blend, `c634d77` follows the current picture and matte resolution, `3792d19` maps reviewed contact times through trims, and `7349336` reconciles duplicate mixer requests. Mobile mono QC now checks partial end windows and processes up to four seconds of FFT data at once.
 - 36 focused tests passed across compositing, sound, QC, campaign and review checks. The high-frame-rate test used controlled masks. The previous monitor composition was remixed locally at 540×960. The same picture and dialogue are in `data/cinetic-qc/monitor-before.mp4` and `data/cinetic-qc/monitor-contact.mp4`. The paired waveform check located the cue at 0.860 s and 1.2498 s respectively. Frame 30 at 24 fps was chosen manually for the completed outline.
 - Playback owner can compare the two versions for timing. This verifies the existing composition planner and cue delay on an authored event. Automatic visual contact selection remains unverified.

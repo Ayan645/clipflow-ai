@@ -15,6 +15,7 @@ from sqlalchemy import select
 
 from clipflow.config import Settings
 from clipflow.core.hardware import detect_hardware
+from clipflow.core.native import get_native
 from clipflow.core.sequence_review import (
     FoleyReference, ProtectedHold, REVIEW_SAMPLE_RATE, inspect_foley, inspect_mono, inspect_motion,
 )
@@ -252,7 +253,7 @@ class ClipsQCService:
             if skew > 0.12:
                 _add("warning", "av_endpoint_skew", f"Video/audio endpoints differ by {skew:.3f}s (check sync).")
 
-            # Quick RMS/peak sanity on rendered audio track
+            # Quick RMS/peak sanity + Rust ITU-R BS.1770 LUFS / true-peak check on rendered audio
             aud_proc = subprocess.run(
                 [
                     caps.ffmpeg_path,
@@ -263,9 +264,9 @@ class ClipsQCService:
                     str(out_path),
                     "-vn",
                     "-ac",
-                    "1",
+                    "2",
                     "-ar",
-                    "8000",
+                    "48000",
                     "-f",
                     "s16le",
                     "pipe:1",
@@ -274,7 +275,8 @@ class ClipsQCService:
                 timeout=15,
             )
             if aud_proc.returncode == 0 and aud_proc.stdout:
-                samples = np.frombuffer(aud_proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+                pcm_stereo = np.frombuffer(aud_proc.stdout, dtype=np.int16)
+                samples = pcm_stereo.astype(np.float32) / 32768.0
                 if len(samples):
                     rms = float(np.sqrt(np.mean(samples * samples)))
                     peak = float(np.max(np.abs(samples)))
@@ -284,6 +286,29 @@ class ClipsQCService:
                         _add("warning", "silent_audio", "Rendered clip audio appears near-silent despite transcript words.")
                     if peak >= 0.995:
                         _add("warning", "audio_clipping", "Rendered audio hits 0 dBFS peak; possible digital clipping.")
+                native = get_native()
+                if native is not None and len(aud_proc.stdout) >= 48000:
+                    try:
+                        loud = native.analyze_loudness_pcm16(aud_proc.stdout, 2, 48000)
+                        if loud:
+                            metrics["integrated_lufs"] = loud["integrated_lufs"]
+                            metrics["true_peak_dbtp"] = loud["true_peak_dbtp"]
+                            metrics["dynamic_range_db"] = loud["dynamic_range_db"]
+                            metrics["clipped_samples"] = loud["clipped_samples"]
+                            if loud["clipped_samples"] > 0:
+                                _add(
+                                    "warning",
+                                    "audio_clipped_samples",
+                                    f"Rendered audio has {loud['clipped_samples']} clipped sample(s) (true peak {loud['true_peak_dbtp']:.1f} dBTP).",
+                                )
+                            elif loud["true_peak_dbtp"] > -0.5:
+                                _add(
+                                    "warning",
+                                    "high_true_peak",
+                                    f"True peak ({loud['true_peak_dbtp']:.1f} dBTP) exceeds -0.5 dBTP headroom target.",
+                                )
+                    except Exception:
+                        pass
 
         # Visual frame checks (contrast in subtitle band, face obstruction, black-frame check)
         cap = cv2.VideoCapture(str(out_path))
@@ -346,6 +371,19 @@ class ClipsQCService:
                         and (wide_framing_mode == "dual_stack" or (wide_framing_mode == "auto" and crop_mode in {"auto_podcast_director", "split_screen"}))
                     )
                     eff_sub_y = 0.48 if is_stacked_frame else sub_y_pct
+                    native_sz = get_native()
+                    if native_sz is not None and faces:
+                        plat_key = platform_target if platform_target in {"instagram_reels", "youtube_shorts", "tiktok"} else "instagram_reels"
+                        cap_box = [0.12, max(0.0, eff_sub_y - 0.065), 0.88, min(1.0, eff_sub_y + 0.065)]
+                        face_boxes = [
+                            [fx / max(1, sw_s), fy / max(1, sh_s), (fx + fbw) / max(1, sw_s), (fy + fbh) / max(1, sh_s)]
+                            for (fx, fy, fbw, fbh) in faces
+                        ]
+                        try:
+                            sz_rep = native_sz.validate_caption_safe_zone(plat_key, cap_box, face_boxes, [])
+                            metrics.setdefault("rust_safe_zone_checks", []).append({"time_sec": ts, "passed": sz_rep["passed"], "issue_count": len(sz_rep["issues"])})
+                        except Exception:
+                            pass
                     for top_n, bot_n in norm_faces:
                         inter_h = max(0.0, min(bot_n, eff_sub_y + 0.065) - max(top_n, eff_sub_y - 0.065))
                         ratio = inter_h / max(0.01, bot_n - top_n)
@@ -503,6 +541,20 @@ class ClipsQCService:
                     _rec("warning", "micro_shot", f"Shortest shot ({min(shot_durs):.2f}s) is sub-frame/flash length.", None, {"action": "enforce_min_shot_duration"})
                 if len(shot_durs) >= 5 and float(np.std(shot_durs)) < 0.22:
                     _rec("warning", "monotonous_pacing", f"Shot durations are overly uniform (std={np.std(shot_durs):.2f}s); vary emotional holds vs quick cuts.", None, {"action": "vary_pacing_arc"})
+                native_tl = get_native()
+                if native_tl is not None:
+                    shot_lumas = []
+                    for a, b in zip(bounds, bounds[1:]):
+                        sf = _read_small(0.5 * (a + b))
+                        shot_lumas.append(float(np.mean(sf)) if sf is not None else 25.0)
+                    try:
+                        tl_rep = native_tl.evaluate_timeline_structure(bounds, shot_lumas, is_cinema)
+                        metrics["rust_timeline_qc"] = tl_rep
+                        for item in tl_rep.get("issues") or []:
+                            if item["code"] in {"PACING_FATIGUE", "NEAR_BLACK_SHOT"}:
+                                _rec("warning", item["code"].lower(), item["detail"], item["t_sec"])
+                    except Exception:
+                        pass
 
             # 4. Music & picture synchronization
             if beat_times and cuts:
@@ -605,6 +657,17 @@ class ClipsQCService:
                 metrics["audio_step_cut_count"] = len(audio_steps)
                 if recognized_contacts:
                     metrics["audio_steps_at_verified_contacts"] = recognized_contacts
+                native_ck = get_native()
+                if native_ck is not None and cuts:
+                    try:
+                        mono_i16 = np.round(np.clip(pcm, -1.0, 1.0) * 32767.0).astype("<i2")
+                        clicks = native_ck.detect_cut_clicks_pcm16(mono_i16.tobytes(), sr, cuts)
+                        metrics["rust_cut_clicks"] = clicks
+                        for ck in clicks:
+                            if ck["risk"] == "high" and not (confirmed_contact is not None and abs(ck["cut_sec"] - confirmed_contact) <= 1 / fps):
+                                _rec("warning", "cut_click_risk", f"High sample discontinuity risk at cut {ck['cut_sec']:.2f}s (step={ck['max_step_delta']:.3f}).", ck["cut_sec"], {"action": "add_30ms_boundary_fade"})
+                    except Exception:
+                        pass
 
         if diagnostic_png is not None:
             sheet = render_cut_boundary_sheet(

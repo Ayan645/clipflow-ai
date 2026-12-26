@@ -1175,6 +1175,7 @@ def analyze_framing_timeline(
     haar = None
 
     try:
+        import mediapipe  # noqa: F401
         from mediapipe.tasks import python as mp_tasks
         from mediapipe.tasks.python import vision
 
