@@ -238,9 +238,11 @@ class TranscriptionService:
         if "condition_on_previous_text" in sig_params:
             kwargs["condition_on_previous_text"] = False
         if "hallucination_silence_threshold" in sig_params:
-            kwargs["hallucination_silence_threshold"] = 1.5
+            kwargs["hallucination_silence_threshold"] = 2.0
+        if "compression_ratio_threshold" in sig_params:
+            kwargs["compression_ratio_threshold"] = 2.8
         if "temperature" in sig_params:
-            kwargs["temperature"] = (0.0, 0.2, 0.4)
+            kwargs["temperature"] = (0.0, 0.2)
         if language:
             kwargs["language"] = language
         if initial_prompt:
@@ -289,7 +291,9 @@ class TranscriptionService:
             if "condition_on_previous_text" in sig_params:
                 kwargs["condition_on_previous_text"] = False
             if "hallucination_silence_threshold" in sig_params:
-                kwargs["hallucination_silence_threshold"] = 1.5
+                kwargs["hallucination_silence_threshold"] = 2.0
+            if "compression_ratio_threshold" in sig_params:
+                kwargs["compression_ratio_threshold"] = 2.8
             if language:
                 kwargs["language"] = language
             if initial_prompt:
@@ -498,7 +502,7 @@ class TranscriptionService:
         )
         lang_tag = _safe_model_tag(effective_hint or "auto")
         cache_path = (
-            self.settings.transcript_cache_dir / f"{sha256}_v4_{_safe_model_tag(model_used)}_{lang_tag}.json"
+            self.settings.transcript_cache_dir / f"{sha256}_v5_{_safe_model_tag(model_used)}_{lang_tag}.json"
         )
 
         cached_payload: dict[str, Any] | None = None

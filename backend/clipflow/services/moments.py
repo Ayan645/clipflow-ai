@@ -611,6 +611,8 @@ TIMESTAMPED TRANSCRIPT WINDOW:
             w_start = float(segments[i].start_sec)
             collected: list[TranscriptSegment] = []
             for j in range(i, n):
+                if collected and (float(segments[j].start_sec) - float(collected[-1].end_sec)) > 10.0:
+                    break
                 collected.append(segments[j])
                 dur = float(segments[j].end_sec) - w_start
                 if dur < min_dur:

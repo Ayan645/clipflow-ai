@@ -50,8 +50,10 @@ from clipflow.core.podcast_canvas import (
 )
 from clipflow.core.portrait_reframe import (
     WidePortrait,
+    compose_wide_fit_frame,
     detect_corner_pip_and_screen_mode,
     detect_letterbox_bounds,
+    is_wide_graphic_slate,
     resolve_active_vertical_bounds,
 )
 from clipflow.core.podcast_director import PodcastShot, plan_podcast_camera_shots
@@ -1112,30 +1114,31 @@ def _compose_wide_twoshot_frame(
     letterbox_bounds: tuple[float, float] | None = None,
 ) -> np.ndarray:
     """Present a full wide multi-speaker table shot gracefully inside 9:16 over blurred dark backdrop."""
-    src_w = frame.shape[1]
-    y_top, y_bot = resolve_active_vertical_bounds(frame, letterbox_bounds, crop_bottom_limit=crop_bottom_limit)
-    clean_frame = frame[y_top:y_bot, :]
-    usable_h = max(2, clean_frame.shape[0])
+    return compose_wide_fit_frame(
+        frame,
+        target_w,
+        target_h,
+        crop_bottom_limit=crop_bottom_limit,
+        letterbox_bounds=letterbox_bounds,
+        backdrop_gain=0.34,
+        draw_hairline=True,
+    )
 
-    # Blurred dark studio fill background (never duplicates sponsor bars cleanly)
-    bg_scale = max(target_w / max(1, src_w), target_h / max(1, usable_h))
-    bg_w = max(target_w, int(round(src_w * bg_scale)))
-    bg_h = max(target_h, int(round(usable_h * bg_scale)))
-    bg_resized = cv2.resize(clean_frame, (bg_w, bg_h), interpolation=cv2.INTER_LINEAR)
-    x0 = max(0, (bg_w - target_w) // 2)
-    y0 = max(0, (bg_h - target_h) // 2)
-    backdrop = cv2.GaussianBlur(bg_resized[y0 : y0 + target_h, x0 : x0 + target_w], (0, 0), sigmaX=18.0)
-    backdrop = (backdrop.astype(np.float32) * 0.34).clip(0, 255).astype(np.uint8)
 
-    # Sharp centered wide foreground slightly zoomed-in (6% crop trim) positioned at upper-mid third
-    fg_h = int(round(target_w * usable_h / max(1, src_w)))
-    fg = cv2.resize(clean_frame, (target_w, max(2, fg_h)), interpolation=cv2.INTER_LINEAR)
-    py = max(0, min(target_h - fg.shape[0], int(round((target_h - fg.shape[0]) * 0.42))))
-    backdrop[py : py + fg.shape[0], :target_w] = fg
-    # Crisp 2px hairline accents top/bottom of wide band
-    cv2.line(backdrop, (0, py), (target_w, py), (42, 46, 56), 2)
-    cv2.line(backdrop, (0, min(target_h - 1, py + fg.shape[0])), (target_w, min(target_h - 1, py + fg.shape[0])), (42, 46, 56), 2)
-    return backdrop
+def _frame_has_face_guard(frame: np.ndarray, haar_cascade: Any | None) -> bool:
+    """Fast single-frame Haar check so live-action portraits are never misclassified as title slates."""
+    if haar_cascade is None or haar_cascade.empty():
+        return False
+    h, w = frame.shape[:2]
+    if w > 360:
+        scale = 360.0 / w
+        small = cv2.resize(frame, (360, max(2, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+    else:
+        small = frame
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    min_sz = max(20, small.shape[1] // 18)
+    faces = haar_cascade.detectMultiScale(gray, 1.1, 4, minSize=(min_sz, min_sz))
+    return len(faces) > 0
 
 
 def analyze_framing_timeline(
@@ -1568,6 +1571,7 @@ def analyze_framing_timeline(
 
     return {
         "speaker_samples": speaker_samples,
+        "face_present_samples": [cx is not None for _, cx, _ in raw_targets],
         "cx_samples": smoothed,
         "left_samples": left_samples,
         "right_samples": right_samples,
@@ -2515,7 +2519,7 @@ class EditorService:
             sub_enabled = tpl.subtitle_enabled if tpl else True
             show_disclosure = tpl.show_disclosure_overlay if tpl else True
             disclosure_pos = tpl.disclosure_position if tpl else "top_left"
-            loudnorm_enabled = (tpl.loudnorm_enabled if tpl else True) and (eff_quality == "final")
+            loudnorm_enabled = tpl.loudnorm_enabled if tpl else True
 
             vis = self._resolve_clip_visual_config(tpl, clip, campaign)
             sub_style = vis["subtitle_style"]
@@ -3469,6 +3473,8 @@ class EditorService:
         frame_bytes = dec_w * dec_h * 3
         crop_h = dec_h
         crop_w = min(dec_w, max(2, int(round((crop_h * target_w / target_h) / 2.0)) * 2))
+        slate_haar_xml = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+        slate_haar = cv2.CascadeClassifier(str(slate_haar_xml)) if slate_haar_xml.exists() else None
 
         keep_index = 0
         reveal_previous_keep = 0
@@ -3565,25 +3571,45 @@ class EditorService:
                     elif active_shot in lanes:
                         sub_y0 = max(min_sub_top, min(max_safe_sub_y0, round(target_h * lanes[active_shot]) - sub_strip_h // 2))
                 else:
-                    cx = interpolate_crop_center(cx_samples, cx_dt, t_out, framing_cut_times)
-                    zoom = compute_punch_zoom_factor(
-                        t_out,
-                        cut_out_times,
-                        segment_cut_times,
-                        enabled=(tpl_punch_zoom and crop_mode not in {"center", "custom"} and dec_w >= dec_h),
-                    )
-                    canvas = self._crop_vertical_frame(
-                        frame,
-                        cx,
-                        target_w,
-                        target_h,
-                        dec_w,
-                        dec_h,
-                        crop_w,
-                        crop_h,
-                        zoom=zoom,
-                        letterbox_bounds=letterbox_bounds,
-                    )
+                    face_samples = framing.get("face_present_samples")
+                    has_face_now = False
+                    if face_samples:
+                        f_idx = min(len(face_samples) - 1, max(0, int(round(t_out / max(1e-4, cx_dt)))))
+                        has_face_now = bool(face_samples[f_idx])
+                    if (
+                        dec_w > dec_h
+                        and crop_mode not in {"left", "right", "custom"}
+                        and not has_face_now
+                        and is_wide_graphic_slate(frame, letterbox_bounds=letterbox_bounds)
+                        and not _frame_has_face_guard(frame, slate_haar)
+                    ):
+                        canvas = compose_wide_fit_frame(
+                            frame,
+                            target_w,
+                            target_h,
+                            letterbox_bounds=letterbox_bounds,
+                            backdrop_gain=0.12,
+                        )
+                    else:
+                        cx = interpolate_crop_center(cx_samples, cx_dt, t_out, framing_cut_times)
+                        zoom = compute_punch_zoom_factor(
+                            t_out,
+                            cut_out_times,
+                            segment_cut_times,
+                            enabled=(tpl_punch_zoom and crop_mode not in {"center", "custom"} and dec_w >= dec_h),
+                        )
+                        canvas = self._crop_vertical_frame(
+                            frame,
+                            cx,
+                            target_w,
+                            target_h,
+                            dec_w,
+                            dec_h,
+                            crop_w,
+                            crop_h,
+                            zoom=zoom,
+                            letterbox_bounds=letterbox_bounds,
+                        )
 
                 cut_reset = active_shot is not prev_shot_ref
                 if cut_reset:
@@ -4204,21 +4230,37 @@ class EditorService:
                 wide_framing_mode=vis["wide_framing_mode"],
             )
         else:
-            crop_h = dec_h
-            crop_w = min(dec_w, max(2, int(round((crop_h * target_w / target_h) / 2.0)) * 2))
-            cx = 0.28 if crop_mode == "left" else (0.72 if crop_mode == "right" else max(0.0, min(1.0, 0.5 + crop_x_bias * 0.35)))
-            canvas = self._crop_vertical_frame(
-                frame,
-                cx,
-                target_w,
-                target_h,
-                dec_w,
-                dec_h,
-                crop_w,
-                crop_h,
-                zoom=1.0,
-                letterbox_bounds=preview_lb_bounds,
-            )
+            haar_xml_slate = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+            slate_haar_prev = cv2.CascadeClassifier(str(haar_xml_slate)) if haar_xml_slate.exists() else None
+            if (
+                dec_w > dec_h
+                and crop_mode not in {"left", "right", "custom"}
+                and is_wide_graphic_slate(frame, letterbox_bounds=preview_lb_bounds)
+                and not _frame_has_face_guard(frame, slate_haar_prev)
+            ):
+                canvas = compose_wide_fit_frame(
+                    frame,
+                    target_w,
+                    target_h,
+                    letterbox_bounds=preview_lb_bounds,
+                    backdrop_gain=0.12,
+                )
+            else:
+                crop_h = dec_h
+                crop_w = min(dec_w, max(2, int(round((crop_h * target_w / target_h) / 2.0)) * 2))
+                cx = 0.28 if crop_mode == "left" else (0.72 if crop_mode == "right" else max(0.0, min(1.0, 0.5 + crop_x_bias * 0.35)))
+                canvas = self._crop_vertical_frame(
+                    frame,
+                    cx,
+                    target_w,
+                    target_h,
+                    dec_w,
+                    dec_h,
+                    crop_w,
+                    crop_h,
+                    zoom=1.0,
+                    letterbox_bounds=preview_lb_bounds,
+                )
 
         effects_cfg: EffectsConfig = vis["effects"]
         if effects_cfg.has_any_effect():
