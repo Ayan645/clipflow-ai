@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 from contextlib import ExitStack, nullcontext
@@ -881,6 +882,33 @@ def _map_src_cuts_to_out_times(
     return sorted(set(cut_out_times))
 
 
+def _framing_cut_times(
+    scene_cuts: list[float],
+    keep_segments: list[KeepSegment],
+    retained_cut_times: list[float],
+    sample_dt: float,
+) -> list[float]:
+    """Carry an isolated, observed camera cut through an excision for crop interpolation only."""
+    if not scene_cuts or len(keep_segments) < 2 or not np.isfinite(sample_dt) or sample_dt <= 0:
+        return retained_cut_times
+    source_cuts = sorted({cut for cut in scene_cuts if np.isfinite(cut)})
+    visible = sorted(set(retained_cut_times))
+    boundaries = set(visible)
+    for outgoing, incoming in zip(keep_segments, keep_segments[1:]):
+        seam = incoming.out_start
+        # Don't jump to the far sample across an unsampled intermediate shot:
+        # require a tracker interval in each adjacent keep and no nearby retained cut.
+        if (outgoing.src_end >= incoming.src_start
+                or outgoing.out_end - outgoing.out_start < sample_dt
+                or incoming.out_end - incoming.out_start < sample_dt
+                or bisect_right(visible, seam + sample_dt) != bisect_left(visible, seam - sample_dt)):
+            continue
+        # With no source cut, or a cutaway and return, don't invent a camera change.
+        if bisect_right(source_cuts, incoming.src_start) - bisect_left(source_cuts, outgoing.src_end) == 1:
+            boundaries.add(seam)
+    return sorted(boundaries)
+
+
 def interpolate_crop_center(
     cx_samples: list[float],
     cx_dt: float,
@@ -1133,7 +1161,8 @@ def analyze_framing_timeline(
 
     def _out_to_src(t_out: float) -> float:
         for ks in keep_segments:
-            if ks.out_start <= t_out <= ks.out_end:
+            # Match the frame writer: the incoming shot owns the shared output boundary.
+            if ks.out_start <= t_out < ks.out_end:
                 return ks.src_start + (t_out - ks.out_start)
         return keep_segments[-1].src_end
 
@@ -2604,6 +2633,7 @@ class EditorService:
         left_samples = framing["left_samples"]
         right_samples = framing["right_samples"]
         cx_dt = float(framing["dt"])
+        framing_cut_times = _framing_cut_times(scene_cuts, keep_segments, cut_out_times, cx_dt)
         letterbox_bounds = framing.get("letterbox_bounds")
 
         if progress_cb:
@@ -3484,7 +3514,7 @@ class EditorService:
                 if pair_active and not (podcast_plan and podcast_plan["banner"]["detected"]):
                     canvas = manual_pair.compose(frame,target_w,target_h)
                 elif use_gaming_split:
-                    gx = interpolate_crop_center(cx_samples, cx_dt, t_out, cut_out_times)
+                    gx = interpolate_crop_center(cx_samples, cx_dt, t_out, framing_cut_times)
                     canvas = _compose_gaming_split_frame(
                         frame,
                         gaming_facecam_box,
@@ -3496,8 +3526,8 @@ class EditorService:
                         letterbox_bounds=letterbox_bounds,
                     )
                 elif use_split_screen:
-                    lx = interpolate_crop_center(left_samples, cx_dt, t_out, cut_out_times)
-                    rx = interpolate_crop_center(right_samples, cx_dt, t_out, cut_out_times)
+                    lx = interpolate_crop_center(left_samples, cx_dt, t_out, framing_cut_times)
+                    rx = interpolate_crop_center(right_samples, cx_dt, t_out, framing_cut_times)
                     canvas = _compose_dual_split_frame(
                         frame,
                         lx,
@@ -3535,7 +3565,7 @@ class EditorService:
                     elif active_shot in lanes:
                         sub_y0 = max(min_sub_top, min(max_safe_sub_y0, round(target_h * lanes[active_shot]) - sub_strip_h // 2))
                 else:
-                    cx = interpolate_crop_center(cx_samples, cx_dt, t_out, cut_out_times)
+                    cx = interpolate_crop_center(cx_samples, cx_dt, t_out, framing_cut_times)
                     zoom = compute_punch_zoom_factor(
                         t_out,
                         cut_out_times,
