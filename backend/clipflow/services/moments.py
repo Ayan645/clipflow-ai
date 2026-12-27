@@ -192,13 +192,15 @@ def _flatten_words(segments: list[TranscriptSegment]) -> list[dict[str, Any]]:
         seg_words = json.loads(seg.words_json or "[]")
         if seg_words:
             for w in seg_words:
-                words.append(
-                    {
-                        "word": str(w.get("word", "")).strip(),
-                        "start": float(w.get("start", seg.start_sec)),
-                        "end": float(w.get("end", seg.end_sec)),
-                    }
-                )
+                start, end = w.get("start"), w.get("end")
+                word = {
+                    "word": str(w.get("word", "")).strip(),
+                    "start": float(seg.start_sec if start is None else start),
+                    "end": float(seg.end_sec if end is None else end),
+                }
+                if start is None or end is None or w.get("timing_source") == "interpolated":
+                    word["timing_source"] = "interpolated"
+                words.append(word)
         elif seg.text.strip():
             tokens = seg.text.strip().split()
             span = max(0.1, seg.end_sec - seg.start_sec)
@@ -209,6 +211,7 @@ def _flatten_words(segments: list[TranscriptSegment]) -> list[dict[str, Any]]:
                         "word": tok,
                         "start": seg.start_sec + idx * step,
                         "end": seg.start_sec + (idx + 1) * step,
+                        "timing_source": "interpolated",
                     }
                 )
     return words
@@ -220,12 +223,22 @@ class Sentence:
     start_sec: float
     end_sec: float
     text: str
+    unsafe_cut_before: bool = False
+    unsafe_cut_after: bool = False
+
+
+def _negation_at_forced_boundary(token: str, *, gap: float) -> bool:
+    """Don't infer meaning from an artificial time split just after a spoken negation."""
+    # A measured 650 ms pause can subtract to 0.6499999999999986.
+    # Do not recategorize that natural separator as a forced boundary.
+    return 0.0 <= gap < 0.65 - 1e-9 and bool(re.fullmatch(r"(?:not|never|cannot|(?:[a-z]+)?n['’]t)", token, re.IGNORECASE))
 
 
 def timed_sentences(words: list[dict[str, Any]]) -> list[Sentence]:
     """Use stable source-wide IDs. Whisper segment breaks need not end a sentence."""
     result: list[Sentence] = []
     group = []
+    unsafe_cut_before = False
     words = [w for w in words if w["word"]]
     for idx, word in enumerate(words):
         group.append(word)
@@ -233,10 +246,25 @@ def timed_sentences(words: list[dict[str, Any]]) -> list[Sentence]:
         gap = words[idx + 1]["start"] - word["end"] if idx + 1 < len(words) else 0
         abbreviated = token.lower() in {"mr.", "mrs.", "ms.", "dr.", "prof.", "e.g.", "i.e."}
         punctuated = token.endswith((".", "?", "!", "।", "。", "！", "？")) and not abbreviated
-        if (punctuated or gap >= 0.65
-                or word["end"] - group[0]["start"] >= 16 or idx + 1 == len(words)):
+        reached_cap = word["end"] - group[0]["start"] >= 16
+        at_end = idx + 1 == len(words)
+        if punctuated or gap >= 0.65 or reached_cap or at_end:
+            # Keep existing sentence IDs and grouping. Only annotate the
+            # internal split that would detach an explicit negation from its
+            # immediately following predicate. A real pause, punctuation, or
+            # final source word does not establish that same forced boundary.
+            unsafe_cut_after = (
+                reached_cap and not punctuated and not at_end
+                and _negation_at_forced_boundary(token, gap=gap)
+                # The cap uses the group's first onset; the seam uses the two
+                # adjacent words. Interpolated slots cannot prove a short pause.
+                and all(w.get("timing_source") != "interpolated"
+                        for w in (group[0], word, words[idx + 1]))
+            )
             result.append(Sentence(len(result), group[0]["start"], word["end"],
-                                   " ".join(w["word"] for w in group)))
+                                   " ".join(w["word"] for w in group),
+                                   unsafe_cut_before=unsafe_cut_before, unsafe_cut_after=unsafe_cut_after))
+            unsafe_cut_before = unsafe_cut_after
             group = []
     return result
 
@@ -248,6 +276,8 @@ def resolve_sentence_ranges(items, sentences, min_dur, max_dur):
         first = by_id.get(item.first_sentence_id)
         last = by_id.get(item.last_sentence_id)
         if first is None or last is None or first.segment_index > last.segment_index:
+            continue
+        if getattr(first, "unsafe_cut_before", False) or getattr(last, "unsafe_cut_after", False):
             continue
         if not min_dur <= last.end_sec - first.start_sec <= max_dur:
             continue
@@ -608,6 +638,8 @@ TIMESTAMPED TRANSCRIPT WINDOW:
 
         scene_cuts = sorted(scene_cuts)
         for i in range(n):
+            if getattr(segments[i], "unsafe_cut_before", False):
+                continue
             w_start = float(segments[i].start_sec)
             collected: list[TranscriptSegment] = []
             for j in range(i, n):
@@ -617,6 +649,8 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                     continue
                 if dur > max_dur:
                     break
+                if getattr(segments[j], "unsafe_cut_after", False):
+                    continue
 
                 w_end = float(segments[j].end_sec)
                 full_text = " ".join(s.text.strip() for s in collected).strip()
