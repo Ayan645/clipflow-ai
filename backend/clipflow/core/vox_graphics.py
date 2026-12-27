@@ -396,6 +396,59 @@ def _spoken_ledger_text(words: list[dict[str, Any]], limit: int) -> tuple[str, f
     return label, ready
 
 
+def _adjacent_milestone_heading(
+    words: list[dict[str, Any]], tokens: list[str], count_idx: int,
+) -> list[dict[str, Any]]:
+    """Only associate a local contiguous written heading, never a distant capital."""
+    stop = {
+        "i", "we", "you", "they", "he", "she", "it", "our", "my", "your", "their",
+        "the", "a", "an", "this", "that", "these", "those", "for", "at", "in",
+        "of", "to", "and", "but", "or", "after", "before", "then", "now",
+        "later", "last", "next", "first", "finally", "previously", "recently",
+        "over", "under", "about", "around", "almost", "another", "per",
+        "from", "within", "during", "between", "not", "plus", "minus", "only",
+        "year", "years", "month", "months", "season", "seasons",
+    }
+
+    def capital(i: int) -> bool:
+        if i < 0:
+            return False
+        item = tokens[i]
+        return bool(item and item[0].isupper() and any(c.isalpha() for c in item)
+                    and item.casefold() not in stop and item.casefold() not in _NUMBER_WORDS)
+
+    def boundary(i: int) -> bool:
+        return str(words[i].get("word", "")).rstrip().endswith((".", "!", "?", ";", ",", ":"))
+
+    left = count_idx
+    while left > 0 and count_idx - left < 3 and capital(left - 1) and not boundary(left - 1):
+        left -= 1
+    if left == count_idx:
+        return []
+    previous = left - 1
+    # Do not crop a longer name or arbitrarily attribute a shared/listed duration
+    # to just its last capitalized item.
+    if previous >= 0 and capital(previous):
+        raw = str(words[previous].get("word", "")).rstrip()
+        if not boundary(previous) or raw.endswith(","):
+            return []
+    if previous > 0 and tokens[previous].casefold() in {"and", "or", "plus", "&", "/"} and capital(previous - 1):
+        if not str(words[previous - 1].get("word", "")).rstrip().endswith((".", "!", "?", ";")):
+            return []
+    span = words[left:count_idx]
+    if len(" ".join(tokens[left:count_idx])) > 24:
+        return []  # avoid a partially printed name that suggests a different entity
+    # Local adjacency on the spoken clock is required, too. A long pause,
+    # overlap, missing or malformed word timing is not proof of association.
+    for i in range(left, count_idx):
+        start = _numeric_word_time(words[i].get("start"))
+        end = _numeric_word_time(words[i].get("end"))
+        following = _numeric_word_time(words[i + 1].get("start"))
+        if start is None or end is None or following is None or not (start < end <= following <= end + 1.0):
+            return []
+    return span
+
+
 def plan_analytical_pillars(
     words: list[dict[str, Any]],
     duration: float,
@@ -537,15 +590,10 @@ def plan_analytical_pillars(
         unit_tok = tokens_clean[idx + 1].casefold()
         if unit_tok not in dur_units:
             continue
-        # Look back up to 4 tokens for a generic capitalized proper/entity span (purely casing-based)
-        cap_span: list[dict[str, Any]] = []
-        for back in range(max(0, idx - 4), idx):
-            cand = tokens_clean[back]
-            if cand and cand[0].isupper() and cand.casefold() not in {"i", "the", "a", "an", "for", "at", "in", "of", "and", "but", "after", "before"}:
-                cap_span.append(words[back])
-            elif cap_span:
-                break
-        entity, entity_ready = _spoken_ledger_text(cap_span[-3:], 24)
+        # A written label must be local to this count, with no intervening phrase.
+        # When the association is uncertain, show the spoken duration only.
+        cap_span = _adjacent_milestone_heading(words, tokens_clean, idx)
+        entity, entity_ready = _spoken_ledger_text(cap_span, 24)
         # Count alone cannot license the duration unit. Use the exact source
         # word ends; leave the original rail and node activation on their clocks.
         _, duration_ready = _spoken_ledger_text(words[idx:idx + 2], len(tok) + len(unit_tok) + 1)
