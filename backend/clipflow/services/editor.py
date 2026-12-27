@@ -1624,6 +1624,26 @@ def _group_word_chunks(
 Overlay = tuple[int, int, np.ndarray, np.ndarray]
 
 
+def _motion_overlay_clock(
+    layer_kind: str, event: EditorialEvent, t_out: float,
+) -> tuple[int | tuple[str, float], float]:
+    """Sample speech-timed ledger text at output PTS; keep other overlays on the old clock."""
+    tick = round(t_out * 24)
+    sample_t = tick / 24.0
+    if layer_kind == "ledger":
+        payload = event.payload or {}
+        nodes = payload.get("nodes")
+        if (payload.get("pattern") in ("parallel_clauses", "temporal_milestones")
+                and isinstance(nodes, (list, tuple))
+                and any(isinstance(n, dict) and ("label_ready_offset" in n or "sublabel_ready_offset" in n)
+                        for n in nodes[:3])):
+            # Nearest-24Hz ticks can precede or follow the output frame. A
+            # speech-ready tile must not anticipate or delay its spoken gate.
+            # Use a separate key namespace, never share a rounded tile.
+            return ("ledger_pts", t_out), t_out
+    return tick, sample_t
+
+
 def _prepare_cached_overlay(rgba: Image.Image) -> Overlay:
     """Convert PIL RGBA image into pre-multiplied BGR uint16 + inverse alpha for fast NEON compositing."""
     box = rgba.getbbox() or (0, 0, 1, 1)
@@ -3217,7 +3237,7 @@ class EditorService:
             )
             else None
         )
-        motion_overlay_cache: OrderedDict[tuple[str, int, int], Overlay | None] = OrderedDict()
+        motion_overlay_cache: OrderedDict[tuple[str, int, int | tuple[str, float]], Overlay | None] = OrderedDict()
 
         def _get_motion_overlay(
             layer_kind: str,
@@ -3225,12 +3245,11 @@ class EditorService:
             ev: EditorialEvent,
             t_out_val: float,
         ) -> Overlay | None:
-            q_tick = round(t_out_val * 24)
-            key = (layer_kind, ev_idx, q_tick)
+            cache_clock, q_t = _motion_overlay_clock(layer_kind, ev, t_out_val)
+            key = (layer_kind, ev_idx, cache_clock)
             if key in motion_overlay_cache:
                 motion_overlay_cache.move_to_end(key)
                 return motion_overlay_cache[key]
-            q_t = q_tick / 24.0
             if q_t < ev.start:
                 q_t = ev.start
             elif q_t >= ev.end:
