@@ -2780,16 +2780,35 @@ class EditorService:
                 has_hook=bool(hook_text and hook_style != "none" and hook_duration_sec > 0.2),
                 cfg=sound_cfg,
             )
+            # A long automatic riser must not compete with the actual source
+            # dialogue as it approaches a payoff. Keep the dialogue bus dry;
+            # key only this effect, not deliberately authored structural cues.
+            duck_riser = not sound_cfg.structural_sfx_only and any(
+                ev["name"] == "riser" for ev in sfx_events
+            )
+            if duck_riser:
+                audio_filters.append("[dlg]asplit=2[dlg_dry][riser_key]")
+                mix_labels[0] = "[dlg_dry]"
             for s_i, ev in enumerate(sfx_events):
                 sfx_wav = ensure_sfx_wav(ev["name"], sfx_cache)
                 extra_audio_inputs.extend(["-i", str(sfx_wav)])
                 s_idx = next_in_idx
                 next_in_idx += 1
                 delay_ms = max(0, int(round(float(ev["t"]) * 1000)))
+                is_ducked_riser = duck_riser and ev["name"] == "riser"
+                sfx_label = f"[sx{s_i}_raw]" if is_ducked_riser else f"[sx{s_i}]"
                 audio_filters.append(
                     f"[{s_idx}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                    f"adelay={delay_ms}:all=1,volume={float(ev['gain_db']):.1f}dB[sx{s_i}]"
+                    f"adelay={delay_ms}:all=1,volume={float(ev['gain_db']):.1f}dB{sfx_label}"
                 )
+                if is_ducked_riser:
+                    # A partial wet mix bounds attenuation to about 11 dB,
+                    # while the quiet gaps retain the original cue and timing.
+                    audio_filters.append(
+                        f"{sfx_label}[riser_key]sidechaincompress="
+                        f"threshold=0.010:ratio=5:attack=6:release=180:makeup=1:"
+                        f"knee=2:link=maximum:detection=rms:mix=0.72[sx{s_i}]"
+                    )
                 mix_labels.append(f"[sx{s_i}]")
 
             if len(mix_labels) > 1:
