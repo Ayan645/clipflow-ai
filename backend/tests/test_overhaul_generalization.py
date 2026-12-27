@@ -1196,3 +1196,235 @@ def test_moment_detection_does_not_bridge_large_silence_gaps(container, tmp_path
         assert not (m["start_sec"] <= 20.0 and m["end_sec"] >= 45.0), m
 
 
+def test_pillarboxed_insert_detection_and_fit_composition(container, tmp_path):
+    from clipflow.core.portrait_reframe import (
+        compose_pillarbox_fit_frame,
+        detect_pillarboxed_insert_bounds,
+    )
+
+    # Synthetic 16:9 frame with subtle 7% letterbox + crisp central 4:3 graphic flanked by blurred wings
+    frame = np.full((360, 640, 3), (95, 130, 170), dtype=np.uint8)
+    card_x0, card_x1 = 210, 430
+    frame[28:332, card_x0:card_x1] = (40, 55, 75)
+    cv2.rectangle(frame, (card_x0 + 8, 44), (card_x0 + 36, 316), (30, 180, 240), -1)
+    cv2.rectangle(frame, (card_x1 - 36, 44), (card_x1 - 8, 316), (30, 180, 240), -1)
+    cv2.putText(frame, "ARCHIVE", (card_x0 + 44, 190), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (245, 245, 245), 2)
+    frame[:, :card_x0] = cv2.GaussianBlur(frame[:, :card_x0], (0, 0), sigmaX=18.0)
+    frame[:, card_x1:] = cv2.GaussianBlur(frame[:, card_x1:], (0, 0), sigmaX=18.0)
+    frame[:26, :] = 0
+    frame[334:, :] = 0
+
+    span = detect_pillarboxed_insert_bounds(frame, letterbox_bounds=(26 / 360, 334 / 360))
+    assert span is not None
+    assert abs(span[0] - card_x0) <= 10 and abs(span[1] - card_x1) <= 10
+
+    fitted = compose_pillarbox_fit_frame(
+        frame, span[0], span[1], 540, 960, letterbox_bounds=(26 / 360, 334 / 360)
+    )
+    assert fitted.shape == (960, 540, 3)
+    mid_band = fitted[220:720]
+    assert int(mid_band[:, 15:75, 2].max()) > 180
+    assert int(mid_band[:, 465:525, 2].max()) > 180
+
+    studio = np.full((360, 640, 3), 120, dtype=np.uint8)
+    for x in range(20, 620, 32):
+        cv2.rectangle(studio, (x, 60), (x + 14, 300), (60, 90, 140), 2)
+    assert detect_pillarboxed_insert_bounds(studio) is None
+
+    vid = tmp_path / "pillarbox_poster.mp4"
+    writer = cv2.VideoWriter(str(vid), cv2.VideoWriter_fourcc(*"mp4v"), 15.0, (640, 360))
+    assert writer.isOpened()
+    try:
+        for _ in range(30):
+            writer.write(frame)
+    finally:
+        writer.release()
+
+    ing = container.ingestion.ingest_local_file(vid, permission_verified=True)
+    clip = container.editor.create_clip_from_moment(
+        source_id=ing["source"]["id"],
+        title="Pillarbox Poster Fit",
+        trim_start_sec=0.0,
+        trim_end_sec=2.0,
+        crop_mode="single_speaker",
+        hook_style="none",
+    )
+    prev_bytes = container.editor.render_preview_frame(clip["id"], time_offset_sec=1.0, preview_width=540)
+    prev_img = cv2.imdecode(np.frombuffer(prev_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert prev_img is not None and prev_img.shape == (960, 540, 3)
+    assert int(prev_img[220:720, 15:75, 2].max()) > 180
+    assert int(prev_img[220:720, 465:525, 2].max()) > 180
+
+    rendered = container.editor.render_clip(clip["id"], quality="draft")
+    cap = cv2.VideoCapture(rendered["output_video_path"])
+    try:
+        cap.set(cv2.CAP_PROP_POS_MSEC, 1000.0)
+        ok, out_f = cap.read()
+        assert ok and out_f is not None
+    finally:
+        cap.release()
+    assert int(out_f[220:720, 15:75, 2].max()) > 180
+    assert int(out_f[220:720, 465:525, 2].max()) > 180
+
+
+def test_detect_already_edited_promo_ignores_subtle_widescreen_interview(tmp_path):
+    from clipflow.services.director import detect_already_edited_promo
+
+    interview_vid = tmp_path / "widescreen_interview.mp4"
+    writer = cv2.VideoWriter(str(interview_vid), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (640, 360))
+    assert writer.isOpened()
+    try:
+        for _ in range(180):
+            f = np.full((360, 640, 3), (95, 110, 125), dtype=np.uint8)
+            f[:26, :] = 0
+            f[334:, :] = 0
+            writer.write(f)
+    finally:
+        writer.release()
+
+    is_promo, _ = detect_already_edited_promo(
+        interview_vid, start_sec=0.0, end_sec=18.0, scene_cuts=[4.0, 8.0, 12.0, 16.0]
+    )
+    assert is_promo is False
+
+    cinema_vid = tmp_path / "cinema_trailer.mp4"
+    writer2 = cv2.VideoWriter(str(cinema_vid), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (640, 360))
+    assert writer2.isOpened()
+    try:
+        for _ in range(150):
+            f = np.full((360, 640, 3), (85, 105, 130), dtype=np.uint8)
+            f[:46, :] = 0
+            f[314:, :] = 0
+            writer2.write(f)
+    finally:
+        writer2.release()
+
+    is_cinema, reason = detect_already_edited_promo(
+        cinema_vid, start_sec=0.0, end_sec=15.0, scene_cuts=[2.0, 5.0, 8.0, 11.0, 13.5]
+    )
+    assert is_cinema is True and "Cinema letterbox" in reason
+
+
+def test_analyze_framing_timeline_detects_profile_pair_and_ignores_micro_wall_poster(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from mediapipe.tasks.python import vision
+    from clipflow.services import editor
+
+    vid = tmp_path / "wide_profile_twoshot.mp4"
+    writer = cv2.VideoWriter(str(vid), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (640, 360))
+    assert writer.isOpened()
+    try:
+        frame = np.full((360, 640, 3), (110, 115, 120), dtype=np.uint8)
+        for _ in range(15):
+            writer.write(frame)
+    finally:
+        writer.release()
+
+    missed_mp = SimpleNamespace(detect=lambda _img: SimpleNamespace(face_landmarks=[]), close=lambda: None)
+    monkeypatch.setattr(editor, "_ensure_mediapipe_model", lambda *a, **kw: tmp_path / "stub.task")
+    monkeypatch.setattr(vision.FaceLandmarker, "create_from_options", lambda _opts: missed_mp)
+
+    class MicroFrontalCascade:
+        def empty(self):
+            return False
+
+        def detectMultiScale(self, gray, *_a, **_kw):
+            h, w = gray.shape[:2]
+            return np.array([[int(w * 0.43), int(h * 0.20), int(w * 0.04), int(h * 0.05)]])
+
+    class ProfilePairCascade:
+        def __init__(self):
+            self.calls = 0
+
+        def empty(self):
+            return False
+
+        def detectMultiScale(self, gray, *_a, **_kw):
+            h, w = gray.shape[:2]
+            self.calls += 1
+            return np.array([[int(w * 0.13), int(h * 0.22), int(w * 0.10), int(h * 0.18)]])
+
+    orig_cascade = editor.cv2.CascadeClassifier
+
+    def fake_cascade(path):
+        if "profileface" in str(path):
+            return ProfilePairCascade()
+        if "frontalface" in str(path):
+            return MicroFrontalCascade()
+        return orig_cascade(path)
+
+    monkeypatch.setattr(editor.cv2, "CascadeClassifier", fake_cascade)
+    res = editor.analyze_framing_timeline(
+        vid,
+        [editor.KeepSegment(0.0, 1.5, 0.0, 1.5)],
+        [],
+        tmp_path,
+        crop_mode="single_speaker",
+        sample_fps=3.0,
+    )
+    assert res["dual_speaker_ratio"] >= 0.8
+    assert all(cx < 0.30 or cx > 0.70 for cx in res["cx_samples"])
+    assert res["left_samples"][0] < 0.25 and res["right_samples"][0] > 0.75
+
+
+def test_cut_boundary_frame_jump_snaps_crop_before_rounded_cut_timestamp(container, tmp_path, monkeypatch):
+    from clipflow.db.models import SourceMedia
+    from clipflow.services import editor
+
+    vid = tmp_path / "cut_boundary_snap.mp4"
+    writer = cv2.VideoWriter(str(vid), cv2.VideoWriter_fourcc(*"mp4v"), 24.0, (640, 360))
+    assert writer.isOpened()
+    try:
+        s1 = np.zeros((360, 640, 3), dtype=np.uint8)
+        s1[:, :220] = (220, 40, 20)
+        for _ in range(24):
+            writer.write(s1)
+        s2 = np.zeros((360, 640, 3), dtype=np.uint8)
+        s2[:, 420:] = (20, 140, 240)
+        for _ in range(24):
+            writer.write(s2)
+    finally:
+        writer.release()
+
+    scene_file = tmp_path / "cut_boundary_scenes.json"
+    scene_file.write_text(json.dumps([1.04]), encoding="utf-8")
+    monkeypatch.setattr(
+        editor,
+        "analyze_active_speaker_centers",
+        lambda *_a, **_kw: {
+            "cx_samples": [0.20, 0.20, 0.20, 0.80, 0.80, 0.80],
+            "left_samples": [0.20] * 6,
+            "right_samples": [0.80] * 6,
+            "dual_speaker_ratio": 0.0,
+            "face_present_samples": [True] * 6,
+            "speaker_samples": [(i * 0.35, True, [(0.20 if i < 3 else 0.80, 0.45, 0.30, 0.04)]) for i in range(6)],
+            "letterbox_bounds": None,
+            "dt": 0.35,
+        },
+    )
+
+    ing = container.ingestion.ingest_local_file(vid, permission_verified=True)
+    with container.db.session() as session:
+        src_row = session.get(SourceMedia, ing["source"]["id"])
+        assert src_row is not None
+        src_row.scene_cache_path = str(scene_file)
+    clip = container.editor.create_clip_from_moment(
+        source_id=ing["source"]["id"],
+        title="Cut Boundary Snap",
+        trim_start_sec=0.0,
+        trim_end_sec=2.0,
+        crop_mode="single_speaker",
+        hook_style="none",
+        style_overrides={"punch_in_zoom": False},
+    )
+    rendered = container.editor.render_clip(clip["id"], quality="draft")
+    cap = cv2.VideoCapture(rendered["output_video_path"])
+    try:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 24)
+        ok, frame_at_cut = cap.read()
+        assert ok and frame_at_cut is not None
+    finally:
+        cap.release()
+    assert float(frame_at_cut[:, :, 2].mean()) > 120.0
+
+
