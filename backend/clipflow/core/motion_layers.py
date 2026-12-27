@@ -225,6 +225,20 @@ def render_analytical_ledger(
     rule_h = max(1, round(2 * scale))
     anchor_base = event.start - event.motion_offset
 
+    # Older/authored ledgers deliberately preview their nodes. Only newly planned
+    # speech-linked ledgers carry explicit proof of when each text run is ready.
+    timed_text = payload.get("pattern") in ("parallel_clauses", "temporal_milestones")
+
+    def text_alpha(node, key, node_on, active_alpha):
+        if not timed_text or not isinstance(node, dict) or key not in node:
+            return active_alpha
+        ready = node[key]
+        if (isinstance(ready, bool) or not isinstance(ready, (int, float))
+                or not 0 <= ready < local_t):
+            return 0.0
+        elapsed = max(0.0, local_t - max(ready, node_on))
+        return active_alpha * ease_out_cubic(min(1.0, elapsed / 0.14))
+
     for idx, node in enumerate(raw_nodes):
         if isinstance(node, dict):
             label = str(node.get("label") or node.get("text") or "").strip()
@@ -258,19 +272,22 @@ def render_analytical_ledger(
         while f_sz > max(10, round(16 * scale)) and measure_tracked_text(draw, label, font)[0] > col_w:
             f_sz = max(10, round(f_sz * 0.88))
             font = load_editorial_font("DM Sans", f_sz, weight=700)
-        draw.text(
-            (nx0, ny_rule + round(14 * scale)),
-            label,
-            font=font,
-            fill=(250, 247, 240, round(255 * node_alpha)),
-        )
-        if sublabel:
+        label_alpha = text_alpha(node, "label_ready_offset", n_on, node_alpha)
+        if label_alpha > 0:
+            draw.text(
+                (nx0, ny_rule + round(14 * scale)),
+                label,
+                font=font,
+                fill=(250, 247, 240, round(255 * label_alpha)),
+            )
+        sub_alpha = text_alpha(node, "sublabel_ready_offset", n_on, node_alpha)
+        if sublabel and sub_alpha > 0:
             s_font = load_editorial_font("DM Sans", sub_sz, weight=500)
             draw.text(
                 (nx0, ny_rule + round(18 * scale) + f_sz + round(4 * scale)),
                 sublabel,
                 font=s_font,
-                fill=(200, 184, 154, round(230 * node_alpha)),
+                fill=(200, 184, 154, round(230 * sub_alpha)),
             )
 
     return _apply_layer_opacity(img, opacity)

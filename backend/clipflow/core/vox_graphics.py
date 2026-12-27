@@ -372,6 +372,30 @@ def plan_numeric_anchors(
     return sorted(events, key=lambda ev: ev.start)
 
 
+def _spoken_ledger_text(words: list[dict[str, Any]], limit: int) -> tuple[str, float | None]:
+    """Return the displayed prefix and when all its contributing words have finished."""
+    parts = [str(w["word"]).strip(" ,.!?:;") for w in words]
+    full = " ".join(parts)
+    label = full.strip()[:limit]
+    stop = len(full) - len(full.lstrip()) + len(label)
+    cursor = 0
+    ready = None
+    for word, part in zip(words, parts):
+        if cursor >= stop:
+            break
+        cursor += len(part) + 1
+        if not part.strip():
+            continue
+        try:
+            start, end = float(word["start"]), float(word["end"])
+        except (KeyError, TypeError, ValueError):
+            return label, None
+        if not (math.isfinite(start) and math.isfinite(end) and 0 <= start < end):
+            return label, None
+        ready = end if ready is None else max(ready, end)
+    return label, ready
+
+
 def plan_analytical_pillars(
     words: list[dict[str, Any]],
     duration: float,
@@ -450,26 +474,23 @@ def plan_analytical_pillars(
                 best_parallel = list(parallel_nodes)
             parallel_nodes = []
         concrete_words = [
-            (str(x["word"]).strip(" ,.!?:;"), float(x["start"]))
-            for x in cl["words"]
+            x for x in cl["words"]
             if re.sub(r"[^a-z0-9]", "", str(x["word"]).lower()) not in aux_stop
         ]
         if len(concrete_words) >= 2:
-            chosen = concrete_words[-3:] if len(concrete_words) <= 3 else concrete_words[:3]
-            label_words = [cw[0] for cw in chosen]
-            node_t = chosen[0][1]
+            chosen = concrete_words[:3]
         else:
             fallback_words = [
-                (str(x["word"]).strip(" ,.!?:;"), float(x["start"]))
-                for x in cl["words"]
+                x for x in cl["words"]
                 if re.sub(r"[^a-z0-9]", "", str(x["word"]).lower()) not in {"i", "we", "you", "they", "it", "the", "a", "an", "and", "but", "so", "that", "to", "for", "of", "in", "at", "do", "also"}
             ]
-            chosen = fallback_words[:3] or [(str(x["word"]).strip(" ,.!?:;"), float(x["start"])) for x in cl["words"][:3]]
-            label_words = [cw[0] for cw in chosen]
-            node_t = chosen[0][1]
-        label = " ".join(label_words).strip()
-        if len(label) >= 4:
-            parallel_nodes.append({"label": label[:26], "start": round(node_t, 3), "end": round(cl["end"], 3)})
+            chosen = fallback_words[:3] or cl["words"][:3]
+        label, ready = _spoken_ledger_text(chosen, 26)
+        if len(label) >= 4 and ready is not None:
+            parallel_nodes.append({
+                "label": label, "start": round(float(chosen[0]["start"]), 3),
+                "end": round(cl["end"], 3), "label_ready": ready,
+            })
         if len(parallel_nodes) >= max_pillars:
             if len(parallel_nodes) > len(best_parallel):
                 best_parallel = list(parallel_nodes)
@@ -492,7 +513,11 @@ def plan_analytical_pillars(
                     payload={
                         "pattern": "parallel_clauses",
                         "nodes": [
-                            {"label": n["label"], "start": n["start"], "offset": round(n["start"] - ev_start, 3)}
+                            {
+                                "label": n["label"], "start": n["start"],
+                                "offset": round(n["start"] - ev_start, 3),
+                                "label_ready_offset": max(0.0, n["label_ready"] - ev_start),
+                            }
                             for n in parallel_nodes
                         ],
                     },
@@ -513,14 +538,19 @@ def plan_analytical_pillars(
         if unit_tok not in dur_units:
             continue
         # Look back up to 4 tokens for a generic capitalized proper/entity span (purely casing-based)
-        cap_span: list[str] = []
+        cap_span: list[dict[str, Any]] = []
         for back in range(max(0, idx - 4), idx):
             cand = tokens_clean[back]
             if cand and cand[0].isupper() and cand.casefold() not in {"i", "the", "a", "an", "for", "at", "in", "of", "and", "but", "after", "before"}:
-                cap_span.append(cand)
+                cap_span.append(words[back])
             elif cap_span:
                 break
-        entity = " ".join(cap_span[-3:]) if cap_span else ""
+        entity, entity_ready = _spoken_ledger_text(cap_span[-3:], 24)
+        # Count alone cannot license the duration unit. Use the exact source
+        # word ends; leave the original rail and node activation on their clocks.
+        _, duration_ready = _spoken_ledger_text(words[idx:idx + 2], len(tok) + len(unit_tok) + 1)
+        if duration_ready is None or (entity and entity_ready is None):
+            continue
         dur_label = f"{norm_c} {unit_tok.upper()}"
         node_start = float(words[idx]["start"])
         node_end = float(words[idx + 1]["end"])
@@ -528,8 +558,10 @@ def plan_analytical_pillars(
             continue
         milestones.append(
             {
-                "label": entity[:24] if entity else dur_label,
+                "label": entity or dur_label,
                 "sublabel": dur_label if entity else "",
+                "label_ready": max(node_start, entity_ready) if entity_ready is not None else duration_ready,
+                "duration_ready": duration_ready,
                 "start": round(node_start, 3),
                 "end": round(node_end, 3),
             }
@@ -556,6 +588,9 @@ def plan_analytical_pillars(
                                 "sublabel": m["sublabel"],
                                 "start": m["start"],
                                 "offset": round(m["start"] - ev_start, 3),
+                                "label_ready_offset": max(0.0, m["label_ready"] - ev_start),
+                                **({"sublabel_ready_offset": max(0.0, m["duration_ready"] - ev_start)}
+                                   if m["sublabel"] else {}),
                             }
                             for m in milestones
                         ],
