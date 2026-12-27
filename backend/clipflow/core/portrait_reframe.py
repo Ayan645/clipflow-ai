@@ -320,6 +320,125 @@ def compose_wide_fit_frame(
     return backdrop
 
 
+def detect_pillarboxed_insert_bounds(
+    frame: np.ndarray,
+    letterbox_bounds: tuple[float, float] | None = None,
+    *,
+    crop_bottom_limit: float = 1.0,
+) -> tuple[int, int] | None:
+    """Detect a 4:3/portrait poster or graphic insert flanked by symmetric blurred pillarbox wings.
+
+    Returns ``(x0_px, x1_px)`` bounds of the active central card in source pixels, or ``None``.
+    """
+    if frame is None or frame.ndim != 3:
+        return None
+    y_top, y_bot = resolve_active_vertical_bounds(frame, letterbox_bounds, crop_bottom_limit=crop_bottom_limit)
+    act = frame[y_top:y_bot]
+    ah, aw = act.shape[:2]
+    src_w = frame.shape[1]
+    if min(ah, aw) < 48 or aw < ah * 1.45:
+        return None
+
+    scale = min(1.0, 320.0 / aw)
+    small = cv2.resize(act, (320, max(2, int(round(ah * scale)))), interpolation=cv2.INTER_AREA) if scale < 1.0 else act
+    sh, sw = small.shape[:2]
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(gray, 60, 150)
+
+    outer_w = max(8, int(round(sw * 0.22)))
+    mid_x0, mid_x1 = int(round(sw * 0.35)), int(round(sw * 0.65))
+    outer_left_e = float(np.mean(edges[:, :outer_w] > 0))
+    outer_right_e = float(np.mean(edges[:, sw - outer_w :] > 0))
+    mid_e = float(np.mean(edges[:, mid_x0:mid_x1] > 0))
+    if (
+        max(outer_left_e, outer_right_e) > 0.012
+        or mid_e < max(0.020, 6.0 * max(outer_left_e, outer_right_e))
+    ):
+        return None
+
+    col_diff = np.abs(np.diff(gray.astype(np.float32), axis=1)).mean(axis=0)
+    med_diff = float(np.median(col_diff))
+
+    l_lo, l_hi = max(8, int(round(sw * 0.14))), int(round(sw * 0.42))
+    r_lo, r_hi = int(round(sw * 0.58)), min(sw - 8, int(round(sw * 0.86)))
+    if l_hi <= l_lo + 4 or r_hi <= r_lo + 4:
+        return None
+
+    min_seam = max(10.0, 6.0 * med_diff)
+    lx = next(
+        (
+            x
+            for x in range(l_lo + 1, l_hi - 1)
+            if col_diff[x] >= min_seam and col_diff[x] >= col_diff[x - 1] and col_diff[x] >= col_diff[x + 1]
+        ),
+        l_lo + int(np.argmax(col_diff[l_lo:l_hi])),
+    )
+    rx = next(
+        (
+            x
+            for x in range(r_hi - 2, r_lo, -1)
+            if col_diff[x] >= min_seam and col_diff[x] >= col_diff[x - 1] and col_diff[x] >= col_diff[x + 1]
+        ),
+        r_lo + int(np.argmax(col_diff[r_lo:r_hi])),
+    )
+    if float(col_diff[lx]) < min_seam or float(col_diff[rx]) < min_seam:
+        return None
+
+    card_w = rx - lx
+    if card_w < sw * 0.22 or card_w > sw * 0.68:
+        return None
+    if abs(((lx + 1) / sw + (rx + 1) / sw) - 1.0) > 0.06:
+        return None
+
+    margin = max(4, int(round(sw * 0.02)))
+    wing_l_e = float(np.mean(edges[:, : max(4, lx - margin)] > 0))
+    wing_r_e = float(np.mean(edges[:, min(sw - 4, rx + margin) :] > 0))
+    if max(wing_l_e, wing_r_e) > 0.012 or mid_e < 6.0 * max(0.001, max(wing_l_e, wing_r_e)):
+        return None
+
+    x0_px = max(0, min(src_w - 4, int(round((lx + 1) * src_w / sw))))
+    x1_px = min(src_w, max(x0_px + 4, int(round((rx + 1) * src_w / sw))))
+    return (x0_px, x1_px)
+
+
+def compose_pillarbox_fit_frame(
+    frame: np.ndarray,
+    x0: int,
+    x1: int,
+    target_w: int,
+    target_h: int,
+    *,
+    crop_bottom_limit: float = 1.0,
+    letterbox_bounds: tuple[float, float] | None = None,
+    backdrop_gain: float = 0.14,
+) -> np.ndarray:
+    """Fit a cropped pillarboxed card/poster cleanly inside 9:16 over a subdued dark matte."""
+    y_top, y_bot = resolve_active_vertical_bounds(frame, letterbox_bounds, crop_bottom_limit=crop_bottom_limit)
+    src_w = frame.shape[1]
+    cx0 = max(0, min(src_w - 4, int(x0)))
+    cx1 = min(src_w, max(cx0 + 4, int(x1)))
+    card = frame[y_top:y_bot, cx0:cx1]
+    ch, cw = max(2, card.shape[0]), max(2, card.shape[1])
+
+    bg_scale = max(target_w / cw, target_h / ch)
+    bg_w = max(target_w, int(round(cw * bg_scale)))
+    bg_h = max(target_h, int(round(ch * bg_scale)))
+    bg_resized = cv2.resize(card, (bg_w, bg_h), interpolation=cv2.INTER_LINEAR)
+    bx0 = max(0, (bg_w - target_w) // 2)
+    by0 = max(0, (bg_h - target_h) // 2)
+    backdrop = cv2.GaussianBlur(bg_resized[by0 : by0 + target_h, bx0 : bx0 + target_w], (0, 0), sigmaX=18.0)
+    backdrop = (backdrop.astype(np.float32) * backdrop_gain).clip(0, 255).astype(np.uint8)
+
+    fg_scale = min(target_w / cw, target_h / ch)
+    fg_w = min(target_w, max(2, int(round(cw * fg_scale))))
+    fg_h = min(target_h, max(2, int(round(ch * fg_scale))))
+    fg = cv2.resize(card, (fg_w, fg_h), interpolation=cv2.INTER_LINEAR)
+    px = max(0, (target_w - fg_w) // 2)
+    py = max(0, min(target_h - fg_h, int(round((target_h - fg_h) * 0.45))))
+    backdrop[py : py + fg_h, px : px + fg_w] = fg
+    return backdrop
+
+
 class WidePortrait(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 

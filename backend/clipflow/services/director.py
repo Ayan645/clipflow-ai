@@ -18,6 +18,7 @@ import cv2
 import numpy as np
 
 from clipflow.core.effects import EffectsConfig, build_default_effects_for_style
+from clipflow.core.portrait_reframe import detect_letterbox_bounds
 from clipflow.core.sound_design import SoundDesignConfig, build_default_sound_for_style
 from clipflow.db.models import Campaign, EditingTemplate, MomentCandidate
 
@@ -78,26 +79,25 @@ def detect_already_edited_promo(
     if cuts_per_10s >= 4.2:
         return True, f"High commercial cut cadence ({cuts_per_10s:.1f} cuts/10s) detected"
 
-    if source_path is None or not source_path.exists():
+    if source_path is None or not source_path.exists() or cuts_per_10s < 2.6:
         return False, ""
 
     cap = cv2.VideoCapture(str(source_path))
     if not cap.isOpened():
         return False, ""
     try:
-        cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, (start_sec + min(2.0, dur * 0.3)) * 1000.0))
-        ok, frame = cap.read()
-        if not ok or frame is None:
-            return False, ""
-        h, w = frame.shape[:2]
-        if h < 120 or w < 120:
-            return False, ""
-        # Check crisp cinema letterboxing (pure black top & bottom strips)
-        top_mean = float(np.mean(frame[: max(8, int(h * 0.07)), :, :]))
-        bot_mean = float(np.mean(frame[h - max(8, int(h * 0.07)) :, :, :]))
-        mid_mean = float(np.mean(frame[int(h * 0.25) : int(h * 0.75), :, :]))
-        has_letterbox = top_mean < 8.5 and bot_mean < 8.5 and mid_mean > 32.0
-        if has_letterbox and cuts_per_10s >= 2.0:
+        pad = min(1.0, dur * 0.1)
+        sample_ts = np.linspace(start_sec + pad, max(start_sec + pad, end_sec - pad), 6)
+        sampled_frames: list[np.ndarray] = []
+        for ts in sample_ts:
+            cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, float(ts)) * 1000.0)
+            ok, frame = cap.read()
+            if ok and frame is not None and min(frame.shape[:2]) >= 120:
+                sampled_frames.append(frame)
+        # Require consistent deep cinema letterbox bars (>= 8.5% per side) across sampled frames
+        # so 2-camera widescreen interviews with subtle 7% framing mattes are not misclassified.
+        lb = detect_letterbox_bounds(sampled_frames, min_bar_frac=0.085)
+        if lb is not None and (lb[0] + (1.0 - lb[1])) >= 0.18:
             return True, "Cinema letterbox + multi-cut editorial grading detected"
         return False, ""
     finally:

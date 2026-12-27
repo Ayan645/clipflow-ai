@@ -50,9 +50,11 @@ from clipflow.core.podcast_canvas import (
 )
 from clipflow.core.portrait_reframe import (
     WidePortrait,
+    compose_pillarbox_fit_frame,
     compose_wide_fit_frame,
     detect_corner_pip_and_screen_mode,
     detect_letterbox_bounds,
+    detect_pillarboxed_insert_bounds,
     is_wide_graphic_slate,
     resolve_active_vertical_bounds,
 )
@@ -1194,6 +1196,7 @@ def analyze_framing_timeline(
     haar = None
 
     try:
+        import mediapipe as mp
         from mediapipe.tasks import python as mp_tasks
         from mediapipe.tasks.python import vision
 
@@ -1419,19 +1422,24 @@ def analyze_framing_timeline(
                 if len(det_xs) >= 2 and (det_xs[-1] - det_xs[0]) >= 0.22:
                     detected_pair = (det_xs[0], det_xs[-1])
 
-            if crop_mode == "auto_podcast_director" and fw > 1.4 * fh and len(measured_faces) < 2 and (haar is not None or haar_profile is not None):
+            if (
+                crop_mode in {"auto_podcast_director", "auto_active_speaker", "auto_layout", "single_speaker"}
+                and fw > 1.4 * fh
+                and len(measured_faces) < 2
+                and (haar is not None or haar_profile is not None)
+            ):
                 hi_w = min(fw, 960)
                 hi_h = max(2, int(round(fh * hi_w / max(1, fw))))
                 gray_hi = cv2.cvtColor(
                     frame if hi_w == fw else cv2.resize(frame, (hi_w, hi_h), interpolation=cv2.INTER_AREA),
                     cv2.COLOR_BGR2GRAY,
                 )
-                min_sz = max(32, hi_w // 28)
+                min_sz = max(32, hi_w // 26)
                 cand_haar: list[tuple[int, int, int, int]] = []
-                if haar is not None and not haar.empty():
+                if haar is not None and not (hasattr(haar, "empty") and haar.empty()):
                     for (fx, fy, fbw, fbh) in haar.detectMultiScale(gray_hi, scaleFactor=1.08, minNeighbors=4, minSize=(min_sz, min_sz)):
                         cand_haar.append((int(fx), int(fy), int(fbw), int(fbh)))
-                if haar_profile is not None and not haar_profile.empty():
+                if haar_profile is not None and not (hasattr(haar_profile, "empty") and haar_profile.empty()):
                     for (fx, fy, fbw, fbh) in haar_profile.detectMultiScale(gray_hi, scaleFactor=1.08, minNeighbors=4, minSize=(min_sz, min_sz)):
                         cand_haar.append((int(fx), int(fy), int(fbw), int(fbh)))
                     for (fx, fy, fbw, fbh) in haar_profile.detectMultiScale(cv2.flip(gray_hi, 1), scaleFactor=1.08, minNeighbors=4, minSize=(min_sz, min_sz)):
@@ -1440,7 +1448,10 @@ def analyze_framing_timeline(
                 for (fx, fy, fbw, fbh) in cand_haar:
                     cx = (fx + fbw * 0.5) / max(1, hi_w)
                     cy = (fy + fbh * 0.5) / max(1, hi_h)
+                    fw_n = fbw / max(1, hi_w)
                     fh_n = fbh / max(1, hi_h)
+                    if fh_n < 0.085 or (fw_n * fh_n) < 0.006:
+                        continue
                     if not all(abs(cx - ox) > 0.14 for ox in existing_xs):
                         continue
                     motion = 0.0
@@ -1463,7 +1474,11 @@ def analyze_framing_timeline(
                     if (xs_m[-1] - xs_m[0]) >= 0.22:
                         detected_pair = (float(xs_m[0]), float(xs_m[-1]))
                     if detected_cx is None:
-                        best_f = max(measured_faces, key=lambda f: f[3] * 2.0 + f[2])
+                        prev_valid_cx = next((t_cx for _, t_cx, _ in reversed(raw_targets) if t_cx is not None), None)
+                        best_f = max(
+                            measured_faces,
+                            key=lambda f: f[3] * 2.0 + f[2] + (0.06 if (prev_valid_cx is not None and abs(f[0] - prev_valid_cx) < 0.18) else 0.0),
+                        )
                         detected_cx = float(best_f[0])
                 elif detected_cx is None and measured_faces:
                     detected_cx = float(measured_faces[0][0])
@@ -1481,8 +1496,10 @@ def analyze_framing_timeline(
                     cy = (fy + fbh * 0.5) / max(1, sh)
                     fw_n = fbw / max(1, sw)
                     fh_n = fbh / max(1, sh)
-                    haar_xs.append(float(cx))
                     area = fw_n * fh_n
+                    if fh_n < 0.085 or area < 0.006:
+                        continue
+                    haar_xs.append(float(cx))
                     if area <= 0.09 and (cx < 0.34 or cx > 0.66) and (cy < 0.38 or cy > 0.62):
                         corner_face_boxes.append((float(cx), float(cy), float(fw_n), float(fh_n)))
                     motion = 0.0
@@ -3484,6 +3501,7 @@ class EditorService:
         behind_state: dict[str, Any] = {}
         prev_shot_ref: PodcastShot | None = None
         prev_canvas: np.ndarray | None = None
+        prev_src_tiny: np.ndarray | None = None
         has_mask_wipe = bool(
             editorial_plan
             and any(ev.kind == "transition" and ev.decision == "mask_wipe" for ev in editorial_plan.editorial_events)
@@ -3571,12 +3589,42 @@ class EditorService:
                     elif active_shot in lanes:
                         sub_y0 = max(min_sub_top, min(max_safe_sub_y0, round(target_h * lanes[active_shot]) - sub_strip_h // 2))
                 else:
+                    cur_src_tiny = cv2.resize(frame, (120, 68), interpolation=cv2.INTER_AREA)
+                    eff_t_out = t_out
+                    if prev_src_tiny is not None:
+                        near_cut = next((ct for ct in framing_cut_times if t_out < ct <= t_out + 0.065), None)
+                        if near_cut is not None:
+                            cut_jump = float(np.mean(np.abs(cur_src_tiny.astype(np.int16) - prev_src_tiny.astype(np.int16))))
+                            if cut_jump >= 16.0:
+                                eff_t_out = near_cut + 0.001
+                    prev_src_tiny = cur_src_tiny
+
                     face_samples = framing.get("face_present_samples")
                     has_face_now = False
                     if face_samples:
-                        f_idx = min(len(face_samples) - 1, max(0, int(round(t_out / max(1e-4, cx_dt)))))
+                        f_idx = min(len(face_samples) - 1, max(0, int(round(eff_t_out / max(1e-4, cx_dt)))))
                         has_face_now = bool(face_samples[f_idx])
-                    if (
+                    sp_samples = framing.get("speaker_samples")
+                    has_large_live_face = False
+                    if sp_samples:
+                        sp_idx = min(len(sp_samples) - 1, max(0, int(round(eff_t_out / max(1e-4, cx_dt)))))
+                        sp_faces = sp_samples[sp_idx][2]
+                        has_large_live_face = bool(sp_faces and max(float(f[2]) for f in sp_faces) >= 0.26)
+                    pillarbox_span = (
+                        detect_pillarboxed_insert_bounds(frame, letterbox_bounds=letterbox_bounds)
+                        if (dec_w > dec_h and crop_mode not in {"left", "right", "custom"} and not has_large_live_face)
+                        else None
+                    )
+                    if pillarbox_span is not None:
+                        canvas = compose_pillarbox_fit_frame(
+                            frame,
+                            pillarbox_span[0],
+                            pillarbox_span[1],
+                            target_w,
+                            target_h,
+                            letterbox_bounds=letterbox_bounds,
+                        )
+                    elif (
                         dec_w > dec_h
                         and crop_mode not in {"left", "right", "custom"}
                         and not has_face_now
@@ -3591,9 +3639,9 @@ class EditorService:
                             backdrop_gain=0.12,
                         )
                     else:
-                        cx = interpolate_crop_center(cx_samples, cx_dt, t_out, framing_cut_times)
+                        cx = interpolate_crop_center(cx_samples, cx_dt, eff_t_out, framing_cut_times)
                         zoom = compute_punch_zoom_factor(
-                            t_out,
+                            eff_t_out,
                             cut_out_times,
                             segment_cut_times,
                             enabled=(tpl_punch_zoom and crop_mode not in {"center", "custom"} and dec_w >= dec_h),
@@ -4232,7 +4280,21 @@ class EditorService:
         else:
             haar_xml_slate = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
             slate_haar_prev = cv2.CascadeClassifier(str(haar_xml_slate)) if haar_xml_slate.exists() else None
-            if (
+            pillarbox_span_prev = (
+                detect_pillarboxed_insert_bounds(frame, letterbox_bounds=preview_lb_bounds)
+                if (dec_w > dec_h and crop_mode not in {"left", "right", "custom"})
+                else None
+            )
+            if pillarbox_span_prev is not None:
+                canvas = compose_pillarbox_fit_frame(
+                    frame,
+                    pillarbox_span_prev[0],
+                    pillarbox_span_prev[1],
+                    target_w,
+                    target_h,
+                    letterbox_bounds=preview_lb_bounds,
+                )
+            elif (
                 dec_w > dec_h
                 and crop_mode not in {"left", "right", "custom"}
                 and is_wide_graphic_slate(frame, letterbox_bounds=preview_lb_bounds)
