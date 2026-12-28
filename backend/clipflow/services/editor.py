@@ -2365,7 +2365,9 @@ class EditorService:
                 style_ov.get("behind_subject_depth_enabled", bool(style_ov.get("behind_subject_text")))
             ),
             "wide_framing_mode": str(style_ov.get("wide_framing_mode") or "auto"),
-            "transition_style": str(style_ov.get("transition_style") or "cut"),
+            "transition_style": (
+                "cut" if eff_cfg.preserve_original_edit else str(style_ov.get("transition_style") or "cut")
+            ),
             "stage_header_enabled": bool(
                 style_ov.get("stage_header_enabled", style_ov.get("wide_framing_mode") == "editorial_stage")
             ),
