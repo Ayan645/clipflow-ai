@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
+import math
 from pathlib import Path
 import re
 from typing import Any, Callable
@@ -225,6 +226,47 @@ class Sentence:
     text: str
     unsafe_cut_before: bool = False
     unsafe_cut_after: bool = False
+    observed_words: tuple[tuple[str, float, float], ...] | None = None
+
+
+def _observed_word_clock(words: list[dict[str, Any]]) -> tuple[tuple[str, float, float], ...] | None:
+    """Keep only an unambiguous, observed word clock for early-hook timing."""
+    previous_end = -math.inf
+    observed = []
+    for word in words:
+        if word.get("timing_source") == "interpolated":
+            return None
+        start, end = float(word["start"]), float(word["end"])
+        if not (math.isfinite(start) and math.isfinite(end) and previous_end <= start < end):
+            return None
+        observed.append((word["word"], start, end))
+        previous_end = end
+    return tuple(observed) if observed else None
+
+
+def _opening_hook_text(sentences, w_start: float, first_text: str) -> str:
+    """Use completed observed words in the existing 3.5s opening window.
+
+    Preserve legacy sentence-level scoring when any opening clock is uncertain;
+    do not infer precise hook timing from interpolated transcript slots.
+    """
+    cutoff = w_start + 3.5
+    opening = [s for s in sentences if float(s.start_sec) <= cutoff]
+    legacy = " ".join(s.text.strip() for s in opening).lower() or first_text
+    clocks = [getattr(s, "observed_words", None) for s in opening]
+    if not clocks or any(not clock for clock in clocks):
+        return legacy
+
+    previous_end = -math.inf
+    words = []
+    for clock in clocks:
+        for word, start, end in clock:
+            if start < previous_end:
+                return legacy
+            previous_end = end
+            if start >= w_start and end <= cutoff:
+                words.append(word)
+    return " ".join(words).lower()
 
 
 def _negation_at_forced_boundary(token: str, *, gap: float) -> bool:
@@ -263,7 +305,8 @@ def timed_sentences(words: list[dict[str, Any]]) -> list[Sentence]:
             )
             result.append(Sentence(len(result), group[0]["start"], word["end"],
                                    " ".join(w["word"] for w in group),
-                                   unsafe_cut_before=unsafe_cut_before, unsafe_cut_after=unsafe_cut_after))
+                                   unsafe_cut_before=unsafe_cut_before, unsafe_cut_after=unsafe_cut_after,
+                                   observed_words=_observed_word_clock(group)))
             unsafe_cut_before = unsafe_cut_after
             group = []
     return result
@@ -676,9 +719,7 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                     "that's why", "lesson", "result", "turns out", "finally",
                     "here is what", "isliye", "nateeja", "point is", "proved",
                 )
-                opening_text = " ".join(
-                    s.text.strip() for s in collected if float(s.start_sec) <= w_start + 3.5
-                ).lower() or first_text
+                opening_text = _opening_hook_text(collected, w_start, first_text)
                 closing_text = collected[-1].text.strip().lower()
                 opening_hook_bonus = 6.0 if ("?" in opening_text or "!" in opening_text or any(c in opening_text for c in hook_cues)) else 0.0
                 payoff_bonus = 7.0 if any(p in closing_text for p in payoff_cues) else 0.0
