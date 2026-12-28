@@ -152,6 +152,103 @@ def _strip_repetition_hallucinations(
     return joined, clean_words
 
 
+_TRIM_MIN_WORD_DUR = 0.65
+_TRIM_MIN_VOICED_DB = -28.0
+_TRIM_MIN_SILENT_RUN_BINS = 5  # 5 * 50ms = 0.25s contiguous quiet pause
+
+
+def _trim_word_silence_tails(
+    segments: list[dict[str, Any]],
+    wav_path: Path | None,
+) -> list[dict[str, Any]]:
+    """Trim Whisper DTW word-end inflation across real audio pauses/silence."""
+    if wav_path is None or not wav_path.exists():
+        return segments
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            rate = wf.getframerate()
+            channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            total_frames = wf.getnframes()
+            if rate <= 0 or sampwidth != 2 or total_frames <= 0:
+                return segments
+            raw = wf.readframes(total_frames)
+    except Exception:
+        return segments
+
+    pcm = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    if channels > 1:
+        pcm = pcm.reshape(-1, channels).mean(axis=1)
+    if pcm.size == 0:
+        return segments
+
+    bin_sec = 0.05
+    bin_samples = max(1, int(round(rate * bin_sec)))
+    for seg in segments:
+        words = seg.get("words") or []
+        if not words:
+            continue
+        seg_trimmed_end = False
+        for idx, w in enumerate(words):
+            if w.get("timing_source") == "interpolated":
+                continue
+            ws = float(w.get("start", 0.0))
+            we = float(w.get("end", ws))
+            dur = we - ws
+            if dur < _TRIM_MIN_WORD_DUR:
+                continue
+            s_idx = max(0, int(round(ws * rate)))
+            e_idx = min(pcm.size, int(round(we * rate)))
+            if e_idx - s_idx < int(round(_TRIM_MIN_WORD_DUR * rate)):
+                continue
+            word_pcm = pcm[s_idx:e_idx]
+            n_bins = word_pcm.size // bin_samples
+            if n_bins < 10:
+                continue
+            blocks = word_pcm[: n_bins * bin_samples].reshape(n_bins, bin_samples)
+            rms = np.sqrt(np.mean(blocks * blocks, axis=1))
+            db_bins = 20.0 * np.log10(np.maximum(1e-6, rms))
+
+            head_bins = max(1, min(n_bins, int(round(0.35 / bin_sec))))
+            head_db = float(np.max(db_bins[:head_bins]))
+            if head_db <= _TRIM_MIN_VOICED_DB:
+                continue
+            quiet_thresh = max(-34.5, min(-30.5, head_db - 12.0))
+
+            scan_start = max(1, int(round(0.18 / bin_sec)))
+            quiet_run_start: int | None = None
+            quiet_run_end: int | None = None
+            run_s: int | None = None
+            for b in range(scan_start, n_bins):
+                if db_bins[b] <= quiet_thresh:
+                    if run_s is None:
+                        run_s = b
+                else:
+                    if run_s is not None and (b - run_s) >= _TRIM_MIN_SILENT_RUN_BINS:
+                        quiet_run_start, quiet_run_end = run_s, b
+                        break
+                    run_s = None
+            if quiet_run_start is None and run_s is not None and (n_bins - run_s) >= _TRIM_MIN_SILENT_RUN_BINS:
+                quiet_run_start, quiet_run_end = run_s, n_bins
+
+            if quiet_run_start is None or quiet_run_end is None:
+                continue
+
+            pre_voiced_bins = int(np.sum(db_bins[:quiet_run_start] > -26.0))
+            post_tail_sec = (n_bins - quiet_run_end) * bin_sec
+            if pre_voiced_bins < 3 or post_tail_sec > 0.32:
+                continue
+
+            new_end = round(max(ws + 0.18, min(we, ws + quiet_run_start * bin_sec + 0.06)), 3)
+            if new_end < we - 0.05:
+                w["end"] = new_end
+                if idx == len(words) - 1:
+                    seg_trimmed_end = True
+        if seg_trimmed_end and words:
+            seg["end_sec"] = round(max(float(seg["start_sec"]), float(words[-1]["end"])), 3)
+    return segments
+
+
 def _normalize_segments(raw_result: dict[str, Any]) -> list[dict[str, Any]]:
     normalized: list[dict[str, Any]] = []
     for seg in raw_result.get("segments") or []:
@@ -407,7 +504,9 @@ class TranscriptionService:
             total = audio.getnframes()
             limit = rate * 120
             if total <= limit:
-                return self._call_infer(path, model, backend, language=language, initial_prompt=initial_prompt)
+                single = self._call_infer(path, model, backend, language=language, initial_prompt=initial_prompt)
+                _trim_word_silence_tails(single.get("segments") or [], path)
+                return single
             start = 0
             while start < total:
                 audio.setpos(start)
@@ -451,6 +550,7 @@ class TranscriptionService:
                     ):
                         detected_language = detected_language or result.get("language")
                 start += len(samples)
+        _trim_word_silence_tails(segments, path)
         return {"language": detected_language or language or "none", "segments": segments}
 
     def transcribe_source(
@@ -502,7 +602,7 @@ class TranscriptionService:
         )
         lang_tag = _safe_model_tag(effective_hint or "auto")
         cache_path = (
-            self.settings.transcript_cache_dir / f"{sha256}_v5_{_safe_model_tag(model_used)}_{lang_tag}.json"
+            self.settings.transcript_cache_dir / f"{sha256}_v6_{_safe_model_tag(model_used)}_{lang_tag}.json"
         )
 
         cached_payload: dict[str, Any] | None = None

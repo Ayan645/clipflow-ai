@@ -1428,3 +1428,179 @@ def test_cut_boundary_frame_jump_snaps_crop_before_rounded_cut_timestamp(contain
     assert float(frame_at_cut[:, :, 2].mean()) > 120.0
 
 
+def test_trim_word_silence_tails_removes_whisper_pause_inflation_and_keeps_voiced_holds(tmp_path):
+    import wave
+    from clipflow.services.transcription import _trim_word_silence_tails
+
+    rate = 16000
+    dur = 4.0
+    pcm = np.zeros(int(rate * dur), dtype=np.float32)
+
+    def _tone(start_s: float, end_s: float, amp: float = 0.25) -> None:
+        a, b = int(start_s * rate), int(end_s * rate)
+        t = np.arange(b - a) / rate
+        pcm[a:b] = amp * np.sin(2.0 * np.pi * 240.0 * t)
+
+    _tone(0.00, 0.45, amp=0.28)
+    _tone(1.95, 2.10, amp=0.22)
+    _tone(2.20, 2.35, amp=0.28)
+    _tone(2.45, 3.50, amp=0.28)
+
+    wav_path = tmp_path / "whisper_tail.wav"
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+        wf.writeframes(np.clip(pcm * 32767.0, -32768, 32767).astype("<i2").tobytes())
+
+    segments = [
+        {
+            "segment_index": 0,
+            "start_sec": 0.0,
+            "end_sec": 3.50,
+            "text": "my dying",
+            "words": [
+                {"word": "my", "start": 0.00, "end": 2.10, "probability": 0.9},
+                {"word": "dying", "start": 2.20, "end": 3.50, "probability": 0.9},
+            ],
+        }
+    ]
+    trimmed = _trim_word_silence_tails(segments, wav_path)
+    w_my, w_dying = trimmed[0]["words"]
+    assert 0.40 <= w_my["end"] <= 0.65, f"Expected silence-inflated tail trimmed, got {w_my}"
+    assert w_dying["end"] == pytest.approx(3.50, abs=0.01)
+
+
+def test_analyze_framing_timeline_recovers_missed_cut_shot_and_short_shot(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from mediapipe.tasks.python import vision
+    from clipflow.services import editor
+
+    vid = tmp_path / "reaction_cut_recovery.mp4"
+    writer = cv2.VideoWriter(str(vid), cv2.VideoWriter_fourcc(*"mp4v"), 20.0, (640, 360))
+    assert writer.isOpened()
+    try:
+        for idx in range(60):
+            t = idx / 20.0
+            f = np.zeros((360, 640, 3), dtype=np.uint8)
+            if 1.0 <= t < 1.5 or 2.2 <= t < 2.42:
+                f[:, :40] = (0, 200, 0)
+            else:
+                f[:, :40] = (200, 0, 0)
+            writer.write(f)
+    finally:
+        writer.release()
+
+    def _lm(cx: float):
+        return [SimpleNamespace(x=cx + dx, y=0.40 + dy) for dx in (-0.06, 0.06) for dy in (-0.08, 0.08)]
+
+    class PrimaryLM:
+        def detect(self, mp_img):
+            bgr = mp_img.numpy_view()
+            is_left = int(bgr[:, :40, 1].mean()) > 100
+            return SimpleNamespace(face_landmarks=[] if is_left else [_lm(0.78)], face_blendshapes=[[]])
+
+        def close(self):
+            pass
+
+    class LowConfLM:
+        def detect(self, mp_img):
+            bgr = mp_img.numpy_view()
+            is_left = int(bgr[:, :40, 1].mean()) > 100
+            return SimpleNamespace(face_landmarks=[_lm(0.18 if is_left else 0.78)], face_blendshapes=[[]])
+
+        def close(self):
+            pass
+
+    def fake_create(opts):
+        conf = getattr(opts, "min_face_detection_confidence", 0.45)
+        return LowConfLM() if conf <= 0.25 else PrimaryLM()
+
+    monkeypatch.setattr(editor, "_ensure_mediapipe_model", lambda *a, **kw: tmp_path / "stub.task")
+    monkeypatch.setattr(vision.FaceLandmarker, "create_from_options", fake_create)
+    monkeypatch.setattr(editor.cv2, "CascadeClassifier", lambda *_a: SimpleNamespace(empty=lambda: True, detectMultiScale=lambda *_x, **_k: ()))
+
+    cuts = [1.0, 1.5, 2.2, 2.42]
+    res = editor.analyze_framing_timeline(
+        vid,
+        [editor.KeepSegment(0.0, 3.0, 0.0, 3.0)],
+        cuts,
+        tmp_path,
+        crop_mode="single_speaker",
+        sample_fps=2.0,
+    )
+    assert res["cx_samples"][2] < 0.30
+    assert res["face_present_samples"][2] is True
+    assert res["short_shot_centers"], "Expected short_shot_centers to record [2.2, 2.42]"
+    cx_short = editor.interpolate_crop_center(
+        res["cx_samples"], res["dt"], 2.30, cuts, shot_centers=res["short_shot_centers"]
+    )
+    assert cx_short < 0.30
+
+
+def test_detect_already_edited_promo_does_not_flag_podcast_banter_with_long_holds(tmp_path):
+    from clipflow.services.director import detect_already_edited_promo
+
+    podcast_cuts = [4.5, 5.6, 6.5, 9.0, 9.9, 11.3, 13.0, 14.5, 15.1, 19.8, 21.2]
+    is_promo, _ = detect_already_edited_promo(
+        None, start_sec=0.0, end_sec=22.5, scene_cuts=podcast_cuts
+    )
+    assert is_promo is False
+
+    promo_cuts = [1.8, 3.6, 5.4, 7.2, 9.0, 10.8, 12.6, 14.4]
+    is_promo_fast, _ = detect_already_edited_promo(
+        None, start_sec=0.0, end_sec=15.0, scene_cuts=promo_cuts
+    )
+    assert is_promo_fast is True
+
+
+def test_moments_and_director_do_not_truncate_long_runon_sentence_into_filler_hook(container, monkeypatch):
+    from clipflow.db.models import MomentCandidate, SourceMedia, TranscriptSegment
+    from clipflow.services.director import EditingDirector
+
+    monkeypatch.setattr(container.settings, "local_sentence_model", None)
+    monkeypatch.setattr(container.settings, "allow_paid_gemini", False)
+    monkeypatch.setattr("clipflow.services.moments.detect_scenes_cached", lambda *_: [])
+
+    with container.db.session() as session:
+        src = SourceMedia(
+            title="Runon Podcast Story",
+            managed_path="no-media.mp4",
+            file_sha256="runon-hook-test-sha",
+            duration_sec=36.0,
+            transcription_status="completed",
+        )
+        session.add(src)
+        session.flush()
+        lines = [
+            "So then dude, my friends Adam would come back inside and his dad was completely stunned.",
+            "Everyone in the room started laughing so hard that nobody could explain what happened outside.",
+            "They kept telling that story for years afterwards whenever the old crew got back together.",
+        ]
+        for idx, text in enumerate(lines):
+            s_t = idx * 10.0
+            e_t = s_t + 10.0
+            toks = text.split()
+            step = 10.0 / len(toks)
+            words = [{"word": w, "start": s_t + i * step, "end": s_t + (i + 1) * step} for i, w in enumerate(toks)]
+            session.add(
+                TranscriptSegment(
+                    source_id=src.id,
+                    segment_index=idx,
+                    start_sec=s_t,
+                    end_sec=e_t,
+                    text=text,
+                    words_json=json.dumps(words),
+                )
+            )
+        source_id = src.id
+
+    res = container.moments.detect_moments(source_id, min_duration_sec=25, max_duration_sec=32, max_candidates=1)
+    assert len(res["created_moment_ids"]) == 1
+    with container.db.session() as session:
+        m = session.get(MomentCandidate, res["created_moment_ids"][0])
+        assert m is not None
+        assert m.hook_line == ""
+        dec = EditingDirector().direct_clip(campaign=None, moment=m)
+        assert dec.hook_text == ""
+        assert dec.hook_style == "none"
+
+

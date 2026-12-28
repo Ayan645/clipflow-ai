@@ -72,12 +72,18 @@ def detect_already_edited_promo(
     high contrast/vignette grading so we preserve existing composition and audio.
     """
     cuts_in_window = [
-        c for c in (scene_cuts or []) if start_sec <= float(c) <= end_sec
+        float(c) for c in (scene_cuts or []) if start_sec <= float(c) <= end_sec
     ]
     dur = max(1.0, end_sec - start_sec)
     cuts_per_10s = (len(cuts_in_window) / dur) * 10.0
-    if cuts_per_10s >= 4.2:
+    if cuts_per_10s >= 6.5:
         return True, f"High commercial cut cadence ({cuts_per_10s:.1f} cuts/10s) detected"
+    if cuts_per_10s >= 4.2 and len(cuts_in_window) >= 4:
+        # Rapid 2-camera podcast banter holds individual shots >3.2s; true sizzle/promo montages stay tight.
+        boundaries = [float(start_sec)] + sorted(cuts_in_window) + [float(end_sec)]
+        shot_durs = [b - a for a, b in zip(boundaries, boundaries[1:]) if b > a]
+        if shot_durs and max(shot_durs) <= 3.2:
+            return True, f"High commercial cut cadence ({cuts_per_10s:.1f} cuts/10s) detected"
 
     if source_path is None or not source_path.exists() or cuts_per_10s < 2.6:
         return False, ""
@@ -104,12 +110,34 @@ def detect_already_edited_promo(
         cap.release()
 
 
+_FILLER_OPENING_RE = re.compile(
+    r"^(?:so(?:\s+then)?|and(?:\s+then)?|but|then|well|yeah|yep|nah|like|you\s+know|i\s+mean|dude|bro|man|um+|uh+)\b[\s,]*",
+    re.IGNORECASE,
+)
+
+
+def is_truncated_filler_hook(text: str, *, max_words: int = 6) -> bool:
+    """Return True when slicing <=max_words from a long run-on or filler-led sentence creates a broken fragment."""
+    first_sentence = re.split(r"[.!?。！？।]+(?=\s|$)", text.strip(), maxsplit=1)[0]
+    clause = first_sentence.strip(" ,:;-\"'")
+    words = [w for w in clause.split() if w]
+    if len(words) <= max_words:
+        return False
+    if _FILLER_OPENING_RE.match(clause):
+        return True
+    return len(words) >= 16
+
+
 def build_concise_hook_suggestion(moment: MomentCandidate | None, fallback_title: str = "") -> str:
     """Create a grounded 3-6 word on-screen hook from verbatim transcript without fabricating quotes."""
     if moment is None:
         words = [w for w in re.split(r"\s+", fallback_title.strip()) if w]
         return " ".join(words[:6])
     raw = (moment.hook_line or moment.verbatim_transcript or fallback_title or "").strip()
+    if getattr(moment, "analysis_method", None) == "local_heuristic":
+        spoken = (moment.verbatim_transcript or raw).strip()
+        if is_truncated_filler_hook(spoken, max_words=6):
+            return ""
     # Keep first sentence or clause so on-screen opening hook stays punchy and accurate
     first_clause = re.split(r"[.!?\n।]+", raw, maxsplit=1)[0].strip(" ,:;-\"'")
     words = [w for w in first_clause.split() if w]
@@ -443,6 +471,8 @@ class EditingDirector:
             wide_framing_mode = "auto"
 
         hook_text = "" if hook_style == "none" else build_concise_hook_suggestion(moment, fallback_title)
+        if not hook_text:
+            hook_style = "none"
         return DirectorDecision(
             subtitle_style=style,
             framing_mode=framing,
