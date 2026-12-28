@@ -9,6 +9,7 @@ from functools import lru_cache
 import gc
 import json
 import logging
+import math
 from pathlib import Path
 import re
 import shutil
@@ -869,17 +870,48 @@ def _ensure_mediapipe_model(models_dir: Path, kind: str = "landmarker") -> Path 
         return None
 
 
+def _map_src_time_to_out(
+    src_t: float, keep_segments: list[KeepSegment], *, include_start: bool = True
+) -> float | None:
+    for ks in keep_segments:
+        if ks.src_start <= src_t < ks.src_end and (include_start or ks.src_start < src_t):
+            return ks.out_start + (src_t - ks.src_start)
+    return None
+
+
 def _map_src_cuts_to_out_times(
     scene_cuts: list[float],
     keep_segments: list[KeepSegment],
 ) -> list[float]:
     cut_out_times: list[float] = []
     for cut in scene_cuts:
-        for ks in keep_segments:
-            if ks.src_start < cut < ks.src_end:
-                cut_out_times.append(round(ks.out_start + (cut - ks.src_start), 4))
-                break
+        # Kept-segment boundaries are already included as separate cuts.
+        out_t = _map_src_time_to_out(cut, keep_segments, include_start=False)
+        if out_t is not None:
+            cut_out_times.append(round(out_t, 4))
     return sorted(set(cut_out_times))
+
+
+def _peak_retained_audio_time(
+    energy_bins: list[float], keep_segments: list[KeepSegment], *, bin_sec: float
+) -> float | None:
+    """Return the output time of the strongest retained, non-silent audio bin."""
+    if not energy_bins or not keep_segments:
+        return None
+    first = max(0, int(keep_segments[0].src_start / bin_sec))
+    stop = min(len(energy_bins), math.ceil(keep_segments[-1].src_end / bin_sec))
+    peak_energy = 0.0
+    peak_out_t: float | None = None
+    for index in range(first, stop):
+        energy = energy_bins[index]
+        if energy <= peak_energy:
+            continue
+        # RMS is measured for the full bin; use its center as the representative time.
+        out_t = _map_src_time_to_out((index + 0.5) * bin_sec, keep_segments)
+        if out_t is not None:
+            peak_energy = energy
+            peak_out_t = out_t
+    return peak_out_t
 
 
 def _framing_cut_times(
@@ -2679,14 +2711,14 @@ class EditorService:
             beat_times.extend(cut_out_times[:6])
             if wav_path is not None and wav_path.exists():
                 from clipflow.services.moments import compute_wav_energy_bins
-                e_bins = compute_wav_energy_bins(wav_path, bin_sec=0.5)
-                if e_bins:
-                    b0 = max(0, int(trim_start / 0.5))
-                    b1 = min(len(e_bins), max(b0 + 1, int(trim_end / 0.5)))
-                    local_bins = e_bins[b0:b1]
-                    if local_bins:
-                        peak_i = int(np.argmax(local_bins))
-                        beat_times.append(round(min(max(0.2, out_duration - 0.3), peak_i * 0.5), 3))
+                bin_sec = 0.5
+                peak_t = _peak_retained_audio_time(
+                    compute_wav_energy_bins(wav_path, bin_sec=bin_sec),
+                    keep_segments,
+                    bin_sec=bin_sec,
+                )
+                if peak_t is not None:
+                    beat_times.append(round(peak_t, 3))
 
         if has_audio:
             inputs = "".join(f"[in{i}]" for i in range(len(keep_segments)))
