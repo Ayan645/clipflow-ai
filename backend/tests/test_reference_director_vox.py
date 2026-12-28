@@ -130,8 +130,21 @@ def test_explanatory_diagram_protects_brand_strip():
     assert not plan_vox_callouts(transcript("the folder structure looks nice"), 8)
     events = plan_vox_callouts(transcript("put the entry into a folder for sharing"), 8)
     diagram, = events
-    assert diagram.kind == "folder_diagram" and diagram.sharing_sec == 3.5
+    # "For sharing" describes a purpose, not an affirmative statement that
+    # sharing is handled by folders. Keep the containment illustration and
+    # its protected brand strip, but do not assert an unsupported claim.
+    assert diagram.kind == "folder_diagram" and diagram.sharing_sec is None
+    assert diagram.sharing_text is None
     img = render_vox_callout_overlay(540, 960, diagram, 4, protected_bottom=58)
+    assert img is not None
+    assert img.getchannel("A").crop((0,902,540,960)).getbbox() is None
+
+    affirmative = transcript("put the entry into a folder. Sharing happens at the folder level.")
+    explicit, = plan_vox_callouts(affirmative, 9)
+    assert explicit.kind == "folder_diagram" and explicit.sharing_sec == affirmative[-1]["end"]
+    assert explicit.sharing_text == "Sharing happens at the folder level"
+    img = render_vox_callout_overlay(540, 960, explicit, explicit.sharing_sec + .2, protected_bottom=58)
+    assert img is not None
     assert img.getchannel("A").crop((0,902,540,960)).getbbox() is None
 
 

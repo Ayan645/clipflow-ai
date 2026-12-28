@@ -50,6 +50,8 @@ class VoxCalloutEvent:
     percent_rail: _PercentRail | None = None
     # Static consumers see the number alone. Only the timed painter reveals its spoken unit.
     spoken_percent_start_sec: float | None = None
+    # Optional verbatim, clocked folder-level statement from automatic planning.
+    sharing_text: str | None = None
 
 
 _STOPWORDS = {
@@ -106,6 +108,151 @@ def _spoken_percent_time(number: dict[str, Any], unit: dict[str, Any], end_sec: 
     if not (ns < ne <= us < ue <= end_sec and us - ne <= 0.5 and end_sec - us >= 0.70):
         return None
     return us  # exact output-clock onset, never round a reveal into an earlier frame
+
+
+# Full-frame structural inserts require an explicit local relationship, not
+# just co-occurring nouns. Keep the small grammar conservative: unsupported
+# phrasing retains the actual interview rather than asserting a diagram.
+_FOLDER_NEGATION_OR_DOUBT = {
+    "not", "no", "never", "cannot", "without", "unless", "whether",
+    "maybe", "perhaps", "might", "could", "wrong", "false", "impossible",
+    "uncertain", "unsure", "instead", "avoid", "guess", "suppose", "assume",
+    "assumed", "think", "thought", "believe", "believed", "heard", "told",
+    "claim", "claimed", "said",
+    "fail", "failed", "failing", "forget", "forgot", "forgotten", "unable",
+    "try", "tried", "trying", "attempt", "attempted", "attempting",
+}
+_FOLDER_ACTION = (
+    r"(?:put|puts|putting|move|moves|moved|moving|drag|drags|dragged|dragging|"
+    r"drop|drops|dropped|dropping|place|places|placed|placing|add|adds|added|adding|"
+    r"copy|copies|copied|copying|insert|inserts|inserted|inserting|"
+    r"store|stores|stored|storing|file|files|filed|filing)"
+)
+_FOLDER_ENTRY_MOD = r"(?:a|an|the|this|that|my|your|our|their|one|another|same|new|single)"
+_FOLDER_DEST_MOD = r"(?:a|the|this|that|my|your|our|their|one|another|new|shared|specific)"
+_FOLDER_RELATION = re.compile(
+    rf"(?:^| )(?:{_FOLDER_ACTION}(?: {_FOLDER_ENTRY_MOD}){{0,2}} entr(?:y|ies)"
+    r"|entr(?:y|ies)(?: can| will| should)? (?:go|goes|move|moves))"
+    rf"(?: directly| straight)? into(?: {_FOLDER_DEST_MOD}){{0,2}} folders?$"
+)
+
+
+_FOLDER_SHARING = re.compile(
+    r"sharing (?:is (?:handled|managed|controlled|done|set|configured)|happens|occurs|works)"
+    rf" (?:by|through|at|on)(?: {_FOLDER_DEST_MOD}){{0,2}} folders?(?: level)?"
+)
+
+
+def _folder_timed_span(words: list[dict[str, Any]], first: int, last: int) -> bool:
+    """Prove contiguous, nonoverlapping output-clock evidence."""
+    previous = None
+    for w in words[first:last + 1]:
+        start, end = _numeric_word_time(w.get("start")), _numeric_word_time(w.get("end"))
+        if (start is None or end is None or not start < end
+                or w.get("timing_source") == "interpolated"):
+            return False
+        if previous is not None and not previous <= start <= previous + 0.65:
+            return False
+        previous = end
+    return True
+
+
+def _folder_local_clause(words: list[dict[str, Any]], idx: int) -> tuple[int, int]:
+    """A bounded local clause. Do not search back across a sentence or pause."""
+    first = last = idx
+    def broken(i: int, j: int) -> bool:
+        if str(words[i].get("word", "")).strip().endswith((".", "!", "?", ";", ":", ",")):
+            return True
+        a, b = _numeric_word_time(words[i].get("end")), _numeric_word_time(words[j].get("start"))
+        return a is None or b is None or not a <= b <= a + 0.65
+    while first > 0 and idx - first < 22 and not broken(first - 1, first):
+        first -= 1
+    while last + 1 < len(words) and last - idx < 8 and not broken(last, last + 1):
+        last += 1
+    return first, last
+
+
+def _folder_positive_clause(words: list[dict[str, Any]], terms: list[str], first: int, last: int) -> bool:
+    if not _folder_timed_span(words, first, last):
+        return False
+    def uncertain(t: str) -> bool:
+        return t in _FOLDER_NEGATION_OR_DOUBT or bool(re.search(r"n['’]t$", t))
+    if any(uncertain(t) for t in terms[first:last + 1]):
+        return False
+    # A short, unclosed fragment before a pause or comma can still qualify
+    # the next phrase ("do not ... put the entry into a folder").
+    onset = _numeric_word_time(words[first].get("start"))
+    for i in range(first - 1, max(-1, first - 4), -1):
+        if str(words[i].get("word", "")).rstrip().endswith((".", "!", "?", ";")):
+            break
+        end = _numeric_word_time(words[i].get("end"))
+        if onset is None or end is None or onset - end > 2.0:
+            break
+        if uncertain(terms[i]):
+            return False
+    return not any("?" in str(w.get("word", "")) for w in words[first:last + 1])
+
+
+def _plan_folder_diagram(words: list[dict[str, Any]], duration: float) -> VoxCalloutEvent | None:
+    terms = [str(w.get("word", "")).strip(" ,.!?:;").casefold() for w in words]
+    for idx, term in enumerate(terms):
+        if term not in {"folder", "folders"}:
+            continue
+        first, last = _folder_local_clause(words, idx)
+        if not _folder_positive_clause(words, terms, first, last):
+            continue
+        if not _FOLDER_RELATION.search(" ".join(terms[first:idx + 1])):
+            continue
+        start = _numeric_word_time(words[idx].get("end"))
+        if start is None or duration - start < 1.5:
+            continue
+        # Show a compact verbatim statement, not an inferred claim from
+        # co-occurrence with the word "sharing".
+        sharing, sharing_text = None, None
+        last_relevant = last
+        for k in range(idx + 1, len(terms)):
+            if terms[k] != "sharing":
+                continue
+            for e in range(k + 3, min(len(terms), k + 10)):
+                phrase = " ".join(terms[k:e + 1])
+                if not _FOLDER_SHARING.fullmatch(phrase):
+                    continue
+                a, b = _folder_local_clause(words, e)
+                if not a <= k or e != b or not _folder_positive_clause(words, terms, a, b):
+                    continue
+                onset = _numeric_word_time(words[k].get("start"))
+                ready = _numeric_word_time(words[e].get("end"))
+                if (onset is None or ready is None or onset - start > 1.5
+                        or not start <= onset < ready <= min(duration - 0.7, start + 6.3)):
+                    continue
+                text = " ".join(str(w.get("word", "")).strip() for w in words[k:e + 1]).strip(" ,.!?:;")
+                if not 0 < len(text) <= 44:
+                    continue
+                sharing, sharing_text = ready, text
+                last_relevant = b
+                break
+            if sharing is not None:
+                break
+        # This is a full-picture insert; limit it to the explanation and
+        # clear on a locally separated, unambiguous spoken reaction.
+        end = min(duration, start + 7.0, sharing + 1.5 if sharing is not None else start + 2.4)
+        if last_relevant + 1 < len(words):
+            reaction = words[last_relevant + 1]
+            raw = str(reaction.get("word", "")).strip()
+            if (terms[last_relevant + 1] in {"wait", "really", "wow", "whoa", "huh", "no", "oh", "what"}
+                    and raw.endswith(("?", "!"))):
+                reaction_t = _numeric_word_time(reaction.get("start"))
+                if reaction_t is None:
+                    continue
+                end = min(end, reaction_t)
+        if end - start < 1.5:
+            continue
+        if sharing is not None and end - sharing < .7:
+            sharing, sharing_text = None, None
+            end = min(end, start + 2.4)
+        return VoxCalloutEvent("folder_diagram", "Folder", "Entry", start, end,
+                               sharing_sec=sharing, sharing_text=sharing_text)
+    return None
 
 
 def plan_vox_callouts(
@@ -177,20 +324,9 @@ def plan_vox_callouts(
             )
         )
 
-    # Illustrate containment only when the speaker links an entry to a folder.
-    terms = [str(w["word"]).strip(" ,.!?:;").casefold() for w in words_remapped]
-    for idx, term in enumerate(terms):
-        if term not in {"folder","folders"}:
-            continue
-        t = float(words_remapped[idx]["start"])
-        preceding = [terms[k] for k in range(max(0,idx-22),idx) if t-words_remapped[k]["start"]<8]
-        if not {"entry","into"}.issubset(preceding):
-            continue
-        sharing = next((words_remapped[k]["start"] for k in range(idx+1,len(terms))
-                        if terms[k]=="sharing" and words_remapped[k]["start"]-t < 8),None)
-        end = min(out_duration,t+7,sharing+2.2 if sharing else t+4)
-        events.insert(0,VoxCalloutEvent("folder_diagram","Folder","Entry",t,end,sharing))
-        break
+    folder = _plan_folder_diagram(words_remapped, out_duration)
+    if folder is not None:
+        events.insert(0, folder)
 
     return sorted(events[:max_callouts], key=lambda ev: ev.start_sec)
 
@@ -776,7 +912,13 @@ def render_vox_callout_overlay(
                                    outline=ink,width=max(2,round(3*factor)))
             draw.text(pt(249,426),event.sublabel,font=font(34,700),fill=ink)
         if event.sharing_sec is not None and t_out>=event.sharing_sec:
-            draw.text(pt(54,493),"Sharing is handled by folders",font=font(24),fill=accent)
+            text = event.sharing_text or "Sharing is handled by folders"
+            size = 24
+            room = width - pt(108, 0)[0]
+            while size > 16 and draw.textlength(text, font=font(size)) > room:
+                size -= 1
+            if draw.textlength(text, font=font(size)) <= room:
+                draw.text(pt(54,493),text,font=font(size),fill=accent)
         canvas.putalpha(canvas.getchannel("A").point(lambda a:round(a*ease)))
         return canvas
 

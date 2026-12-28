@@ -57,7 +57,11 @@ class SpokenNumberContextTest(unittest.TestCase):
         self.assertEqual(cards([token("finished", 4., 4.3)]), [])
         self.assertEqual(cards([token("7%", 1.7, 1.8)]), [])
         self.assertEqual(plan_vox_callouts([token("7%", 2.5, 2.7)], 8., hook_duration_sec=3.), [])
-        folder, = cards([token("entry", 2., 2.2), token("into", 2.4, 2.5),
+        # Unattached nouns and a preposition are not evidence of a containment claim.
+        self.assertEqual(cards([token("entry", 2., 2.2), token("into", 2.4, 2.5),
+                                token("folder", 2.7, 2.9)]), [])
+        folder, = cards([token("put", 1.4, 1.6), token("an", 1.7, 1.9),
+                         token("entry", 2., 2.2), token("into", 2.4, 2.5),
                          token("folder", 2.7, 2.9)])
         self.assertEqual((folder.kind, folder.headline, folder.sublabel),
                          ("folder_diagram", "Folder", "Entry"))
