@@ -708,8 +708,13 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                     overlap = len(tokens & campaign_keywords)
                     relevance = min(98.0, 55.0 + overlap * 7.5)
 
-                opening_words = " ".join(collected[0].text.strip().split()[:10])
-                concise_hook = " ".join(collected[0].text.strip().split()[:6]).strip(" ,;:-")
+                opening_line = collected[0].text.strip()
+                opening_words = " ".join(opening_line.split()[:10])
+                from clipflow.services.director import is_truncated_filler_hook
+                if is_truncated_filler_hook(opening_line, max_words=6):
+                    concise_hook = ""
+                else:
+                    concise_hook = " ".join(opening_line.split()[:6]).strip(" ,;:-")
                 closing_words = " ".join(collected[-1].text.strip().split()[-12:])
                 desc = f"{opening_words} ... {closing_words}".strip(" .")
                 windows.append(
@@ -717,7 +722,7 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                         "start_sec": w_start,
                         "end_sec": w_end,
                         "category": category,
-                        "hook_line": concise_hook or opening_words,
+                        "hook_line": concise_hook,
                         "suggested_title": f"{category.replace('_', ' ').title()}: {opening_words[:55]}",
                         "suggested_description": desc[:320],
                         "why_it_works": (
@@ -911,7 +916,7 @@ TIMESTAMPED TRANSCRIPT WINDOW:
                     end_sec=snapped_end,
                     duration_sec=dur,
                     category=cat_name,
-                    hook_line=str(item.get("hook_line") or verbatim_text[:120]),
+                    hook_line=str(item["hook_line"] if "hook_line" in item else verbatim_text[:120]),
                     suggested_title=str(item.get("suggested_title") or verbatim_text[:80])[:255],
                     suggested_description=str(item.get("suggested_description") or item.get("hook_line") or verbatim_text[:200])[:1000],
                     why_it_works=str(item.get("why_it_works") or ""),

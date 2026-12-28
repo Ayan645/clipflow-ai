@@ -918,8 +918,14 @@ def interpolate_crop_center(
     cx_dt: float,
     t_out: float,
     cut_out_times: list[float],
+    *,
+    shot_centers: list[tuple[float, float, float]] | None = None,
 ) -> float:
     """Smooth cosine frame-level crop interpolation between sample points, snapping cleanly across cuts."""
+    if shot_centers:
+        for s_start, s_end, s_cx in shot_centers:
+            if s_start - 1e-4 <= t_out < s_end - 1e-4:
+                return float(s_cx)
     if not cx_samples:
         return 0.5
     if len(cx_samples) == 1 or cx_dt <= 0:
@@ -1195,6 +1201,7 @@ def analyze_framing_timeline(
     detector = None
     haar = None
 
+    lm_path: Path | None = None
     try:
         import mediapipe as mp
         from mediapipe.tasks import python as mp_tasks
@@ -1250,11 +1257,18 @@ def analyze_framing_timeline(
     candidate_streak = 0
     prev_gray_small: np.ndarray | None = None
     prev_gray_hi: np.ndarray | None = None
+    shot_ids: list[int] = []
+    short_shot_centers: list[tuple[float, float, float]] = []
+    low_landmarker = None
 
     try:
+        cur_shot_id = 0
         for i in range(n_samples):
             t_out = min(total_out_dur, i * dt)
             src_t = _out_to_src(t_out)
+            if i > 0 and any(raw_targets[-1][0] < cut <= src_t for cut in scene_cuts):
+                cur_shot_id += 1
+            shot_ids.append(cur_shot_id)
             cap.set(cv2.CAP_PROP_POS_MSEC, src_t * 1000.0)
             ok, frame = cap.read()
             if not ok or frame is None:
@@ -1527,8 +1541,113 @@ def analyze_framing_timeline(
                 detected_cx = max(0.0, min(1.0, detected_cx + crop_x_bias * 0.25))
             speaker_samples.append((t_out, speech_active if wav_path and wav_path.exists() else None, sorted(measured_faces)))
             raw_targets.append((src_t, detected_cx, detected_pair))
+
+        # Recover tilted/laughing faces on reaction shots where the primary pass found zero faces
+        missed_shots: dict[int, list[int]] = {}
+        shot_has_face: set[int] = set()
+        for idx_s, ((_, t_cx, _), sid) in enumerate(zip(raw_targets, shot_ids)):
+            if t_cx is not None:
+                shot_has_face.add(sid)
+            else:
+                missed_shots.setdefault(sid, []).append(idx_s)
+        empty_shot_indices = [
+            idx_s for sid, idxs in missed_shots.items() if sid not in shot_has_face for idx_s in idxs
+        ]
+
+        def _detect_low_conf_face(frame_bgr: np.ndarray) -> tuple[float, float, float] | None:
+            nonlocal low_landmarker
+            if landmarker is None or lm_path is None:
+                return None
+            import mediapipe as mp
+            from mediapipe.tasks import python as mp_tasks
+            from mediapipe.tasks.python import vision
+
+            if low_landmarker is None:
+                opts_lo = vision.FaceLandmarkerOptions(
+                    base_options=mp_tasks.BaseOptions(model_asset_path=str(lm_path)),
+                    running_mode=vision.RunningMode.IMAGE,
+                    num_faces=4,
+                    min_face_detection_confidence=0.20,
+                    min_face_presence_confidence=0.20,
+                )
+                low_landmarker = vision.FaceLandmarker.create_from_options(opts_lo)
+            fh_l, fw_l = frame_bgr.shape[:2]
+            sc = min(1.0, float(max(analysis_width, 640)) / max(1, fw_l))
+            sm = cv2.resize(frame_bgr, (int(fw_l * sc), max(2, int(fh_l * sc))), interpolation=cv2.INTER_AREA) if sc < 1.0 else frame_bgr
+            rgb_l = cv2.cvtColor(sm, cv2.COLOR_BGR2RGB)
+            res_l = low_landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_l))
+            best: tuple[float, float, float] | None = None
+            best_area = 0.0
+            for lms in (res_l.face_landmarks or []):
+                xs = [p.x for p in lms]
+                ys = [p.y for p in lms]
+                if not xs or not ys:
+                    continue
+                f_w = max(0.04, float(max(xs) - min(xs)))
+                f_h = max(0.05, float(max(ys) - min(ys)))
+                if f_h < 0.085 or (f_w * f_h) < 0.006:
+                    continue
+                if (f_w * f_h) > best_area:
+                    best_area = f_w * f_h
+                    best = (float((min(xs) + max(xs)) * 0.5), float((min(ys) + max(ys)) * 0.5), f_h)
+            return best
+
+        for idx_s in empty_shot_indices:
+            src_t_m, _, pair_m = raw_targets[idx_s]
+            cap.set(cv2.CAP_PROP_POS_MSEC, src_t_m * 1000.0)
+            ok_m, frame_m = cap.read()
+            if not ok_m or frame_m is None:
+                continue
+            found = _detect_low_conf_face(frame_m)
+            if found is not None:
+                f_cx = max(0.0, min(1.0, found[0] + crop_x_bias * 0.25))
+                raw_targets[idx_s] = (src_t_m, f_cx, pair_m)
+                if idx_s < len(speaker_samples):
+                    t_m, sp_m, faces_m = speaker_samples[idx_s]
+                    speaker_samples[idx_s] = (t_m, sp_m, sorted(list(faces_m) + [(found[0], found[1], found[2], 0.0)]))
+
+        # Sample brief retained shots (< dt) that fell strictly between uniform grid timestamps
+        out_cuts = _map_src_cuts_to_out_times(scene_cuts, keep_segments)
+        out_bounds = sorted(set(
+            [0.0, round(total_out_dur, 4)]
+            + [round(ks.out_start, 4) for ks in keep_segments[1:]]
+            + out_cuts
+        ))
+        sample_out_ts = [min(total_out_dur, i * dt) for i in range(n_samples)]
+        for s_a, s_b in zip(out_bounds, out_bounds[1:]):
+            if 0.12 <= (s_b - s_a) < dt * 1.05 and not any(s_a - 1e-4 <= st < s_b - 1e-4 for st in sample_out_ts):
+                mid_src = _out_to_src((s_a + s_b) * 0.5)
+                cap.set(cv2.CAP_PROP_POS_MSEC, mid_src * 1000.0)
+                ok_sh, frame_sh = cap.read()
+                if not ok_sh or frame_sh is None:
+                    continue
+                sh_cx: float | None = None
+                if landmarker is not None:
+                    import mediapipe as mp
+                    fh_s, fw_s = frame_sh.shape[:2]
+                    sc_s = min(1.0, float(analysis_width) / max(1, fw_s))
+                    sm_s = cv2.resize(frame_sh, (int(fw_s * sc_s), max(2, int(fh_s * sc_s))), interpolation=cv2.INTER_AREA) if sc_s < 1.0 else frame_sh
+                    res_s = landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(sm_s, cv2.COLOR_BGR2RGB)))
+                    best_sh_area = 0.0
+                    for lms in (res_s.face_landmarks or []):
+                        xs = [p.x for p in lms]
+                        ys = [p.y for p in lms]
+                        if not xs or not ys:
+                            continue
+                        area_s = max(0.04, float(max(xs) - min(xs))) * max(0.05, float(max(ys) - min(ys)))
+                        if area_s > best_sh_area:
+                            best_sh_area = area_s
+                            sh_cx = float((min(xs) + max(xs)) * 0.5)
+                if sh_cx is None:
+                    found_sh = _detect_low_conf_face(frame_sh)
+                    if found_sh is not None:
+                        sh_cx = found_sh[0]
+                if sh_cx is not None:
+                    short_shot_centers.append((s_a, s_b, round(max(0.0, min(1.0, sh_cx + crop_x_bias * 0.25)), 4)))
     finally:
         cap.release()
+        if low_landmarker is not None:
+            low_landmarker.close()
         if landmarker is not None:
             landmarker.close()
         if detector is not None:
@@ -1547,13 +1666,20 @@ def analyze_framing_timeline(
     max_step = max(0.03, 0.22 * dt)
 
     has_any_face = any(cx is not None for _, cx, _ in raw_targets)
-    for src_t, target_cx, pair in raw_targets:
-        crossed_cut = any(prev_src_t < cut <= src_t for cut in scene_cuts)
-        if target_cx is not None:
+    for idx_t, (src_t, target_cx, pair) in enumerate(raw_targets):
+        crossed_cut = idx_t > 0 and any(prev_src_t < cut <= src_t for cut in scene_cuts)
+        eff_target_cx = target_cx
+        if crossed_cut and eff_target_cx is None and idx_t < len(shot_ids):
+            cur_sid = shot_ids[idx_t]
+            eff_target_cx = next(
+                (raw_targets[j][1] for j in range(idx_t + 1, len(raw_targets)) if shot_ids[j] == cur_sid and raw_targets[j][1] is not None),
+                None,
+            )
+        if eff_target_cx is not None:
             if crossed_cut:
-                current_cx = target_cx
-            elif abs(target_cx - current_cx) > 0.02:
-                delta = smoothing_alpha * (target_cx - current_cx)
+                current_cx = eff_target_cx
+            elif abs(eff_target_cx - current_cx) > 0.02:
+                delta = smoothing_alpha * (eff_target_cx - current_cx)
                 delta = max(-max_step, min(max_step, delta))
                 current_cx = current_cx + delta
         elif not has_any_face:
@@ -1594,6 +1720,7 @@ def analyze_framing_timeline(
         "right_samples": right_samples,
         "dual_speaker_ratio": round(dual_frames / max(1, len(raw_targets)), 3),
         "facecam_box": facecam_box,
+        "short_shot_centers": short_shot_centers,
         "pip_confirmed": bool(pip_info["is_pip"]),
         "pip_rect": pip_info["pip_rect"],
         "pip_screen_mode": str(pip_info["screen_mode"]),
@@ -3639,7 +3766,13 @@ class EditorService:
                             backdrop_gain=0.12,
                         )
                     else:
-                        cx = interpolate_crop_center(cx_samples, cx_dt, eff_t_out, framing_cut_times)
+                        cx = interpolate_crop_center(
+                            cx_samples,
+                            cx_dt,
+                            eff_t_out,
+                            framing_cut_times,
+                            shot_centers=framing.get("short_shot_centers"),
+                        )
                         zoom = compute_punch_zoom_factor(
                             eff_t_out,
                             cut_out_times,
