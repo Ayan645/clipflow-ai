@@ -376,6 +376,96 @@ _NUMBER_WORDS = {
 }
 
 
+def _offer_sentence_end(word: dict[str, Any]) -> bool:
+    # Preserve sentence boundaries erased by the normalized token matching.
+    return str(word.get("word", "")).rstrip().rstrip('”’"）)]').endswith(
+        (".", "!", "?", ";", "。", "！", "？", "।")
+    )
+
+
+def _complete_adjacent_offer_fragment(words: list[dict[str, Any]], first: int, last: int) -> bool:
+    """Check locality of an explicit complete phrase, not unobserved intent."""
+    prior_end: float | None = None
+    for item in words[first:last + 1]:
+        if item.get("timing_source") == "interpolated":
+            return False
+        start, end = _numeric_word_time(item.get("start")), _numeric_word_time(item.get("end"))
+        if start is None or end is None or not start < end:
+            return False
+        if prior_end is not None and not (0 <= start - prior_end <= .65 + 1e-9):
+            return False
+        prior_end = end
+    return True
+
+
+def _linked_offer_duration(
+    words: list[dict[str, Any]], tokens: list[str], currency_idx: int, position: int,
+) -> bool:
+    """A nearby duration is not evidence that it is an offer's term."""
+    if _offer_sentence_end(words[position]):
+        return False
+    if position + 2 < len(tokens) and tokens[position + 2] in {"ago", "earlier", "previously"}:
+        return False
+
+    # A compact spoken list can state both terms without a linking
+    # preposition ("X dollars, four years."). Require the immediately
+    # adjacent complete duration, not a fronted temporal clause.
+    if (position == currency_idx + 1
+            and str(words[currency_idx].get("word", "")).rstrip().endswith(",")
+            and (_offer_sentence_end(words[position + 1]) or position + 2 == len(words))):
+        return _complete_adjacent_offer_fragment(words, currency_idx, position + 1)
+
+    connector = position - 1
+    if tokens[position - 3:position] == ["a", "total", "of"]:
+        connector -= 3
+    elif tokens[connector] == "next" and connector > currency_idx + 1 and tokens[connector - 1] == "the":
+        connector -= 2
+    elif tokens[connector] in {"only", "another"}:
+        connector -= 1
+    if (connector > currency_idx + 1 and tokens[connector] == "of"
+            and tokens[connector - 1] in {"term", "duration"}):
+        connector -= 1
+    if connector <= currency_idx or tokens[connector] not in {"for", "over", "across", "lasting", "spanning", "term", "duration"}:
+        return False
+
+    boundaries = [k for k in range(currency_idx, position) if _offer_sentence_end(words[k])]
+    if boundaries:
+        # "An offer of X dollars. For two years." can be a direct elaboration.
+        # Do not use a duration from an independent sentence or a following
+        # fronted phrase ("For two years, the turbine ...") as its term.
+        if (boundaries != [currency_idx] or connector != currency_idx + 1
+                or tokens[connector] not in {"for", "over", "across"}
+                or not (_offer_sentence_end(words[position + 1]) or position + 2 == len(words))):
+            return False
+        return _complete_adjacent_offer_fragment(words, currency_idx, position + 1)
+
+    # A second amount between the matched offer and the duration makes the
+    # association ambiguous. The outer planner may still find a separately
+    # stated offer with its own linked term.
+    middle = tokens[currency_idx + 1:connector]
+    if (any(t in {"offer", "offered", "pounds", "dollars", "euros"}
+            or re.search(r"[£$€]\s*\d", t) for t in middle)
+            or ("or" in middle and any(t in {"million", "billion", "thousand"} for t in middle))):
+        return False
+
+    # A conjunction introducing a new subject can change the topic without a
+    # sentence stop. Keep explicit offer/term continuations and simple action
+    # phrases ("to design and build ... for two years").
+    subjects = {"i", "we", "you", "he", "she", "they", "it", "the", "a", "an",
+                "this", "that", "these", "those", "my", "our", "their"}
+    offer_subjects = {"offer", "deal", "contract", "agreement", "term"}
+    for k in range(currency_idx + 1, connector):
+        if tokens[k] in {"however", "meanwhile", "separately", "whereas"}:
+            return False
+        punctuation = str(words[k - 1].get("word", "")).rstrip().endswith(",")
+        conjunction = tokens[k - 1] in {"and", "but", "while"}
+        if (punctuation or conjunction) and tokens[k] in subjects:
+            if not (tokens[k] in {"the", "this", "that", "our", "their"}
+                    and k + 1 < connector and tokens[k + 1] in offer_subjects):
+                return False
+    return True
+
+
 def plan_offer_terms(words: list[dict[str, Any]], duration: float) -> VoxCalloutEvent | None:
     """Connect a proposed amount and duration in the same spoken offer."""
     tokens = [word["word"].strip(" ,.!?:;").casefold() for word in words]
@@ -392,11 +482,13 @@ def plan_offer_terms(words: list[dict[str, Any]], duration: float) -> VoxCallout
         prefix_words = len(match.group(0).split())
         currency_idx = i + prefix_words - 1
         num_idx = max(i, currency_idx - 2)
-        if currency_idx >= len(words):
+        if currency_idx >= len(words) or any(_offer_sentence_end(w) for w in words[i:currency_idx]):
             continue
         for position in range(currency_idx + 1, min(i + 25, len(tokens) - 1)):
             count = _NUMBER_WORDS.get(tokens[position], tokens[position])
             if not count.isdecimal() or tokens[position + 1] not in {"years", "year", "months", "month", "seasons", "season"}:
+                continue
+            if not _linked_offer_duration(words, tokens, currency_idx, position):
                 continue
             start = float(words[num_idx]["start"])
             reveal = float(words[position]["start"])
