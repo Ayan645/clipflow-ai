@@ -435,16 +435,48 @@ def plan_analytical_pillars(
         "to", "for", "of", "in", "at", "do", "also", "want", "continue", "keep",
         "play", "playing", "need", "have", "still", "can", "will", "never", "always",
     }
+    dangling_tail = {
+        "be", "not", "to", "a", "an", "the", "of", "in", "for", "with", "who",
+        "that", "would", "could", "should", "bro", "like",
+    }
+    question_starters = {"why", "what", "who", "how", "where", "when"}
+    modal_group = {"can", "will"}
+
+    def _lead_predicate(cl_words: list[dict[str, Any]], cl_tokens: list[str]) -> str | None:
+        raw_text = " ".join(str(x.get("word", "")).strip() for x in cl_words).strip()
+        if "?" in raw_text or raw_text.endswith("..."):
+            return None
+        start_idx = 0
+        while start_idx < len(cl_tokens) and cl_tokens[start_idx] in {"and", "but", "so", "like"}:
+            start_idx += 1
+        if start_idx < len(cl_tokens) and cl_tokens[start_idx] in question_starters:
+            return None
+        for tok in cl_tokens[start_idx : start_idx + 3]:
+            if tok in clause_starts:
+                return tok
+        return None
+
     best_parallel: list[dict[str, Any]] = []
     parallel_nodes: list[dict[str, Any]] = []
+    prev_pred: str | None = None
     for cl in clauses:
         cl_tokens = [re.sub(r"[^a-z]", "", str(x["word"]).lower()) for x in cl["words"]]
-        has_parallel = any(t in clause_starts for t in cl_tokens[:6])
-        if not has_parallel:
+        pred = _lead_predicate(cl["words"], cl_tokens)
+        if pred is None:
             if len(parallel_nodes) > len(best_parallel):
                 best_parallel = list(parallel_nodes)
             parallel_nodes = []
+            prev_pred = None
             continue
+        if prev_pred is not None:
+            same_family = (
+                pred == prev_pred
+                or (pred not in modal_group and prev_pred not in modal_group)
+            )
+            if not same_family:
+                if len(parallel_nodes) > len(best_parallel):
+                    best_parallel = list(parallel_nodes)
+                parallel_nodes = []
         if parallel_nodes and cl["start"] - parallel_nodes[-1]["start"] > 10.0:
             if len(parallel_nodes) > len(best_parallel):
                 best_parallel = list(parallel_nodes)
@@ -468,12 +500,20 @@ def plan_analytical_pillars(
             label_words = [cw[0] for cw in chosen]
             node_t = chosen[0][1]
         label = " ".join(label_words).strip()
-        if len(label) >= 4:
+        last_lbl_tok = re.sub(r"[^a-z0-9]", "", label.split()[-1].lower()) if label.split() else ""
+        if len(label) >= 4 and last_lbl_tok not in dangling_tail:
             parallel_nodes.append({"label": label[:26], "start": round(node_t, 3), "end": round(cl["end"], 3)})
+            prev_pred = pred
+        else:
+            if len(parallel_nodes) > len(best_parallel):
+                best_parallel = list(parallel_nodes)
+            parallel_nodes = []
+            prev_pred = None
         if len(parallel_nodes) >= max_pillars:
             if len(parallel_nodes) > len(best_parallel):
                 best_parallel = list(parallel_nodes)
             parallel_nodes = []
+            prev_pred = None
     if len(parallel_nodes) > len(best_parallel):
         best_parallel = list(parallel_nodes)
     parallel_nodes = best_parallel

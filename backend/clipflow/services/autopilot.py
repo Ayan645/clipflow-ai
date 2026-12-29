@@ -213,10 +213,12 @@ class AutopilotService:
         # Preload WAV energy bins + source path once for intelligent Editing Director styling
         energy_bins: list[float] = []
         src_path: Path | None = None
+        src_title: str = ""
         with self.db.session() as session:
             s_obj = session.get(SourceMedia, source_id)
             if s_obj:
                 src_path = Path(s_obj.managed_path) if s_obj.managed_path else None
+                src_title = str(s_obj.title or "")
                 if s_obj.audio_wav_path:
                     energy_bins = compute_wav_energy_bins(Path(s_obj.audio_wav_path), bin_sec=0.5)
 
@@ -262,6 +264,7 @@ class AutopilotService:
                         source_path=src_path,
                         energy_bins=energy_bins,
                         fallback_title=moment.get("suggested_title", ""),
+                        source_title=src_title,
                     )
                     if eff_tpl_id is None:
                         matched_tpl = session.scalar(

@@ -335,10 +335,25 @@ class ClipsQCService:
                     norm_faces = [(fy / max(1, sh_s), (fy + fbh) / max(1, sh_s)) for (_, fy, _, fbh) in faces]
                     has_upper = any((top_n + bot_n) * 0.5 < 0.44 for top_n, bot_n in norm_faces)
                     has_lower = any((top_n + bot_n) * 0.5 > 0.54 for top_n, bot_n in norm_faces)
+                    # Detect actual rendered dual-stack horizontal divider seam near 50% height on full-res frame (outer edges clear of centered captions)
+                    has_split_seam = False
+                    if wide_framing_mode == "dual_stack" or crop_mode in {"auto_podcast_director", "split_screen"}:
+                        seam_y0 = max(0, int(fh * 0.485))
+                        seam_y1 = min(fh, int(fh * 0.515))
+                        edge_w = max(4, fw // 8)
+                        if seam_y1 > seam_y0 and fw > edge_w * 2:
+                            seam_edges = np.concatenate(
+                                [frame[seam_y0:seam_y1, :edge_w], frame[seam_y0:seam_y1, fw - edge_w :]],
+                                axis=1,
+                            )
+                            row_means = seam_edges.mean(axis=(1, 2))
+                            row_stds = seam_edges.std(axis=(1, 2))
+                            has_split_seam = bool(np.any((row_means <= 48.0) & (row_stds <= 20.0)))
                     is_stacked_frame = (
-                        len(norm_faces) >= 2
-                        and has_upper
-                        and has_lower
+                        (
+                            (len(norm_faces) >= 2 and has_upper and has_lower)
+                            or (len(norm_faces) >= 1 and has_split_seam)
+                        )
                         and (wide_framing_mode == "dual_stack" or (wide_framing_mode == "auto" and crop_mode in {"auto_podcast_director", "split_screen"}))
                     )
                     eff_sub_y = 0.48 if is_stacked_frame else sub_y_pct

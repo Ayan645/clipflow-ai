@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+from subprocess import SubprocessError as _SubprocessError
 from typing import Any, Callable
 import wave
 
@@ -1212,7 +1213,7 @@ def analyze_framing_timeline(
             opts = vision.FaceLandmarkerOptions(
                 base_options=mp_tasks.BaseOptions(model_asset_path=str(lm_path)),
                 running_mode=vision.RunningMode.IMAGE,
-                num_faces=4,
+                num_faces=6,
                 min_face_detection_confidence=0.45,
                 min_face_presence_confidence=0.45,
                 output_face_blendshapes=True,
@@ -1299,9 +1300,16 @@ def analyze_framing_timeline(
                 mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
                 res = landmarker.detect(mp_img)
                 # A wide studio camera can make each face too small for the detector.
-                # Inspect its two halves at higher resolution only when the whole-frame pass missed a guest.
-                if crop_mode == "auto_podcast_director" and fw > 1.4 * fh and len(res.face_landmarks) < 2:
-                    existing = [np.mean([point.x for point in face]) for face in res.face_landmarks]
+                # Inspect tiles at higher resolution when the whole-frame pass missed guests
+                # or saw only two widely separated edge speakers across a group sofa.
+                wide_pair_xs = sorted(float(np.mean([p.x for p in f])) for f in res.face_landmarks)
+                has_wide_center_gap = (
+                    len(wide_pair_xs) == 2 and (wide_pair_xs[1] - wide_pair_xs[0]) >= 0.45
+                )
+                if crop_mode == "auto_podcast_director" and fw > 1.4 * fh and (
+                    len(res.face_landmarks) < 2 or has_wide_center_gap
+                ):
+                    existing = list(wide_pair_xs)
                     hi_scale = min(1.0, 1280.0 / max(1, fw))
                     rgb_hi = (
                         cv2.cvtColor(
@@ -1312,7 +1320,12 @@ def analyze_framing_timeline(
                         else cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                     )
                     hi_w = rgb_hi.shape[1]
-                    for left, right in ((0, hi_w // 2), (hi_w // 2, hi_w)):
+                    tile_ranges = (
+                        ((hi_w // 5, (4 * hi_w) // 5),)
+                        if has_wide_center_gap
+                        else ((0, hi_w // 2), (hi_w // 2, hi_w))
+                    )
+                    for left, right in tile_ranges:
                         tile = np.ascontiguousarray(rgb_hi[:, left:right])
                         local = landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=tile))
                         for index, face in enumerate(local.face_landmarks):
@@ -2954,7 +2967,40 @@ class EditorService:
                 else ""
             )
             if loudnorm_enabled and out_duration >= 2.5:
-                audio_filters.append(f"{last_label}loudnorm=I=-14:TP=-1.5:LRA=11{tail_fade},alimiter=limit=0.84:attack=5:release=50:level=false:latency=true[aout]")
+                # Two-pass measured linear loudnorm keeps heterogeneous clips at -14 LUFS instead of dynamic single-pass drift
+                ln_filter = f"{last_label}loudnorm=I=-14:TP=-1.5:LRA=11"
+                meas_filters = [*audio_filters, f"{ln_filter}:print_format=json[ameas]"]
+                meas_cmd = [
+                    ffmpeg, "-v", "info", "-y", "-ss", f"{trim_start:.4f}",
+                    "-t", f"{trim_end-trim_start:.4f}", "-i", str(video_path),
+                    *extra_audio_inputs,
+                    "-filter_complex", ";".join(meas_filters),
+                    "-map", "[ameas]", "-vn", "-f", "null", "-",
+                ]
+                ln_params = ""
+                try:
+                    mproc = subprocess.run(meas_cmd, env=child_env, capture_output=True, text=True, timeout=180)
+                    stderr_txt = getattr(mproc, "stderr", None) or ""
+                    if mproc.returncode == 0 and stderr_txt:
+                        j_start = stderr_txt.rfind("{")
+                        j_end = stderr_txt.rfind("}")
+                        if 0 <= j_start < j_end:
+                            stats = json.loads(stderr_txt[j_start : j_end + 1])
+                            vals = [
+                                float(stats.get(k))
+                                for k in ("input_i", "input_lra", "input_tp", "input_thresh", "target_offset")
+                            ]
+                            if all(np.isfinite(v) for v in vals) and vals[0] > -65.0:
+                                ln_params = (
+                                    f":measured_I={vals[0]:.2f}:measured_LRA={vals[1]:.2f}"
+                                    f":measured_TP={vals[2]:.2f}:measured_thresh={vals[3]:.2f}"
+                                    f":offset={vals[4]:.2f}:linear=true"
+                                )
+                except (_SubprocessError, OSError, json.JSONDecodeError, ValueError, TypeError):
+                    ln_params = ""
+                audio_filters.append(
+                    f"{ln_filter}{ln_params}{tail_fade},alimiter=limit=0.84:attack=5:release=50:level=false:latency=true[aout]"
+                )
             else:
                 audio_filters.append(f"{last_label}anull{tail_fade},alimiter=limit=0.89:attack=5:release=50:level=false:latency=true[aout]")
 
