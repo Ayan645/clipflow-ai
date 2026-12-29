@@ -1604,3 +1604,203 @@ def test_moments_and_director_do_not_truncate_long_runon_sentence_into_filler_ho
         assert dec.hook_style == "none"
 
 
+def test_director_routes_visual_multispeaker_podcast_away_from_streamer_reaction(tmp_path, monkeypatch):
+    import cv2
+    import numpy as np
+    from clipflow.db.models import MomentCandidate
+    from clipflow.services.director import EditingDirector, detect_multispeaker_conversation
+
+    assert detect_multispeaker_conversation(Path("")) is False
+
+    vid = tmp_path / "session_clip_01.mp4"
+    vw = cv2.VideoWriter(str(vid), cv2.VideoWriter_fourcc(*"mp4v"), 4.0, (640, 360))
+    frame = np.full((360, 640, 3), 24, dtype=np.uint8)
+    for _ in range(16):
+        vw.write(frame)
+    vw.release()
+
+    class _FakeCascade:
+        def __init__(self, path: str):
+            self._is_frontal = "frontal" in path
+
+        def empty(self) -> bool:
+            return False
+
+        def detectMultiScale(self, gray, **_kwargs):
+            if not self._is_frontal:
+                return []
+            h, w = gray.shape[:2]
+            return np.array([
+                [int(w * 0.14), int(h * 0.30), int(w * 0.10), int(h * 0.14)],
+                [int(w * 0.72), int(h * 0.30), int(w * 0.10), int(h * 0.14)],
+            ])
+
+    monkeypatch.setattr("clipflow.services.director.cv2.CascadeClassifier", _FakeCascade)
+    assert detect_multispeaker_conversation(vid, start_sec=0.0, end_sec=4.0) is True
+
+    m = MomentCandidate(
+        source_id=1,
+        start_sec=0.0,
+        end_sec=4.0,
+        duration_sec=4.0,
+        category="streamer_reaction",
+        verbatim_transcript="Wait did you really bring that to the table?",
+    )
+    bins = [0.10] * 4 + [0.85, 0.90] + [0.12] * 4
+    dec = EditingDirector().direct_clip(
+        campaign=None,
+        moment=m,
+        source_path=vid,
+        energy_bins=bins,
+        source_title="Session Clip 01",
+    )
+    assert dec.subtitle_style == "studio_podcast"
+    assert dec.framing_mode == "auto_podcast_director"
+    assert dec.effects.film_burn_intensity == 0.0
+    assert dec.sound.sound_design_enabled is False
+
+
+def test_compose_podcast_keeps_three_plus_speakers_uncropped():
+    import numpy as np
+    from clipflow.core.podcast_canvas import compose_podcast
+    from clipflow.core.podcast_director import PodcastShot
+
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    frame[:, 30:110] = (20, 40, 230)    # Left guest (red)
+    frame[:, 280:360] = (20, 230, 40)   # Middle guest (green)
+    frame[:, 530:610] = (230, 40, 20)   # Right guest (blue)
+    plan = {
+        "banner": {"detected": False, "banner_top_pct": 1.0},
+        "face_centers": [(0.11, 0.45, 0.16), (0.89, 0.45, 0.16)],
+        "speaker_samples": [
+            (0.5, True, [(0.11, 0.45, 0.16, 0.02), (0.50, 0.45, 0.16, 0.02), (0.89, 0.45, 0.16, 0.02)]),
+        ],
+    }
+    shot = PodcastShot(0.0, 4.0, "wide_twoshot", 0.5, 1.0, 1.0, 1.0, "wide group")
+
+    dual_out = compose_podcast(frame, plan, shot, 270, 480, t_out=0.5, wide_framing_mode="dual_stack")
+    mid_band = dual_out[200:220]
+    assert np.any(mid_band[:, :, 2] > 150)
+    assert np.any(mid_band[:, :, 1] > 150)
+    assert np.any(mid_band[:, :, 0] > 150)
+
+    stage_out = compose_podcast(frame, plan, shot, 270, 480, t_out=0.5, wide_framing_mode="editorial_stage")
+    stage_mid = stage_out[200:220]
+    assert np.any(stage_mid[:, :, 2] > 150)
+    assert np.any(stage_mid[:, :, 1] > 150)
+    assert np.any(stage_mid[:, :, 0] > 150)
+
+
+def test_analytical_pillars_reject_casual_chatter_and_depth_title_skips_opening_title():
+    from clipflow.core.dialogue_direction import plan_editorial_events
+    from clipflow.core.graphics_timeline import GraphicsTimeline
+    from clipflow.core.vox_graphics import plan_analytical_pillars
+
+    chatter_a = [
+        {"word": w, "start": i * 0.35, "end": i * 0.35 + 0.25}
+        for i, w in enumerate("Find someone who can try and get me one pair of shoes. Social bed will be available.".split())
+    ]
+    assert plan_analytical_pillars(chatter_a, duration=12.0) == []
+
+    chatter_b = [
+        {"word": w, "start": i * 0.35, "end": i * 0.35 + 0.25}
+        for i, w in enumerate("I have a place, I have an auditorium bro. Like, why would I not have a...".split())
+    ]
+    assert plan_analytical_pillars(chatter_b, duration=12.0) == []
+
+    words = [
+        {"word": "WAIT", "start": 1.0, "end": 1.4},
+        {"word": "today.", "start": 1.5, "end": 1.9},
+        {"word": "NEVER", "start": 3.5, "end": 3.9},
+        {"word": "forget", "start": 4.0, "end": 4.4},
+    ]
+    tl = GraphicsTimeline(
+        plate_duration_sec=8.0,
+        hook_text="Opening Context",
+        hook_style="animated_headline",
+        hook_duration_sec=2.5,
+        captions_override=words,
+    )
+    events = plan_editorial_events(tl)
+    depth_evs = [ev for ev in events if ev.kind == "depth_title"]
+    assert len(depth_evs) == 1
+    assert depth_evs[0].decision == "NEVER"
+    assert depth_evs[0].start >= 2.5
+
+
+def test_qc_recognizes_dual_stack_outer_seam_and_two_pass_loudnorm_hits_target(container, tmp_path, monkeypatch):
+    import re
+    import subprocess
+    import cv2
+    import numpy as np
+    from clipflow.core.hardware import detect_hardware
+
+    ffmpeg = detect_hardware().ffmpeg_path
+    assert ffmpeg
+
+    dyn_vid = tmp_path / "dynamic_loud.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=0x182230:s=640x360:r=24:d=6.5",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=6.5",
+            "-af", "volume='if(lt(t,2.0),0.55,0.25)':eval=frame",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            str(dyn_vid),
+        ],
+        check=True,
+    )
+    ing = container.ingestion.ingest_local_file(dyn_vid, permission_verified=True)
+    clip = container.editor.create_clip_from_moment(
+        source_id=ing["source"]["id"],
+        title="Dynamic Loudness Target",
+        trim_start_sec=0.0,
+        trim_end_sec=6.2,
+        crop_mode="single_speaker",
+        hook_style="none",
+    )
+    rendered = container.editor.render_clip(clip["id"], quality="draft")
+    ebur = subprocess.run(
+        [ffmpeg, "-hide_banner", "-nostats", "-i", rendered["output_video_path"], "-af", "ebur128=peak=true", "-f", "null", "-"],
+        capture_output=True, text=True, check=True,
+    )
+    matches = re.findall(r"I:\s*(-?\d+(?:\.\d+)?)\s*LUFS", ebur.stderr)
+    assert matches
+    assert -15.0 <= float(matches[-1]) <= -13.0
+
+    stacked_mp4 = tmp_path / "stacked_seam.mp4"
+    vw = cv2.VideoWriter(str(stacked_mp4), cv2.VideoWriter_fourcc(*"mp4v"), 12.0, (540, 960))
+    frame = np.full((960, 540, 3), 210, dtype=np.uint8)
+    frame[478:482, :] = (32, 29, 26)
+    vw.write(frame)
+    for _ in range(17):
+        vw.write(frame)
+    vw.release()
+    muxed_mp4 = tmp_path / "stacked_seam_mux.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-v", "error", "-i", str(stacked_mp4),
+            "-f", "lavfi", "-i", "sine=frequency=320:sample_rate=48000:duration=1.5",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(muxed_mp4),
+        ],
+        check=True,
+    )
+    with container.db.session() as session:
+        from clipflow.db.models import Clip
+        c_row = session.get(Clip, clip["id"])
+        c_row.output_video_path = str(muxed_mp4)
+        c_row.crop_mode = "auto_podcast_director"
+        c_row.style_overrides_json = json.dumps({"subtitle_style": "studio_podcast", "wide_framing_mode": "dual_stack"})
+
+    class _LowerOnlyHaar:
+        def empty(self): return False
+        def detectMultiScale(self, gray, *_a, **_k):
+            sh, sw = gray.shape[:2]
+            return np.array([[int(sw * 0.35), int(sh * 0.64), int(sw * 0.30), int(sh * 0.16)]])
+
+    monkeypatch.setattr("clipflow.services.qc.cv2.CascadeClassifier", lambda *_: _LowerOnlyHaar())
+    qc_res = container.qc.inspect_clip(clip["id"])
+    assert not any(i["code"] == "face_caption_overlap" for i in qc_res["issues"])
+
+
+

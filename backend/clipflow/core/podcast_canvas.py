@@ -147,7 +147,7 @@ def compose_podcast(
 
     has_two_live = (
         eff_live is not None
-        and len(eff_live) >= 2
+        and len(eff_live) == 2
         and min(face[2] for face in eff_live) >= 0.12
         and (eff_live[-1][0] - eff_live[0][0]) >= 0.20
     )
@@ -164,17 +164,22 @@ def compose_podcast(
         stage_y1 = min(main_h, stage_y0 + stage_h)
         stage_h = max(2, stage_y1 - stage_y0)
         usable_src_h = max(1, round(h * top))
-        faces_ref = eff_live if (eff_live and len(eff_live) >= 1) else clip_faces
+        span_faces = [f for f in (live_faces or ()) if float(f[2]) >= 0.065]
+        faces_ref = span_faces if len(span_faces) >= 2 else (eff_live if (eff_live and len(eff_live) >= 1) else clip_faces)
         if len(faces_ref) >= 2:
             span_x0 = max(0.0, min(float(f[0]) for f in faces_ref) - 0.14)
             span_x1 = min(1.0, max(float(f[0]) for f in faces_ref) + 0.14)
-            target_frac = max(0.82, min(0.98, span_x1 - span_x0))
-            mid_cx = 0.5 * (span_x0 + span_x1)
+            if len(faces_ref) >= 3 or (span_x1 - span_x0) >= 0.70:
+                target_frac = 1.0
+                mid_cx = 0.5
+            else:
+                target_frac = max(0.82, min(0.98, span_x1 - span_x0))
+                mid_cx = 0.5 * (span_x0 + span_x1)
         elif len(faces_ref) == 1:
             target_frac = 0.82
             mid_cx = max(0.41, min(0.59, float(faces_ref[0][0])))
         else:
-            target_frac = 0.82
+            target_frac = 1.0
             mid_cx = 0.5
         crop_w = max(2, min(w, round(target_frac * w)))
         crop_h = max(2, round(crop_w * (stage_h / max(1, width))))

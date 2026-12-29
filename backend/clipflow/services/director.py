@@ -59,6 +59,72 @@ def infer_content_category(
     return "general"
 
 
+def detect_multispeaker_conversation(
+    source_path: Path | None,
+    *,
+    start_sec: float = 0.0,
+    end_sec: float = 30.0,
+    max_samples: int = 8,
+) -> bool:
+    """Detect whether a landscape video window features multiple people conversing simultaneously."""
+    if source_path is None or not source_path.is_file():
+        return False
+    haar_xml = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+    if not haar_xml.exists():
+        haar_xml = Path(cv2.__file__).parent / "data" / "haarcascade_frontalface_default.xml"
+    prof_xml = Path(cv2.data.haarcascades) / "haarcascade_profileface.xml"
+    if not prof_xml.exists():
+        prof_xml = Path(cv2.__file__).parent / "data" / "haarcascade_profileface.xml"
+    haar = cv2.CascadeClassifier(str(haar_xml)) if haar_xml.exists() else None
+    prof = cv2.CascadeClassifier(str(prof_xml)) if prof_xml.exists() else None
+    if (haar is None or haar.empty()) and (prof is None or prof.empty()):
+        return False
+
+    cap = cv2.VideoCapture(str(source_path))
+    if not cap.isOpened():
+        return False
+    try:
+        dur = max(1.0, float(end_sec) - float(start_sec))
+        pad = min(1.0, dur * 0.08)
+        sample_ts = np.linspace(float(start_sec) + pad, max(float(start_sec) + pad, float(end_sec) - pad), max_samples)
+        multi_frames = 0
+        for ts in sample_ts:
+            cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, float(ts)) * 1000.0)
+            ok, frame = cap.read()
+            if not ok or frame is None or frame.ndim != 3:
+                continue
+            h, w = frame.shape[:2]
+            if w <= int(h * 1.2) or min(h, w) < 120:
+                continue
+            hw = min(w, 800)
+            hh = max(2, int(round(h * hw / max(1, w))))
+            gray = cv2.cvtColor(cv2.resize(frame, (hw, hh), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+            min_sz = max(24, hw // 28)
+            detections: list[tuple[int, int, int, int]] = []
+            if haar is not None and not haar.empty():
+                detections.extend(haar.detectMultiScale(gray, scaleFactor=1.08, minNeighbors=5, minSize=(min_sz, min_sz)))
+            if prof is not None and not prof.empty():
+                detections.extend(prof.detectMultiScale(gray, scaleFactor=1.08, minNeighbors=5, minSize=(min_sz, min_sz)))
+                for (fx, fy, fbw, fbh) in prof.detectMultiScale(cv2.flip(gray, 1), scaleFactor=1.08, minNeighbors=5, minSize=(min_sz, min_sz)):
+                    detections.append((hw - fx - fbw, fy, fbw, fbh))
+            boxes: list[tuple[float, float]] = []
+            for (fx, fy, fbw, fbh) in detections:
+                cx = (fx + fbw * 0.5) / max(1, hw)
+                cy = (fy + fbh * 0.5) / max(1, hh)
+                fw_n = fbw / max(1, hw)
+                fh_n = fbh / max(1, hh)
+                if cy <= 0.72 and fh_n >= 0.075 and (fw_n * fh_n) >= 0.005:
+                    if all(abs(cx - ox) > 0.14 for ox, _ in boxes):
+                        boxes.append((float(cx), float(fh_n)))
+            if len(boxes) >= 2 and (max(b[0] for b in boxes) - min(b[0] for b in boxes)) >= 0.20:
+                multi_frames += 1
+                if multi_frames >= 2:
+                    return True
+        return False
+    finally:
+        cap.release()
+
+
 def detect_already_edited_promo(
     source_path: Path | None,
     *,
@@ -293,6 +359,7 @@ class EditingDirector:
         source_path: Path | None = None,
         energy_bins: list[float] | None = None,
         fallback_title: str = "",
+        source_title: str = "",
     ) -> DirectorDecision:
         """Pick context-aware look & pacing while keeping campaign rules supreme."""
         notes: list[str] = []
@@ -319,6 +386,13 @@ class EditingDirector:
         is_promo, promo_reason = detect_already_edited_promo(
             source_path, start_sec=start_s, end_sec=end_s, scene_cuts=scene_cuts
         )
+        if cat == "general" and not is_promo:
+            src_cat = infer_content_category(source_title or (source_path.stem if source_path else ""))
+            if src_cat in {"podcast", "interview"}:
+                cat = src_cat
+            elif detect_multispeaker_conversation(source_path, start_sec=start_s, end_sec=end_s):
+                cat = "podcast"
+                notes.append("Visual multi-speaker framing detected: using studio podcast direction")
 
         # Compute vocal excitement / reaction spike ratio
         crest_ratio = 1.0
