@@ -1150,6 +1150,23 @@ def _frame_has_face_guard(frame: np.ndarray, haar_cascade: Any | None) -> bool:
     return len(faces) > 0
 
 
+def _is_plausible_landscape_haar_face(
+    cx: float,
+    cy: float,
+    fw_n: float,
+    fh_n: float,
+    frame_w: int,
+    frame_h: int,
+) -> bool:
+    """Filter clothing prints, jersey numbers, hands, and lower-banner Haar false positives."""
+    if fh_n < 0.085 or fh_n > 0.42 or fw_n > 0.35 or (fw_n * fh_n) < 0.006:
+        return False
+    if cy > 0.64:
+        return False
+    pix_aspect = (fw_n * max(1, frame_w)) / max(1.0, fh_n * max(1, frame_h))
+    return 0.60 <= pix_aspect <= 1.65
+
+
 def analyze_framing_timeline(
     video_path: Path,
     keep_segments: list[KeepSegment],
@@ -1248,6 +1265,7 @@ def analyze_framing_timeline(
     lb_frames: list[np.ndarray] = []
     lb_stride = max(1, n_samples // 16)
     raw_targets: list[tuple[float, float | None, tuple[float, float] | None]] = []
+    haar_only_flags: list[bool] = []
     corner_face_boxes: list[tuple[float, float, float, float]] = []
     # Tracked face identities: list of (track_id, last_cx, last_lip_gap)
     prev_tracks: list[tuple[int, float, float]] = []
@@ -1306,11 +1324,16 @@ def analyze_framing_timeline(
                 has_wide_center_gap = (
                     len(wide_pair_xs) == 2 and (wide_pair_xs[1] - wide_pair_xs[0]) >= 0.45
                 )
-                if crop_mode == "auto_podcast_director" and fw > 1.4 * fh and (
+                need_hi_podcast = crop_mode == "auto_podcast_director" and (
                     len(res.face_landmarks) < 2 or has_wide_center_gap
-                ):
+                )
+                need_hi_single = (
+                    crop_mode in {"auto_active_speaker", "auto_layout", "single_speaker"}
+                    and len(res.face_landmarks) == 0
+                )
+                if fw > 1.4 * fh and (need_hi_podcast or need_hi_single):
                     existing = list(wide_pair_xs)
-                    hi_scale = min(1.0, 1280.0 / max(1, fw))
+                    hi_scale = min(1.0, (1280.0 if need_hi_podcast else 960.0) / max(1, fw))
                     rgb_hi = (
                         cv2.cvtColor(
                             cv2.resize(frame, (int(fw * hi_scale), max(2, int(fh * hi_scale))), interpolation=cv2.INTER_AREA),
@@ -1321,9 +1344,13 @@ def analyze_framing_timeline(
                     )
                     hi_w = rgb_hi.shape[1]
                     tile_ranges = (
-                        ((hi_w // 5, (4 * hi_w) // 5),)
-                        if has_wide_center_gap
-                        else ((0, hi_w // 2), (hi_w // 2, hi_w))
+                        ((0, hi_w),)
+                        if need_hi_single
+                        else (
+                            ((hi_w // 5, (4 * hi_w) // 5),)
+                            if has_wide_center_gap
+                            else ((0, hi_w // 2), (hi_w // 2, hi_w))
+                        )
                     )
                     for left, right in tile_ranges:
                         tile = np.ascontiguousarray(rgb_hi[:, left:right])
@@ -1335,7 +1362,8 @@ def analyze_framing_timeline(
                             if all(abs(center - other) > 0.09 for other in existing):
                                 existing.append(center)
                                 res.face_landmarks.append(face)
-                                res.face_blendshapes.append(local.face_blendshapes[index])
+                                if hasattr(res, "face_blendshapes") and getattr(local, "face_blendshapes", None) and index < len(local.face_blendshapes):
+                                    res.face_blendshapes.append(local.face_blendshapes[index])
                 candidates_frame: list[tuple[int, float, float, float]] = []  # (tid, cx, lip_gap, score)
                 updated_tracks: list[tuple[int, float, float]] = []
                 used_prev: set[int] = set()
@@ -1449,6 +1477,7 @@ def analyze_framing_timeline(
                 if len(det_xs) >= 2 and (det_xs[-1] - det_xs[0]) >= 0.22:
                     detected_pair = (det_xs[0], det_xs[-1])
 
+            mp_detected_cx = detected_cx is not None
             if (
                 crop_mode in {"auto_podcast_director", "auto_active_speaker", "auto_layout", "single_speaker"}
                 and fw > 1.4 * fh
@@ -1464,12 +1493,12 @@ def analyze_framing_timeline(
                 min_sz = max(32, hi_w // 26)
                 cand_haar: list[tuple[int, int, int, int]] = []
                 if haar is not None and not (hasattr(haar, "empty") and haar.empty()):
-                    for (fx, fy, fbw, fbh) in haar.detectMultiScale(gray_hi, scaleFactor=1.08, minNeighbors=4, minSize=(min_sz, min_sz)):
+                    for (fx, fy, fbw, fbh) in haar.detectMultiScale(gray_hi, scaleFactor=1.08, minNeighbors=5, minSize=(min_sz, min_sz)):
                         cand_haar.append((int(fx), int(fy), int(fbw), int(fbh)))
                 if haar_profile is not None and not (hasattr(haar_profile, "empty") and haar_profile.empty()):
-                    for (fx, fy, fbw, fbh) in haar_profile.detectMultiScale(gray_hi, scaleFactor=1.08, minNeighbors=4, minSize=(min_sz, min_sz)):
+                    for (fx, fy, fbw, fbh) in haar_profile.detectMultiScale(gray_hi, scaleFactor=1.08, minNeighbors=5, minSize=(min_sz, min_sz)):
                         cand_haar.append((int(fx), int(fy), int(fbw), int(fbh)))
-                    for (fx, fy, fbw, fbh) in haar_profile.detectMultiScale(cv2.flip(gray_hi, 1), scaleFactor=1.08, minNeighbors=4, minSize=(min_sz, min_sz)):
+                    for (fx, fy, fbw, fbh) in haar_profile.detectMultiScale(cv2.flip(gray_hi, 1), scaleFactor=1.08, minNeighbors=5, minSize=(min_sz, min_sz)):
                         cand_haar.append((int(hi_w - fx - fbw), int(fy), int(fbw), int(fbh)))
                 existing_xs = [f[0] for f in measured_faces]
                 for (fx, fy, fbw, fbh) in cand_haar:
@@ -1477,7 +1506,7 @@ def analyze_framing_timeline(
                     cy = (fy + fbh * 0.5) / max(1, hi_h)
                     fw_n = fbw / max(1, hi_w)
                     fh_n = fbh / max(1, hi_h)
-                    if fh_n < 0.085 or (fw_n * fh_n) < 0.006:
+                    if not _is_plausible_landscape_haar_face(cx, cy, fw_n, fh_n, hi_w, hi_h):
                         continue
                     if not all(abs(cx - ox) > 0.14 for ox in existing_xs):
                         continue
@@ -1515,7 +1544,7 @@ def analyze_framing_timeline(
                 if sw < analysis_width:
                     gray = cv2.resize(gray, (analysis_width, max(2, sh * analysis_width // sw)))
                 sh, sw = gray.shape
-                faces = haar.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(20, 20))
+                faces = haar.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(24, 24))
                 best_score = -1.0
                 haar_xs: list[float] = []
                 for (fx, fy, fbw, fbh) in faces:
@@ -1524,7 +1553,10 @@ def analyze_framing_timeline(
                     fw_n = fbw / max(1, sw)
                     fh_n = fbh / max(1, sh)
                     area = fw_n * fh_n
-                    if fh_n < 0.085 or area < 0.006:
+                    if fw > 1.4 * fh:
+                        if not _is_plausible_landscape_haar_face(cx, cy, fw_n, fh_n, sw, sh):
+                            continue
+                    elif fh_n < 0.085 or area < 0.006:
                         continue
                     haar_xs.append(float(cx))
                     if area <= 0.09 and (cx < 0.34 or cx > 0.66) and (cy < 0.38 or cy > 0.62):
@@ -1554,6 +1586,7 @@ def analyze_framing_timeline(
                 detected_cx = max(0.0, min(1.0, detected_cx + crop_x_bias * 0.25))
             speaker_samples.append((t_out, speech_active if wav_path and wav_path.exists() else None, sorted(measured_faces)))
             raw_targets.append((src_t, detected_cx, detected_pair))
+            haar_only_flags.append((detected_cx is not None) and (not mp_detected_cx))
 
         # Recover tilted/laughing faces on reaction shots where the primary pass found zero faces
         missed_shots: dict[int, list[int]] = {}
@@ -1615,6 +1648,7 @@ def analyze_framing_timeline(
             if found is not None:
                 f_cx = max(0.0, min(1.0, found[0] + crop_x_bias * 0.25))
                 raw_targets[idx_s] = (src_t_m, f_cx, pair_m)
+                haar_only_flags[idx_s] = False
                 if idx_s < len(speaker_samples):
                     t_m, sp_m, faces_m = speaker_samples[idx_s]
                     speaker_samples[idx_s] = (t_m, sp_m, sorted(list(faces_m) + [(found[0], found[1], found[2], 0.0)]))
@@ -1679,22 +1713,46 @@ def analyze_framing_timeline(
     max_step = max(0.03, 0.22 * dt)
 
     has_any_face = any(cx is not None for _, cx, _ in raw_targets)
+    haar_jump_cx: float | None = None
+    haar_jump_streak = 0
     for idx_t, (src_t, target_cx, pair) in enumerate(raw_targets):
         crossed_cut = idx_t > 0 and any(prev_src_t < cut <= src_t for cut in scene_cuts)
         eff_target_cx = target_cx
+        is_haar_only = haar_only_flags[idx_t] if idx_t < len(haar_only_flags) else False
         if crossed_cut and eff_target_cx is None and idx_t < len(shot_ids):
             cur_sid = shot_ids[idx_t]
             eff_target_cx = next(
                 (raw_targets[j][1] for j in range(idx_t + 1, len(raw_targets)) if shot_ids[j] == cur_sid and raw_targets[j][1] is not None),
                 None,
             )
+            is_haar_only = False
         if eff_target_cx is not None:
             if crossed_cut:
                 current_cx = eff_target_cx
+                haar_jump_cx = None
+                haar_jump_streak = 0
+            elif is_haar_only and abs(eff_target_cx - current_cx) > 0.24:
+                if haar_jump_cx is not None and abs(eff_target_cx - haar_jump_cx) <= 0.16:
+                    haar_jump_streak += 1
+                else:
+                    haar_jump_cx = eff_target_cx
+                    haar_jump_streak = 1
+                if haar_jump_streak >= 2:
+                    current_cx = eff_target_cx
+                    haar_jump_cx = None
+                    haar_jump_streak = 0
             elif abs(eff_target_cx - current_cx) > 0.02:
-                delta = smoothing_alpha * (eff_target_cx - current_cx)
-                delta = max(-max_step, min(max_step, delta))
-                current_cx = current_cx + delta
+                haar_jump_cx = None
+                haar_jump_streak = 0
+                gap = abs(eff_target_cx - current_cx)
+                if not is_haar_only and gap >= 0.28:
+                    current_cx = eff_target_cx
+                else:
+                    eff_alpha = max(smoothing_alpha, 0.32) if (not is_haar_only and gap >= 0.12) else smoothing_alpha
+                    eff_step = max(max_step, 0.38 * dt) if (not is_haar_only and gap >= 0.12) else max_step
+                    delta = eff_alpha * (eff_target_cx - current_cx)
+                    delta = max(-eff_step, min(eff_step, delta))
+                    current_cx = current_cx + delta
         elif not has_any_face:
             current_cx = current_cx + (smoothing_alpha * 0.25) * (default_cx - current_cx)
 

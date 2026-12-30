@@ -987,7 +987,12 @@ def render_editorial_subtitle_strip(
 
     # Adaptive contrast scrim or tactile Vox paper note backing when appropriate
     is_vox = style == "vox_editorial"
-    needs_scrim = is_vox or style in {"minimal_bar", "gaming"} or (auto_contrast and bg_luminance >= 148.0 and len(chunk_words) > 1)
+    needs_scrim = (
+        is_vox
+        or style in {"minimal_bar", "gaming"}
+        or (auto_contrast and bg_luminance >= 148.0 and len(chunk_words) > 1)
+        or (auto_contrast and bg_luminance >= 158.0 and style == "streamer_reaction")
+    )
     if needs_scrim:
         pad_x = max(16, int(round((36 if is_vox else 32) * scale_factor)))
         pad_top = max(12, int(round((22 if is_vox else 20) * scale_factor)))
