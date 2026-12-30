@@ -1803,4 +1803,146 @@ def test_qc_recognizes_dual_stack_outer_seam_and_two_pass_loudnorm_hits_target(c
     assert not any(i["code"] == "face_caption_overlap" for i in qc_res["issues"])
 
 
+def test_analyze_framing_timeline_ignores_chest_haar_false_positives_and_recovers_wide_mp(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from mediapipe.tasks.python import vision
+    from clipflow.services import editor
+
+    vid = tmp_path / "irl_wide_chest_print.mp4"
+    writer = cv2.VideoWriter(str(vid), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (960, 540))
+    assert writer.isOpened()
+    try:
+        for idx in range(20):
+            frame = np.full((540, 960, 3), (40 + (idx % 5), 50, 60), dtype=np.uint8)
+            writer.write(frame)
+    finally:
+        writer.release()
+
+    def _lm(cx: float):
+        return [SimpleNamespace(x=cx + dx, y=0.30 + dy) for dx in (-0.04, 0.04) for dy in (-0.06, 0.06)]
+
+    class WideRecoverLM:
+        def detect(self, mp_img):
+            w = mp_img.numpy_view().shape[1]
+            if w <= 500:
+                return SimpleNamespace(face_landmarks=[], face_blendshapes=[])
+            return SimpleNamespace(face_landmarks=[_lm(0.20)], face_blendshapes=[[]])
+
+        def close(self):
+            pass
+
+    class ChestArtifactCascade:
+        def empty(self):
+            return False
+
+        def detectMultiScale(self, gray, *_a, **_kw):
+            h, w = gray.shape[:2]
+            return np.array([[int(w * 0.62), int(h * 0.62), int(w * 0.16), int(h * 0.24)]])
+
+    monkeypatch.setattr(editor, "_ensure_mediapipe_model", lambda *a, **kw: tmp_path / "stub.task")
+    monkeypatch.setattr(vision.FaceLandmarker, "create_from_options", lambda _opts: WideRecoverLM())
+    monkeypatch.setattr(editor.cv2, "CascadeClassifier", lambda *_a: ChestArtifactCascade())
+
+    res = editor.analyze_framing_timeline(
+        vid,
+        [editor.KeepSegment(0.0, 1.8, 0.0, 1.8)],
+        [],
+        tmp_path,
+        crop_mode="single_speaker",
+        sample_fps=3.0,
+    )
+    assert all(res["face_present_samples"])
+    assert all(cx < 0.26 for cx in res["cx_samples"])
+
+
+def test_qc_rejects_jersey_badge_haar_false_positives(container, tmp_path, monkeypatch):
+    import subprocess
+    from clipflow.db.models import Clip
+    from clipflow.core.hardware import detect_hardware
+
+    ffmpeg = detect_hardware("auto").ffmpeg_path
+    vid = tmp_path / "jersey_badge.mp4"
+    vw = cv2.VideoWriter(str(vid), cv2.VideoWriter_fourcc(*"mp4v"), 12.0, (540, 960))
+    frame = np.full((960, 540, 3), (180, 120, 40), dtype=np.uint8)
+    for _ in range(18):
+        vw.write(frame)
+    vw.release()
+    muxed = tmp_path / "jersey_badge_mux.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-v", "error", "-i", str(vid),
+            "-f", "lavfi", "-i", "sine=frequency=320:sample_rate=48000:duration=1.5",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(muxed),
+        ],
+        check=True,
+    )
+    src_id = container.ingestion.ingest_local_file(muxed, permission_verified=True)["source"]["id"]
+    with container.db.session() as session:
+        clip = Clip(
+            source_id=src_id,
+            title="Jersey QC",
+            trim_start_sec=0.0,
+            trim_end_sec=1.5,
+            crop_mode="single_speaker",
+            hook_style="none",
+            render_status="completed",
+            output_video_path=str(muxed),
+            style_overrides_json=json.dumps({"subtitle_style": "streamer_reaction"}),
+        )
+        session.add(clip)
+        session.flush()
+        cid = clip.id
+
+    class TinyJerseyBadgeHaar:
+        def empty(self):
+            return False
+
+        def detectMultiScale(self, gray, *_a, **_k):
+            sh, sw = gray.shape[:2]
+            return np.array([[int(sw * 0.05), int(sh * 0.69), int(sw * 0.17), int(sh * 0.098)]])
+
+    monkeypatch.setattr("clipflow.services.qc.cv2.CascadeClassifier", lambda *_: TinyJerseyBadgeHaar())
+    qc_res = container.qc.inspect_clip(cid)
+    assert not any(i["code"] == "face_caption_overlap" for i in qc_res["issues"])
+
+
+def test_extract_behind_subject_anchor_excludes_profanity_and_filler_exclamations():
+    from clipflow.core.vox_graphics import extract_behind_subject_anchor
+
+    bad_words = [
+        {"word": "Alright", "start": 0.2, "end": 0.6},
+        {"word": "shit!", "start": 1.2, "end": 1.7},
+        {"word": "yeah!", "start": 2.1, "end": 2.5},
+        {"word": "dude!", "start": 3.0, "end": 3.4},
+    ]
+    assert extract_behind_subject_anchor(bad_words, 6.0) is None
+
+    good_words = [
+        {"word": "Wait", "start": 0.2, "end": 0.5},
+        {"word": "Ronaldo!", "start": 1.5, "end": 2.2},
+    ]
+    ev = extract_behind_subject_anchor(good_words, 6.0)
+    assert ev is not None
+    assert ev.decision == "RONALDO"
+
+
+def test_streamer_reaction_single_word_adds_scrim_on_bright_background():
+    from clipflow.core.typography import render_editorial_subtitle_strip
+
+    word = [{"word": "ALWAYS", "start": 0.0, "end": 0.6}]
+    dark_bg_img, _ = render_editorial_subtitle_strip(
+        540, 140, word, 0, "streamer_reaction", 56, "#F8FAFC", "#D4F44B",
+        safe_left=32, safe_right=460, scale_factor=0.5, bg_luminance=60.0, auto_contrast=True,
+    )
+    bright_bg_img, _ = render_editorial_subtitle_strip(
+        540, 140, word, 0, "streamer_reaction", 56, "#F8FAFC", "#D4F44B",
+        safe_left=32, safe_right=460, scale_factor=0.5, bg_luminance=200.0, auto_contrast=True,
+    )
+    dark_arr = np.asarray(dark_bg_img)
+    bright_arr = np.asarray(bright_bg_img)
+    scrim_mask = (dark_arr[:, :, 3] == 0) & (bright_arr[:, :, 3] >= 80)
+    assert int(scrim_mask.sum()) >= 2500
+    assert int(bright_arr[scrim_mask][:, 0].max()) <= 20
+
+
 

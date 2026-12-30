@@ -58,6 +58,14 @@ _STOPWORDS = {
     "thank", "every", "thing", "when", "they", "what", "make", "that",
 }
 
+_DEPTH_TITLE_EXCLUDED = _STOPWORDS | {
+    "million", "billion", "thousand", "percent",
+    "shit", "fuck", "fucking", "fucked", "fucker", "bitch", "bitches",
+    "damn", "crap", "hell", "asshole",
+    "yeah", "okay", "dude", "bro", "wait", "look", "right", "well",
+    "just", "like", "here", "this", "very", "good", "nice", "cool",
+}
+
 
 # If the literal looks like a fragment or a bound, keep the existing text card
 # rather than drawing a precise share. Unknown scale is not zero percent.
@@ -632,9 +640,11 @@ def extract_behind_subject_anchor(
         clean = re.sub(r"[^A-Za-z0-9£$€%]+", "", raw)
         if not (4 <= len(clean) <= 12):
             continue
-        if clean.casefold() in _STOPWORDS or clean.casefold() in {"million", "billion", "thousand", "percent"}:
+        low = clean.casefold()
+        if low in _DEPTH_TITLE_EXCLUDED:
             continue
-        if is_emphasis_token(raw_orig) or clean.casefold() in EMPHASIS_WORDS:
+        has_num_or_sym = any(ch.isdigit() or ch in "%$£€" for ch in raw_orig)
+        if low in EMPHASIS_WORDS or has_num_or_sym or (is_emphasis_token(raw_orig) and len(clean) >= 5):
             ev_s = round(max(0.15, t - 0.10), 3)
             ev_e = round(min(duration, t + 2.4), 3)
             if ev_e > ev_s + 0.8:

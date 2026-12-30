@@ -284,6 +284,25 @@ class ClipsQCService:
         # Visual frame checks (contrast in subtitle band, face obstruction, black-frame check)
         cap = cv2.VideoCapture(str(out_path))
         haar = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+        qc_landmarker = None
+        lm_task = self.settings.models_dir / "face_landmarker.task"
+        if type(haar).__module__.startswith("cv2") and lm_task.is_file():
+            try:
+                import mediapipe as mp
+                from mediapipe.tasks import python as mp_tasks
+                from mediapipe.tasks.python import vision
+
+                qc_landmarker = vision.FaceLandmarker.create_from_options(
+                    vision.FaceLandmarkerOptions(
+                        base_options=mp_tasks.BaseOptions(model_asset_path=str(lm_task)),
+                        running_mode=vision.RunningMode.IMAGE,
+                        num_faces=4,
+                        min_face_detection_confidence=0.35,
+                        min_face_presence_confidence=0.35,
+                    )
+                )
+            except Exception:
+                qc_landmarker = None
         contrasts: list[float] = []
         face_overlaps: list[float] = []
         try:
@@ -328,11 +347,28 @@ class ClipsQCService:
                         contrasts.append(best_frame_contrast)
 
                 # Face obstruction check vs effective subtitle vertical band
-                if not haar.empty():
+                norm_faces: list[tuple[float, float]] = []
+                if qc_landmarker is not None:
+                    import mediapipe as mp
+                    mp_res = qc_landmarker.detect(
+                        mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
+                    )
+                    for lms in (mp_res.face_landmarks or []):
+                        ys = [float(p.y) for p in lms]
+                        if ys and (max(ys) - min(ys)) >= 0.08:
+                            norm_faces.append((max(0.0, min(ys)), min(1.0, max(ys))))
+                elif not haar.empty():
                     sh_s, sw_s = small.shape[:2]
                     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-                    faces = haar.detectMultiScale(gray, 1.12, 4, minSize=(24, 24))
-                    norm_faces = [(fy / max(1, sh_s), (fy + fbh) / max(1, sh_s)) for (_, fy, _, fbh) in faces]
+                    faces = haar.detectMultiScale(gray, 1.12, 5, minSize=(24, 24))
+                    norm_faces = [
+                        (fy / max(1, sh_s), (fy + fbh) / max(1, sh_s))
+                        for (_, fy, fbw, fbh) in faces
+                        if (fbh / max(1, sh_s)) >= 0.115
+                        and (fbw / max(1, sw_s)) >= 0.12
+                        and 0.55 <= (fbw / max(1.0, fbh)) <= 1.75
+                    ]
+                if norm_faces or not haar.empty():
                     has_upper = any((top_n + bot_n) * 0.5 < 0.44 for top_n, bot_n in norm_faces)
                     has_lower = any((top_n + bot_n) * 0.5 > 0.54 for top_n, bot_n in norm_faces)
                     # Detect actual rendered dual-stack horizontal divider seam near 50% height on full-res frame (outer edges clear of centered captions)
@@ -381,6 +417,8 @@ class ClipsQCService:
                 metrics["mean_frame_motion"] = round(float(np.mean(motion_deltas)), 3)
         finally:
             cap.release()
+            if qc_landmarker is not None:
+                qc_landmarker.close()
 
         has_error = any(i["severity"] == "error" for i in issues)
         has_warn = any(i["severity"] == "warning" for i in issues)
