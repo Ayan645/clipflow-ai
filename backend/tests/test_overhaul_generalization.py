@@ -933,6 +933,7 @@ def test_transcription_strips_repetition_hallucinations_and_sets_anti_loop_optio
         verbose=None,
         condition_on_previous_text=True,
         hallucination_silence_threshold=None,
+        compression_ratio_threshold=2.4,
         temperature=(0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
         language=None,
         initial_prompt=None,
@@ -940,6 +941,7 @@ def test_transcription_strips_repetition_hallucinations_and_sets_anti_loop_optio
         captured.update(
             condition_on_previous_text=condition_on_previous_text,
             hallucination_silence_threshold=hallucination_silence_threshold,
+            compression_ratio_threshold=compression_ratio_threshold,
             temperature=temperature,
         )
         return {"language": "hi", "segments": []}
@@ -956,8 +958,9 @@ def test_transcription_strips_repetition_hallucinations_and_sets_anti_loop_optio
         wf.writeframes(b"\x00\x00" * 1600)
     container.transcription._run_mlx_whisper(wav, "mlx-community/whisper-small-mlx")
     assert captured["condition_on_previous_text"] is False
-    assert captured["hallucination_silence_threshold"] == 1.5
-    assert captured["temperature"] == (0.0, 0.2, 0.4)
+    assert captured["hallucination_silence_threshold"] == 2.0
+    assert captured["compression_ratio_threshold"] == 2.8
+    assert captured["temperature"] == (0.0, 0.2)
 
 
 def test_detect_corner_pip_and_screen_mode_classifies_slide_vs_studio():
@@ -1044,5 +1047,152 @@ def test_graphics_timeline_hook_position_y_pct_and_pip_render_hook_placement():
     # Top webcam pane (y < 300) must remain completely clear of hook pixels
     assert int(alpha[:300].max()) == 0
     assert int(alpha[305:400].max()) > 120
+
+
+def test_wide_graphic_slate_detection_and_fit_composition(container, tmp_path):
+    from clipflow.core.portrait_reframe import compose_wide_fit_frame, is_wide_graphic_slate
+
+    # 16:9 letterboxed dark title card with saturated amber/crimson text spanning past 9:16 center crop
+    slate = np.zeros((360, 640, 3), dtype=np.uint8)
+    # Active 2.39:1 band [46:314] with crisp centered wide text (~x=118..521; 9:16 center crop is only x=245..395)
+    (tw, _), _ = cv2.getTextSize("WIDE TITLE SLATE", cv2.FONT_HERSHEY_SIMPLEX, 1.6, 5)
+    cv2.putText(slate, "WIDE TITLE SLATE", ((640 - tw) // 2, 198), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (35, 120, 230), 5)
+    assert is_wide_graphic_slate(slate, letterbox_bounds=(46 / 360, 314 / 360)) is True
+
+    # Uniform blank dark frame must NOT trigger
+    blank = np.zeros((360, 640, 3), dtype=np.uint8)
+    assert is_wide_graphic_slate(blank) is False
+
+    # Textured live-action border frame must NOT trigger
+    textured = np.full((360, 640, 3), 24, dtype=np.uint8)
+    rng = np.random.default_rng(7)
+    textured[:, :] = rng.integers(15, 95, size=(360, 640, 3), dtype=np.uint8)
+    assert is_wide_graphic_slate(textured) is False
+
+    fitted = compose_wide_fit_frame(slate, 540, 960, letterbox_bounds=(46 / 360, 314 / 360))
+    assert fitted.shape == (960, 540, 3)
+    # Outer left and right title letters remain visible (bright orange/red channel > 120 outside center crop)
+    mid_band = fitted[320:540]
+    assert int(mid_band[:, 95:145, 2].max()) > 120
+    assert int(mid_band[:, 395:445, 2].max()) > 120
+
+    # Verify EditorService._render & render_preview_frame preserve the wide slate instead of slicing it
+    vid = tmp_path / "title_slate.mp4"
+    writer = cv2.VideoWriter(str(vid), cv2.VideoWriter_fourcc(*"mp4v"), 15.0, (640, 360))
+    assert writer.isOpened()
+    try:
+        for _ in range(30):
+            writer.write(slate)
+    finally:
+        writer.release()
+
+    ing = container.ingestion.ingest_local_file(vid, permission_verified=True)
+    clip = container.editor.create_clip_from_moment(
+        source_id=ing["source"]["id"],
+        title="Title Slate Preservation",
+        trim_start_sec=0.0,
+        trim_end_sec=2.0,
+        crop_mode="single_speaker",
+        hook_style="none",
+        style_overrides={"subtitle_style": "minimalist", "wide_framing_mode": "auto"},
+    )
+    preview_bytes = container.editor.render_preview_frame(clip["id"], time_offset_sec=1.0, preview_width=540)
+    prev_img = cv2.imdecode(np.frombuffer(preview_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert prev_img is not None and prev_img.shape == (960, 540, 3)
+    assert int(prev_img[320:540, 95:145, 2].max()) > 120
+    assert int(prev_img[320:540, 395:445, 2].max()) > 120
+
+    rendered = container.editor.render_clip(clip["id"], quality="draft")
+    cap = cv2.VideoCapture(rendered["output_video_path"])
+    try:
+        cap.set(cv2.CAP_PROP_POS_MSEC, 1000.0)
+        ok, out_f = cap.read()
+        assert ok and out_f is not None
+    finally:
+        cap.release()
+    assert int(out_f[320:540, 95:145, 2].max()) > 120
+    assert int(out_f[320:540, 395:445, 2].max()) > 120
+
+
+def test_draft_render_honors_loudnorm_over_hot_audio(container, tmp_path):
+    import subprocess
+    from clipflow.core.hardware import detect_hardware
+
+    ffmpeg = detect_hardware().ffmpeg_path
+    assert ffmpeg
+    hot_vid = tmp_path / "hot_trailer.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=0x182230:s=640x360:r=24:d=3.5",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3.5",
+            "-af", "volume=0.95",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            str(hot_vid),
+        ],
+        check=True,
+    )
+    ing = container.ingestion.ingest_local_file(hot_vid, permission_verified=True)
+    clip = container.editor.create_clip_from_moment(
+        source_id=ing["source"]["id"],
+        title="Hot Draft Loudnorm",
+        trim_start_sec=0.0,
+        trim_end_sec=3.2,
+        crop_mode="single_speaker",
+        hook_style="none",
+    )
+    rendered = container.editor.render_clip(clip["id"], quality="draft")
+    stages = {s["name"]: s["detail"] for s in rendered["editing_stages"]}
+    assert "loudnorm=True" in stages["sound_and_mix"]
+    qc = container.qc.inspect_clip(clip["id"])
+    assert qc["metrics"]["audio_peak"] < 0.90
+
+
+def test_moment_detection_does_not_bridge_large_silence_gaps(container, tmp_path, monkeypatch):
+    from clipflow.db.models import SourceMedia, TranscriptSegment
+
+    monkeypatch.setattr("clipflow.services.moments.detect_scenes_cached", lambda *_: [])
+    monkeypatch.setattr(container.settings, "local_sentence_model", None)
+    with container.db.session() as session:
+        src = SourceMedia(
+            title="Two Beats With Montage Gap",
+            managed_path=str(tmp_path / "unused.mp4"),
+            file_sha256="fixture-silence-gap-moments",
+            duration_sec=80.0,
+            permission_verified=True,
+            transcription_status="completed",
+        )
+        session.add(src)
+        session.flush()
+        source_id = src.id
+        segs = [
+            (0, 2.0, 10.0, "Why does everyone miss the opening setup in this story?"),
+            (1, 10.5, 22.0, "Because the reveal only lands if you watch the clock closely."),
+            # 22-second zero-speech montage gap before second beat
+            (2, 44.0, 56.0, "And finally the truth comes out at the very end."),
+        ]
+        for idx, st, en, text in segs:
+            words = [
+                {"word": w, "start": round(st + k * 0.4, 3), "end": round(st + (k + 1) * 0.4, 3)}
+                for k, w in enumerate(text.split())
+            ]
+            session.add(
+                TranscriptSegment(
+                    source_id=source_id,
+                    segment_index=idx,
+                    start_sec=st,
+                    end_sec=en,
+                    text=text,
+                    words_json=json.dumps(words),
+                )
+            )
+    res = container.moments.detect_moments(
+        source_id, min_duration_sec=12, max_duration_sec=60, use_gemini=False
+    )
+    assert len(res["created_moment_ids"]) >= 1
+    moments = container.moments.list_moments(source_id=source_id)
+    for m in moments:
+        # No single candidate should bridge [22.0 -> 44.0]
+        assert not (m["start_sec"] <= 20.0 and m["end_sec"] >= 45.0), m
 
 

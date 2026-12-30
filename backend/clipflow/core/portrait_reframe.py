@@ -239,6 +239,87 @@ def detect_corner_pip_and_screen_mode(
     }
 
 
+def is_wide_graphic_slate(
+    frame: np.ndarray,
+    letterbox_bounds: tuple[float, float] | None = None,
+    *,
+    crop_bottom_limit: float = 1.0,
+) -> bool:
+    """Return True when a widescreen active frame is a wide title/graphic slate extending past 9:16 center."""
+    if frame is None or frame.ndim != 3:
+        return False
+    y_top, y_bot = resolve_active_vertical_bounds(frame, letterbox_bounds, crop_bottom_limit=crop_bottom_limit)
+    act = frame[y_top:y_bot]
+    ah, aw = act.shape[:2]
+    if min(ah, aw) < 48 or aw < ah * 1.45:
+        return False
+    if aw > 320:
+        scale = 320.0 / aw
+        act = cv2.resize(act, (320, max(2, int(round(ah * scale)))), interpolation=cv2.INTER_AREA)
+        ah, aw = act.shape[:2]
+
+    crop_w = int(round(ah * 9.0 / 16.0))
+    x0 = (aw - crop_w) // 2
+    x1 = x0 + crop_w
+    border_w = max(4, int(round(aw * 0.08)))
+    if x0 < max(8, border_w) or (aw - x1) < max(8, border_w):
+        return False
+
+    vmax = act.max(axis=2)
+    border = np.concatenate([vmax[:, :border_w].ravel(), vmax[:, aw - border_w :].ravel()])
+    if float(np.std(border)) > 20.0:
+        return False
+
+    is_dark_slate = float(np.mean(border < 36)) >= 0.86 and float(np.mean(vmax < 36)) >= 0.52
+    is_light_slate = float(np.mean(border > 200)) >= 0.86 and float(np.mean(vmax > 200)) >= 0.52
+    if not (is_dark_slate or is_light_slate):
+        return False
+
+    edge_src = cv2.cvtColor(act, cv2.COLOR_BGR2GRAY) if is_light_slate else vmax
+    edges = cv2.Canny(edge_src, 70, 160)
+    my0, my1 = int(ah * 0.15), int(ah * 0.85)
+    wing_pad = max(2, int(round(x0 * 0.15)))
+    c_edge = float(np.mean(edges[my0:my1, x0:x1] > 0))
+    l_edge = float(np.mean(edges[my0:my1, wing_pad:x0] > 0))
+    r_edge = float(np.mean(edges[my0:my1, x1 : aw - wing_pad] > 0))
+    return c_edge >= 0.015 and (l_edge >= 0.008 or r_edge >= 0.008)
+
+
+def compose_wide_fit_frame(
+    frame: np.ndarray,
+    target_w: int,
+    target_h: int,
+    *,
+    crop_bottom_limit: float = 1.0,
+    letterbox_bounds: tuple[float, float] | None = None,
+    backdrop_gain: float = 0.28,
+    draw_hairline: bool = False,
+) -> np.ndarray:
+    """Fit the full active widescreen picture cleanly into 9:16 over a dark blurred backdrop."""
+    src_w = frame.shape[1]
+    y_top, y_bot = resolve_active_vertical_bounds(frame, letterbox_bounds, crop_bottom_limit=crop_bottom_limit)
+    clean_frame = frame[y_top:y_bot, :]
+    usable_h = max(2, clean_frame.shape[0])
+
+    bg_scale = max(target_w / max(1, src_w), target_h / max(1, usable_h))
+    bg_w = max(target_w, int(round(src_w * bg_scale)))
+    bg_h = max(target_h, int(round(usable_h * bg_scale)))
+    bg_resized = cv2.resize(clean_frame, (bg_w, bg_h), interpolation=cv2.INTER_LINEAR)
+    x0 = max(0, (bg_w - target_w) // 2)
+    y0 = max(0, (bg_h - target_h) // 2)
+    backdrop = cv2.GaussianBlur(bg_resized[y0 : y0 + target_h, x0 : x0 + target_w], (0, 0), sigmaX=18.0)
+    backdrop = (backdrop.astype(np.float32) * backdrop_gain).clip(0, 255).astype(np.uint8)
+
+    fg_h = min(target_h, max(2, int(round(target_w * usable_h / max(1, src_w)))))
+    fg = cv2.resize(clean_frame, (target_w, fg_h), interpolation=cv2.INTER_LINEAR)
+    py = max(0, min(target_h - fg.shape[0], int(round((target_h - fg.shape[0]) * 0.42))))
+    backdrop[py : py + fg.shape[0], :target_w] = fg
+    if draw_hairline:
+        cv2.line(backdrop, (0, py), (target_w, py), (42, 46, 56), 2)
+        cv2.line(backdrop, (0, min(target_h - 1, py + fg.shape[0])), (target_w, min(target_h - 1, py + fg.shape[0])), (42, 46, 56), 2)
+    return backdrop
+
+
 class WidePortrait(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 

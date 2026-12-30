@@ -68,3 +68,33 @@ Tracks daily non-Ronaldo verification cycles across diverse podcasts, interviews
 - **Next Suggested Targets (Avoid Repeating):**
   - Test Hindi cinema trailer (`~/Downloads/amitabh/Final Trailer – Chapter Three – The Revenge Laal Kaptaan  Saif Ali Khan  Manav Vij  Aanand L Rai - Eros Universe (1080p, h264, youtube).mp4`) or solo 60fps video essay (`~/Downloads/NeoDLP/The_CLINICAL_Cinematography_of_AMERICAN_PSYCHO_in_4K._1920x1080[01M1RJ9SW02A5EQT1BK1P5S31H].mp4`).
   - Run a human audio-listening pass on `clip_3_draft.mp4` and audit mixed-script/Latin-transliterated Hinglish subtitles vs Devanagari output.
+
+---
+
+## Day 4 — Hindi Cinema Trailer Verification (`Final Trailer – Chapter Three – The Revenge Laal Kaptaan ...mp4`)
+
+- **Branch / Workflow:** Clean isolated improvement branch `antigravity/daily-day4-hindi-trailer` from `origin/lab/motion-overhaul` (preserving concurrent dirty local primary work on `antigravity/human-editor-overhaul`, as PR #2 is closed and `origin/antigravity/human-editor-overhaul` is deleted)
+- **Non-Ronaldo Source Tested:** `Final Trailer – Chapter Three – The Revenge Laal Kaptaan  Saif Ali Khan  Manav Vij  Aanand L Rai - Eros Universe (1080p, h264, youtube).mp4` (`152.43s`, `1920×1080` @ `24fps`, 2.39:1 letterboxed Hindi cinema trailer, `86` detected scene cuts, source `ebur128 I=-10.9 LUFS`, `LRA=12.4 LU`, `Peak=+0.9 dBFS`)
+- **Note on Video Essay Candidate:** Checked `The_CLINICAL_Cinematography_of_AMERICAN_PSYCHO_in_4K._1920x1080[01M1RJ9SW02A5EQT1BK1P5S31H].mp4` with `ffprobe` first; skipped because it contains only 1 video stream (`nb_streams=1`, no audio stream).
+- **Pipeline Checks Observed (before -> after in `data/daily_day4/` -> `data/daily_day4_after/`):**
+  - **Before (`clip_1_draft.mp4` / `clip_2_draft.mp4`):**
+    - `TranscriptionService` (`mlx-community/whisper-small-mlx`, `99.22s`) dropped `[0.00–28.54s]` and missed `[54.6–83.4s]` mid-trailer lines because Whisper's default `compression_ratio_threshold=2.4` and `hallucination_silence_threshold=1.5` misclassified slower-paced Devanagari UTF-8 speech (`cr=2.4–3.18`) across dramatic pauses.
+    - `MomentDetectionService` (`local_heuristic`) bridged `M2` (`87.58–131.06s`, `43.48s`) across a `20.645s` speech-free montage gap (`98.24s -> 118.885s`).
+    - `EditorService` sliced full-width 2.39:1 title cards vertically into 9:16 center strips (`"THE MAKERS OF RAANJHANAA AND TUMBBAD"` -> `"HE MAKERS OF JHANA AND IBBAD"`, `"THIS OCTOBER"` -> `"THIS CTOBE"`, `"LAAL KAPTAAN"` -> `"LAA PTAA"`, `"DIRECTED BY NAVDEEP SINGH"` -> `"RECTED BY EEP SIN"`).
+    - `EditorService` disabled `loudnorm` on `draft` renders (`loudnorm_enabled = ... and (eff_quality == "final")`), leaving `clip_2_draft.mp4` at `I=-10.6 LUFS`, `Peak=-0.3 dBFS` (`3.0 LU` hotter than `clip_1_draft.mp4` at `-13.6 LUFS`).
+  - **After (`data/daily_day4_after/renders/clip_1_draft.mp4` & `clip_2_draft.mp4`):**
+    - `TranscriptionService` ran in **`51.04s`** (`~1.9×` faster, `_v5_` cache), recovering mid-trailer Hindi dialogue (`[54.62–64.08]` & `[73.44–78.36]`) while still stripping repetition loops (`raw=19, norm=19` on `block0_raw.wav` with `0–28.8s` opening dialogue preserved).
+    - `MomentDetectionService` stopped bridging `>10s` zero-speech montage gaps (`M1: [30.00–83.44]`).
+    - `EditorService` (`540×960` @ `24fps`, `bt709`, `h264_videotoolbox`, `minimalist`, `single_word`) fitted full-width title cards cleanly (`FROM THE MAKERS OF RAANJHANAA AND TUMBBAD`, `A COLOUR YELLOW PRODUCTION`, `THIS OCTOBER`, `LAAL KAPTAAN`, `DIRECTED BY NAVDEEP SINGH` 100% readable edge-to-edge in `clip_1_after_sheet.jpg` & `clip_2_slate_sheet.jpg`, with Devanagari single-word captions clear below).
+    - `loudnorm=True` on drafts brought Clip 1 to `I=-13.0 LUFS` (`LRA=6.8 LU`, `Peak=-1.3 dBFS`, `ClipQCService status="pass"`, `av_endpoint_skew=0.0233s`, `min_caption_region_contrast=6.05x`, `zero_duration_word_count=0`) and Clip 2 to `I=-13.9 LUFS` (`LRA=8.6 LU`, `Peak=-1.6 dBFS`).
+- **Root Causes Diagnosed & Fixed:**
+  1. **`backend/clipflow/core/portrait_reframe.py` (`is_wide_graphic_slate`, `compose_wide_fit_frame`) & `backend/clipflow/services/editor.py` (`analyze_framing_timeline`, `_frame_has_face_guard`, `_render`, `render_preview_frame`):** Added face-guarded wide graphic/title-slate detection (matching uniform dark or light outer margins with crisp edge structure extending outside the 9:16 center crop) and fitted full-width active slates cleanly into 9:16 over a subdued (`0.12` gain) studio backdrop in both render and preview paths.
+  2. **`backend/clipflow/services/editor.py` (`_render`):** Enabled template `loudnorm_enabled` on `draft` renders as well as `final` renders so draft previews match `-14 LUFS / -1.5 dBFS TP` instead of clipping or fluctuating wildly across clips.
+  3. **`backend/clipflow/services/moments.py` (`_analyze_local_heuristic`):** Prevented candidate windows from bridging adjacent transcript segments across `>10.0s` speech-free gaps.
+  4. **`backend/clipflow/services/transcription.py` (`_run_mlx_whisper`, `_run_faster_whisper`, `_transcribe_source`):** Raised `compression_ratio_threshold=2.8` (signature-checked), `hallucination_silence_threshold=2.0`, and `temperature=(0.0, 0.2)`, bumping the transcript cache tag to `_v5_` so non-Latin/Devanagari speech across dramatic pauses is preserved without dropping entire segments.
+- **Verification Added & Suite Results:**
+  - Added `test_wide_graphic_slate_detection_and_fit_composition`, `test_draft_render_honors_loudnorm_over_hot_audio`, `test_moment_detection_does_not_bridge_large_silence_gaps`, and updated `test_transcription_strips_repetition_hallucinations_and_sets_anti_loop_options` in `backend/tests/test_overhaul_generalization.py`.
+  - Primary checkout (`antigravity/human-editor-overhaul`): `./.venv/bin/pytest backend/tests -q`: **`482 passed, 54 subtests passed in 1007.94s`** (`0` failed, `0` skipped); `cd frontend && npm run build`: **Passed** (`1.37s`, `301.35 kB` JS bundle); `node --check graphics/frames.cjs`: **Passed**.
+  - Human audio listening pass on `data/daily_day4_after/renders/clip_1_draft.mp4` & `clip_2_draft.mp4` remains pending; automated `ebur128` and `ClipQCService` passed.
+- **Next Suggested Targets (Avoid Repeating):**
+  - Test multi-speaker Hindi/English sit-down interview (`~/Downloads/amitabh/An Interview With The King ｜ Shahrukh Khan ｜ Anupama Chopra ｜ Film Companion - Film Companion Studios (1080p, h264).mp4`) or 4-speaker comedy podcast (`AIB Podcast ： feat. Shah Rukh Khan (Part 01)` — unseen segments outside the wedding-joke reference) to audit two-shot/over-the-shoulder speaker switching and mixed English+Hinglish captions.
