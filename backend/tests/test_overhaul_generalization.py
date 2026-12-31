@@ -1945,4 +1945,170 @@ def test_streamer_reaction_single_word_adds_scrim_on_bright_background():
     assert int(bright_arr[scrim_mask][:, 0].max()) <= 20
 
 
+def test_single_word_captions_add_scrim_on_bright_background_and_sample_center_band():
+    from clipflow.core.typography import render_editorial_subtitle_strip, sample_region_luminance
+    from clipflow.services.editor import _subtitle_luma_bounds
+
+    word = [{"word": "dream", "start": 0.0, "end": 0.6}]
+    for style in ("modern_podcast", "studio_podcast", "minimalist"):
+        dark_img, _ = render_editorial_subtitle_strip(
+            540, 140, word, 0, style, 56, "#F8FAFC", "#D4F44B",
+            safe_left=32, safe_right=460, scale_factor=0.5, bg_luminance=60.0, auto_contrast=True,
+        )
+        bright_img, _ = render_editorial_subtitle_strip(
+            540, 140, word, 0, style, 56, "#F8FAFC", "#D4F44B",
+            safe_left=32, safe_right=460, scale_factor=0.5, bg_luminance=200.0, auto_contrast=True,
+        )
+        dark_arr = np.asarray(dark_img)
+        bright_arr = np.asarray(bright_img)
+        scrim_mask = (dark_arr[:, :, 3] == 0) & (bright_arr[:, :, 3] >= 80)
+        assert int(scrim_mask.sum()) >= 1200, f"Expected dark scrim pill for {style} on bright bg"
+        assert int(bright_arr[scrim_mask][:, 0].max()) <= 20
+
+    # Center white suit flanked by black stage wings must not be diluted below threshold
+    canvas = np.zeros((960, 540, 3), dtype=np.uint8)
+    canvas[650:790, 190:350] = (230, 230, 230)
+    full_mean = sample_region_luminance(canvas, 650, 790, 32, 508)
+    ly0, ly1, lx0, lx1 = _subtitle_luma_bounds(650, 790, 32, 508, is_single_word=True)
+    center_mean = sample_region_luminance(canvas, ly0, ly1, lx0, lx1)
+    assert full_mean < 120.0
+    assert center_mean >= 158.0
+
+
+def test_qc_does_not_falsely_treat_single_speaker_dark_stage_as_dual_stack(container, tmp_path, monkeypatch):
+    import subprocess
+    from clipflow.core.hardware import detect_hardware
+    from clipflow.db.models import Clip
+
+    ffmpeg = detect_hardware().ffmpeg_path
+    assert ffmpeg
+
+    raw_mp4 = tmp_path / "dark_stage_single.mp4"
+    vw = cv2.VideoWriter(str(raw_mp4), cv2.VideoWriter_fourcc(*"mp4v"), 12.0, (540, 960))
+    frame = np.full((960, 540, 3), 8, dtype=np.uint8)
+    frame[330:920, 170:370] = (210, 210, 210)
+    for _ in range(18):
+        vw.write(frame)
+    vw.release()
+
+    muxed_mp4 = tmp_path / "dark_stage_single_mux.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-v", "error", "-i", str(raw_mp4),
+            "-f", "lavfi", "-i", "sine=frequency=320:sample_rate=48000:duration=1.5",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(muxed_mp4),
+        ],
+        check=True,
+    )
+    ing = container.ingestion.ingest_local_file(muxed_mp4, permission_verified=True)
+    clip = container.editor.create_clip_from_moment(
+        source_id=ing["source"]["id"],
+        title="Dark Stage Single",
+        trim_start_sec=0.0,
+        trim_end_sec=1.5,
+        crop_mode="single_speaker",
+        hook_style="none",
+        style_overrides={"subtitle_style": "modern_podcast", "wide_framing_mode": "dual_stack"},
+    )
+    with container.db.session() as session:
+        c_row = session.get(Clip, clip["id"])
+        c_row.output_video_path = str(muxed_mp4)
+        c_row.render_status = "completed"
+
+    class _CenteredSpeakerHaar:
+        def empty(self): return False
+        def detectMultiScale(self, gray, *_a, **_k):
+            sh, sw = gray.shape[:2]
+            return np.array([[int(sw * 0.35), int(sh * 0.35), int(sw * 0.30), int(sh * 0.18)]])
+
+    monkeypatch.setattr("clipflow.services.qc.cv2.CascadeClassifier", lambda *_: _CenteredSpeakerHaar())
+    qc_res = container.qc.inspect_clip(clip["id"])
+    assert not any(i["code"] == "face_caption_overlap" for i in qc_res["issues"])
+
+
+def test_transcription_recovers_zero_duration_asr_boundary_word():
+    from clipflow.services.transcription import _normalize_segments
+    from clipflow.services.editor import compute_keep_segments
+
+    raw = {
+        "segments": [
+            {
+                "start": 42.816,
+                "end": 46.377,
+                "text": "can't my dream come true",
+                "words": [
+                    {"word": "can't", "start": 42.816, "end": 43.996, "probability": 0.72},
+                    {"word": "my", "start": 43.996, "end": 43.996, "probability": 0.99},
+                    {"word": "dream", "start": 43.996, "end": 44.576, "probability": 0.97},
+                    {"word": "come", "start": 44.576, "end": 45.456, "probability": 0.99},
+                    {"word": "true", "start": 45.456, "end": 46.377, "probability": 0.99},
+                ],
+            }
+        ]
+    }
+    cleaned = _normalize_segments(raw)
+    assert len(cleaned) == 1
+    words = cleaned[0]["words"]
+    assert [w["word"] for w in words] == ["can't", "my", "dream", "come", "true"]
+    assert all(w["end"] > w["start"] for w in words)
+    assert all(words[i]["end"] <= words[i + 1]["start"] for i in range(len(words) - 1))
+
+    import inspect
+    kwargs = {"remove_silence": False}
+    sig = inspect.signature(compute_keep_segments).parameters
+    if "strict_word_clock" in sig:
+        kwargs["strict_word_clock"] = True
+    if "strict_caption_display" in sig:
+        kwargs["strict_caption_display"] = True
+    _, strict_out = compute_keep_segments(words, None, 42.8, 46.4, **kwargs)
+    assert [w["word"] for w in strict_out] == ["can't", "my", "dream", "come", "true"]
+
+
+def test_analyze_framing_timeline_enables_4_3_recovery_and_vox_skips_while_subordinate_clauses(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from mediapipe.tasks.python import vision
+    from clipflow.core.vox_graphics import plan_analytical_pillars
+    from clipflow.services import editor
+
+    vid = tmp_path / "archival_4_3.mp4"
+    writer = cv2.VideoWriter(str(vid), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (960, 720))
+    assert writer.isOpened()
+    try:
+        for _ in range(15):
+            writer.write(np.full((720, 960, 3), 24, dtype=np.uint8))
+    finally:
+        writer.release()
+
+    def _lm(cx: float):
+        return [SimpleNamespace(x=cx + dx, y=0.32 + dy) for dx in (-0.05, 0.05) for dy in (-0.06, 0.06)]
+
+    class FourThreeRecoverLM:
+        def detect(self, mp_img):
+            w = mp_img.numpy_view().shape[1]
+            if w <= 500:
+                return SimpleNamespace(face_landmarks=[], face_blendshapes=[])
+            return SimpleNamespace(face_landmarks=[_lm(0.24)], face_blendshapes=[[]])
+        def close(self):
+            return None
+
+    fake_task = tmp_path / "face_landmarker.task"
+    fake_task.write_bytes(b"1" * 20000)
+    monkeypatch.setattr(editor, "_ensure_mediapipe_model", lambda *_a, **_k: fake_task)
+    monkeypatch.setattr(vision.FaceLandmarker, "create_from_options", staticmethod(lambda *_a, **_k: FourThreeRecoverLM()))
+
+    tl = editor.analyze_framing_timeline(
+        vid, [editor.KeepSegment(0.0, 1.4, 0.0, 1.4)], [], tmp_path, crop_mode="single_speaker",
+    )
+    assert all(abs(cx - 0.24) < 0.03 for cx in tl["cx_samples"])
+
+    lyrical_words = [
+        {"word": text, "start": round(i * 0.4, 3), "end": round(i * 0.4 + 0.3, 3)}
+        for i, text in enumerate(
+            "And while I can think, while I can walk, while I can stand, while I can talk.".split()
+        )
+    ]
+    assert plan_analytical_pillars(lyrical_words, duration=10.0) == []
+
+
+
 

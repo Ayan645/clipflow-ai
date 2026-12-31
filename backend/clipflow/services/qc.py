@@ -324,8 +324,9 @@ class ClipsQCService:
                 prev_frame_small = small
 
                 # Caption ROI contrast check
+                allows_stacked_layout = crop_mode in {"auto_podcast_director", "split_screen"}
                 cand_ys = [sub_y_pct]
-                if wide_framing_mode == "dual_stack" or crop_mode in {"auto_podcast_director", "split_screen"}:
+                if allows_stacked_layout and wide_framing_mode in {"dual_stack", "auto"}:
                     cand_ys.append(0.48)
                 best_frame_contrast: float | None = None
                 for y_cand in cand_ys:
@@ -373,7 +374,7 @@ class ClipsQCService:
                     has_lower = any((top_n + bot_n) * 0.5 > 0.54 for top_n, bot_n in norm_faces)
                     # Detect actual rendered dual-stack horizontal divider seam near 50% height on full-res frame (outer edges clear of centered captions)
                     has_split_seam = False
-                    if wide_framing_mode == "dual_stack" or crop_mode in {"auto_podcast_director", "split_screen"}:
+                    if allows_stacked_layout and wide_framing_mode in {"dual_stack", "auto"}:
                         seam_y0 = max(0, int(fh * 0.485))
                         seam_y1 = min(fh, int(fh * 0.515))
                         edge_w = max(4, fw // 8)
@@ -390,7 +391,8 @@ class ClipsQCService:
                             (len(norm_faces) >= 2 and has_upper and has_lower)
                             or (len(norm_faces) >= 1 and has_split_seam)
                         )
-                        and (wide_framing_mode == "dual_stack" or (wide_framing_mode == "auto" and crop_mode in {"auto_podcast_director", "split_screen"}))
+                        and allows_stacked_layout
+                        and wide_framing_mode in {"dual_stack", "auto"}
                     )
                     eff_sub_y = 0.48 if is_stacked_frame else sub_y_pct
                     for top_n, bot_n in norm_faces:

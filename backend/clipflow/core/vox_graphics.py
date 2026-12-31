@@ -439,15 +439,20 @@ def plan_analytical_pillars(
 
     # Detect 2-3 consecutive clauses with parallel predicate starters, keeping the longest run
     aux_stop = {
-        "i", "we", "you", "they", "it", "the", "a", "an", "and", "but", "so", "that",
-        "to", "for", "of", "in", "at", "do", "also", "want", "continue", "keep",
-        "play", "playing", "need", "have", "still", "can", "will", "never", "always",
+        "i", "me", "my", "we", "our", "you", "your", "they", "their", "it", "its",
+        "he", "his", "she", "her", "the", "a", "an", "and", "but", "so", "that",
+        "while", "when", "where", "if", "as", "since", "though", "although", "until", "unless", "because",
+        "to", "for", "of", "in", "at", "do", "does", "did", "am", "is", "are", "was", "were",
+        "be", "been", "being", "also", "want", "continue", "keep",
+        "play", "playing", "need", "have", "has", "had", "still",
+        "can", "could", "will", "would", "should", "may", "might", "must", "never", "always",
     }
     dangling_tail = {
         "be", "not", "to", "a", "an", "the", "of", "in", "for", "with", "who",
         "that", "would", "could", "should", "bro", "like",
     }
-    question_starters = {"why", "what", "who", "how", "where", "when"}
+    subordinate_starters = {"while", "if", "though", "although", "unless", "until"}
+    question_starters = {"why", "what", "who", "how", "where", "when"} | subordinate_starters
     modal_group = {"can", "will"}
 
     def _lead_predicate(cl_words: list[dict[str, Any]], cl_tokens: list[str]) -> str | None:

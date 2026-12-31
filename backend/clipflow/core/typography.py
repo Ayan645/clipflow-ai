@@ -655,8 +655,13 @@ def render_editorial_subtitle_strip(
             col_u = (*hex_to_rgba(primary_color)[:3], round(238 + 17 * eased))
             size = max(16, round(font_size * scale_factor))
 
-        stroke_u = max(1, round(1.0 * scale_factor)) if (auto_contrast and bg_luminance > 155.0) else 0
-        stroke_col = (10, 12, 16, 90)
+        bright_bg = auto_contrast and bg_luminance >= 158.0
+        stroke_u = (
+            max(1, round(1.5 * scale_factor))
+            if bright_bg
+            else (max(1, round(1.0 * scale_factor)) if (auto_contrast and bg_luminance > 155.0) else 0)
+        )
+        stroke_col = (8, 10, 16, 155) if bright_bg else (10, 12, 16, 90)
         font = load_editorial_font(fam_u, size, weight=weight_u, italic=italic_u, devanagari=has_dev)
         width_px, _ = measure_tracked_text(draw, text, font, letter_spacing=trk_u, stroke_width=stroke_u, anchor="ms")
         if width_px > max_w:
@@ -741,6 +746,24 @@ def render_editorial_subtitle_strip(
             glyph_layer = Image.fromarray(np.clip(gf, 0, 255).astype(np.uint8), mode="RGBA")
 
         img = Image.alpha_composite(shadow_layer, glyph_layer)
+        if bright_bg:
+            scrim_layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+            scrim_draw = ImageDraw.Draw(scrim_layer)
+            pad_x = max(12, round(24 * scale_factor))
+            pad_top = max(8, round(14 * scale_factor))
+            pad_bot = max(10, round(16 * scale_factor))
+            bx0 = max(safe_left, int(round(cx_p - width_px * 0.5 - pad_x)))
+            bx1 = min(safe_right, int(round(cx_p + width_px * 0.5 + pad_x)))
+            by0 = max(2, int(round(cy_p + travel - cap_height - pad_top)))
+            by1 = min(strip_h - 2, int(round(cy_p + travel + desc_bot + pad_bot)))
+            if bx1 > bx0 and by1 > by0:
+                scrim_alpha = min(155, max(95, int((bg_luminance - 115.0) * 1.35)))
+                scrim_draw.rounded_rectangle(
+                    [bx0, by0, bx1, by1],
+                    radius=max(8, round(14 * scale_factor)),
+                    fill=(10, 12, 18, scrim_alpha),
+                )
+                img = Image.alpha_composite(scrim_layer, img)
         if underline_u:
             draw_u = ImageDraw.Draw(img)
             ux0 = cx_p - width_px * 0.5
