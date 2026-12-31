@@ -249,6 +249,54 @@ def _trim_word_silence_tails(
     return segments
 
 
+def _repair_zero_dur_asr_words(words: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Recover zero-duration ASR words collapsed onto an adjacent word boundary.
+
+    Whisper DTW alignment can emit `start == end == next.start` on short spoken
+    tokens (e.g. `"my"` between `"can't"` and `"dream"`). Giving the collapsed
+    token a brief non-overlapping slice prevents downstream strict single-word
+    display from dropping spoken words.
+    """
+    if len(words) < 2:
+        return words
+    for idx, w in enumerate(words):
+        if w.get("timing_source") == "interpolated":
+            continue
+        tok = str(w.get("word") or "").strip()
+        if not tok or not any(ch.isalnum() for ch in tok):
+            continue
+        ws = float(w.get("start", 0.0))
+        we = float(w.get("end", ws))
+        if we > ws + 1e-4:
+            continue
+        if idx > 0:
+            prev = words[idx - 1]
+            ps = float(prev.get("start", 0.0))
+            pe = float(prev.get("end", ps))
+            pdur = pe - ps
+            if abs(pe - ws) <= 0.015 and pdur >= 0.28:
+                slice_dur = round(min(0.14, max(0.06, pdur * 0.22)), 3)
+                new_pe = round(pe - slice_dur, 3)
+                if new_pe > ps + 0.10 and ws > new_pe:
+                    prev["end"] = new_pe
+                    w["start"] = new_pe
+                    w["end"] = round(ws, 3)
+                    continue
+        if idx + 1 < len(words):
+            nxt = words[idx + 1]
+            ns = float(nxt.get("start", 0.0))
+            ne = float(nxt.get("end", ns))
+            ndur = ne - ns
+            if abs(ns - ws) <= 0.015 and ndur >= 0.28:
+                slice_dur = round(min(0.14, max(0.06, ndur * 0.22)), 3)
+                new_ns = round(ws + slice_dur, 3)
+                if ne - new_ns >= 0.10:
+                    w["start"] = round(ws, 3)
+                    w["end"] = new_ns
+                    nxt["start"] = new_ns
+    return words
+
+
 def _normalize_segments(raw_result: dict[str, Any]) -> list[dict[str, Any]]:
     normalized: list[dict[str, Any]] = []
     for seg in raw_result.get("segments") or []:
@@ -291,6 +339,7 @@ def _normalize_segments(raw_result: dict[str, Any]) -> list[dict[str, Any]]:
         )
         if not clean_text:
             continue
+        clean_words = _repair_zero_dur_asr_words(clean_words)
         if clean_words:
             end = max(start, min(end, float(clean_words[-1]["end"])))
         normalized.append(
@@ -602,7 +651,7 @@ class TranscriptionService:
         )
         lang_tag = _safe_model_tag(effective_hint or "auto")
         cache_path = (
-            self.settings.transcript_cache_dir / f"{sha256}_v6_{_safe_model_tag(model_used)}_{lang_tag}.json"
+            self.settings.transcript_cache_dir / f"{sha256}_v7_{_safe_model_tag(model_used)}_{lang_tag}.json"
         )
 
         cached_payload: dict[str, Any] | None = None

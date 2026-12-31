@@ -1331,7 +1331,7 @@ def analyze_framing_timeline(
                     crop_mode in {"auto_active_speaker", "auto_layout", "single_speaker"}
                     and len(res.face_landmarks) == 0
                 )
-                if fw > 1.4 * fh and (need_hi_podcast or need_hi_single):
+                if fw > 1.15 * fh and (need_hi_podcast or need_hi_single):
                     existing = list(wide_pair_xs)
                     hi_scale = min(1.0, (1280.0 if need_hi_podcast else 960.0) / max(1, fw))
                     rgb_hi = (
@@ -1480,7 +1480,7 @@ def analyze_framing_timeline(
             mp_detected_cx = detected_cx is not None
             if (
                 crop_mode in {"auto_podcast_director", "auto_active_speaker", "auto_layout", "single_speaker"}
-                and fw > 1.4 * fh
+                and fw > 1.15 * fh
                 and len(measured_faces) < 2
                 and (haar is not None or haar_profile is not None)
             ):
@@ -1553,7 +1553,7 @@ def analyze_framing_timeline(
                     fw_n = fbw / max(1, sw)
                     fh_n = fbh / max(1, sh)
                     area = fw_n * fh_n
-                    if fw > 1.4 * fh:
+                    if fw > 1.15 * fh:
                         if not _is_plausible_landscape_haar_face(cx, cy, fw_n, fh_n, sw, sh):
                             continue
                     elif fh_n < 0.085 or area < 0.006:
@@ -1731,7 +1731,7 @@ def analyze_framing_timeline(
                 current_cx = eff_target_cx
                 haar_jump_cx = None
                 haar_jump_streak = 0
-            elif is_haar_only and abs(eff_target_cx - current_cx) > 0.24:
+            elif is_haar_only and abs(eff_target_cx - current_cx) > (0.14 if has_any_face else 0.24):
                 if haar_jump_cx is not None and abs(eff_target_cx - haar_jump_cx) <= 0.16:
                     haar_jump_streak += 1
                 else:
@@ -2009,6 +2009,19 @@ def _resolve_behind_face_box(
         return (max(0.1, min(0.9, rel_x)), float(chosen[1]), float(chosen[2]))
     chosen = min(cand_faces, key=lambda f: abs(float(f[0]) - 0.5))
     return (float(chosen[0]), float(chosen[1]), float(chosen[2]))
+
+
+def _subtitle_luma_bounds(
+    y0: int, y1: int, x0: int, x1: int, *, is_single_word: bool
+) -> tuple[int, int, int, int]:
+    """Focus background luminance sampling onto the centered glyph band for single-word captions."""
+    if not is_single_word:
+        return y0, y1, x0, x1
+    band_cx = (x0 + x1) // 2
+    half_w = max(24, (x1 - x0) // 6)
+    pad_v = max(4, (y1 - y0) // 4)
+    ny0, ny1 = (y0 + pad_v, y1 - pad_v) if (y1 - y0) > pad_v * 2 else (y0, y1)
+    return ny0, ny1, band_cx - half_w, band_cx + half_w
 
 
 def _render_subtitle_strip(
@@ -3570,7 +3583,7 @@ class EditorService:
                     raw_prog = max(0.0, min(1.0, (t_out - ch["start"]) / attack))
                     # Quantize onset animation into 6 cached steps + dark/bright luma bucket
                     prog_q = round(raw_prog * 5.0) / 5.0
-                    luma_bucket = 1 if bg_luma > 138.0 else 0
+                    luma_bucket = 2 if bg_luma >= 158.0 else (1 if bg_luma > 138.0 else 0)
                     key = (c_idx, w_idx, prog_q, luma_bucket)
                     if key not in sub_cache:
                         sub_cache.clear()
@@ -4112,13 +4125,14 @@ class EditorService:
                 if offer_active or pair_active:
                     caption_y = min(max_safe_sub_y0, round(target_h * CAPTION_LANE) - sub_strip_h//2)
                 if out_frame_idx % 6 == 0:
-                    last_bg_luma = sample_region_luminance(
-                        canvas,
+                    ly0, ly1, lx0, lx1 = _subtitle_luma_bounds(
                         caption_y,
                         min(target_h, caption_y + sub_strip_h),
                         scaled_sz.left_px,
                         max(scaled_sz.left_px + 40, target_w - scaled_sz.right_px),
+                        is_single_word=is_single_word,
                     )
+                    last_bg_luma = sample_region_luminance(canvas, ly0, ly1, lx0, lx1)
                 # Resolve single-word visibility at the center of the presented frame.
                 caption_time = t_out + 0.5 / out_fps if is_single_word else t_out
                 sub_ov = None if browser_layer else _get_subtitle_overlay(caption_time, last_bg_luma)
@@ -4755,13 +4769,14 @@ class EditorService:
                 if preview_shot in p_lanes:
                     position = p_lanes[preview_shot]
             sub_y0 = max(min_sub_top, min(max_safe_sub_y0, round(target_h * position) - sub_strip_h // 2))
-            bg_luma = sample_region_luminance(
-                canvas,
+            ly0, ly1, lx0, lx1 = _subtitle_luma_bounds(
                 sub_y0,
                 min(target_h, sub_y0 + sub_strip_h),
                 scaled_sz.left_px,
                 max(scaled_sz.left_px + 40, target_w - scaled_sz.right_px),
+                is_single_word=is_single_word,
             )
+            bg_luma = sample_region_luminance(canvas, ly0, ly1, lx0, lx1)
             w_idx = 0
             for wi, w in enumerate(chosen_chunk["words"]):
                 if sample_t >= float(w.get("start", 0.0)):
